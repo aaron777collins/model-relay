@@ -114,7 +114,12 @@ pub async fn chat_completions(State(state): State<AppState>, request: Request) -
     };
     let caller = match &auth {
         Auth::Owner(owner) => Some(owner.name.clone()),
+        Auth::ApiKey(owner, _) => Some(owner.name.clone()),
         Auth::Guest => None,
+    };
+    let key_id = match &auth {
+        Auth::ApiKey(_, id) => Some(id.clone()),
+        _ => None,
     };
     let allow_preempt = caller.is_some();
     let bytes = match to_bytes(body, MAX_REQUEST).await {
@@ -136,7 +141,7 @@ pub async fn chat_completions(State(state): State<AppState>, request: Request) -
     let cache_key = headers.get("x-relay-cache-key")
         .and_then(|v| v.to_str().ok()).map(str::to_string);
     let (session, rx) = Session::new(
-        caller, preference.clone(), cache_key, model.clone(), parsed, JobKind::Chat);
+        caller, key_id, preference.clone(), cache_key, model.clone(), parsed, JobKind::Chat);
     let started = Instant::now();
     let lease = match state.core.reserve(session.clone(), allow_preempt,
                                          crate::scheduling::WAIT, None).await {

@@ -84,4 +84,7 @@ textarea{resize:vertical}
 .owner-form{display:grid;grid-template-columns:minmax(0,1fr) minmax(0,1fr) auto;gap:9px;padding:15px 19px;align-items:end}
 .owner-form .primary{height:38px}
 #owner-feedback{padding:0 19px 15px}
+.key-secret{padding:4px 19px 0}
+.key-secret .endpoint{margin-bottom:10px}
+#key-feedback{padding:12px 19px 15px}
 @media(max-width:740px){.owner-form{grid-template-columns:1fr}}

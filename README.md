@@ -11,7 +11,7 @@ fast/slow pools, session-sticky prompt caching, and a live dashboard.
                         ┌─────────────────────────────┐
    your code / apps     │        relayd (server)      │
    ── OpenAI API ─────► │  owner auth · scheduling    │
-   Bearer <owner pw>    │  fast/slow pools · sticky   │
+   Bearer <pw or key>     │  fast/slow pools · sticky   │
                         │  cache · dashboard          │
                         └──────────▲──────────────────┘
                                    │ wss:// (workers dial out)
@@ -67,6 +67,8 @@ Required environment (see `.env.example`):
 | `RELAY_DASHBOARD_PASSWORD` | **Required.** Dashboard/admin password (min 8 chars). Generate: `openssl rand -base64 24` |
 | `RELAY_API_TOKEN` | Optional shared guest bearer token. Blank disables guest access. |
 | `RELAY_OWNERS_FILE` | Where the owner registry lives (default `data/owners.json`). |
+| `RELAY_KEYS_FILE` | Where the API key registry lives (default `data/keys.json`). |
+| `RELAY_USAGE_FILE` | Where per-key token usage stats live (default `data/usage.json`). |
 | `RELAY_BIND` | Bind address (default `127.0.0.1:8395` — keep it loopback and proxy TLS). |
 | `RUST_LOG` | Log filter (default `info,relay=debug`). |
 
@@ -85,6 +87,15 @@ curl -b cookies -X POST http://127.0.0.1:8395/api/owners \
 Owners can be listed in the dashboard, deleted, or have passwords reset
 (`DELETE /api/owners/{name}`, `POST /api/owners/{name}/password`). Owner
 passwords must be 8–256 printable ASCII characters.
+
+### 2b. Create API keys (optional)
+
+Dashboard → **Keys & usage** → create a key per owner (up to 8 each). The
+secret (`relay-…`) is shown exactly once; only its SHA-256 hash is stored.
+A key works everywhere an owner password works — API calls (with per-key
+token usage tracking: prefill, generation, cached prefill) and worker
+registration. Keys route with their owner's priority and are deleted (usage
+included) when the key is revoked or the owner is deleted.
 
 ### 3. Attach a worker
 
@@ -108,7 +119,7 @@ and re-advertises on every connect.
 |---|---|---|
 | `--server` | `wss://127.0.0.1:8395/worker` | Relay URL. `wss://` anywhere, or `ws://` for loopback. A root path is completed to `/worker` automatically. |
 | `--owner` | — | Owner name this worker registers under (must match the token). |
-| `--token` | `$RELAY_OWNER_PASSWORD` | Owner password. |
+| `--token` | `$RELAY_OWNER_PASSWORD` | Owner password or API key. |
 | `--backend` | `http://127.0.0.1:11434/v1` | OpenAI-compatible base URL of the local model server. |
 | `--name` | hostname | Friendly machine name on the dashboard. |
 | `--slots` | `1` | Max concurrent jobs (1–8). |
@@ -116,12 +127,12 @@ and re-advertises on every connect.
 
 ### 4. Call the API
 
-Any OpenAI SDK works — point `base_url` at the relay and use an owner
-password (or guest token) as the API key:
+Any OpenAI SDK works — point `base_url` at the relay and use an API key, an
+owner password (or guest token) as the Bearer credential:
 
 ```bash
 curl https://relay.example.com/v1/chat/completions \
-  -H "Authorization: Bearer <owner password>" \
+  -H "Authorization: Bearer relay-<key>" \
   -H 'Content-Type: application/json' \
   -d '{"model":"llama3.2:3b","messages":[{"role":"user","content":"Hi"}]}'
 ```
@@ -140,6 +151,7 @@ curl https://relay.example.com/v1/chat/completions \
 | `POST /api/login` / `POST /api/logout` | — | Dashboard session |
 | `GET /api/status` | dashboard session | Workers, speeds, counters, recent activity, owners |
 | `POST /api/owners`, `DELETE /api/owners/{name}`, `POST /api/owners/{name}/password` | dashboard session | Owner management |
+| `POST /api/keys`, `DELETE /api/keys/{key_id}` | dashboard session | API key creation (secret shown once) and revocation |
 
 Optional request headers:
 
@@ -149,14 +161,17 @@ Optional request headers:
 
 ## Security notes
 
-- Workers **must** authenticate with an owner password; a guest token can
-  call the API but never register a worker.
+- Workers **must** authenticate with an owner password or API key; a guest
+  token can call the API but never register a worker.
 - The worker CLI refuses non-TLS (`ws://`) connections except to loopback.
-  In production, terminate TLS at your reverse proxy and bind `relayd` to
+- Worker connections carry WebSocket ping/pong keepalive (25s interval; a
+  silent connection is dropped after 75s and reconnected).
+- Owner passwords are stored as PBKDF2 hashes; API keys are stored as
+  SHA-256 hashes and their plaintext is never recoverable — it is shown only
+  at creation. All secret comparisons are constant-time.
+- In production, terminate TLS at your reverse proxy and bind `relayd` to
   loopback only (the bundled systemd unit does exactly this, hardened, as a
   dedicated unprivileged user).
-- Owner passwords are stored as PBKDF2 hashes; all secret comparisons are
-  constant-time.
 - The relay keeps prompts and responses in memory only for the duration of a
   request; the dashboard shows metadata (model, worker, status, duration),
   never content.

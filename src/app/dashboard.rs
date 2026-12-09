@@ -5,7 +5,7 @@ use axum::Json;
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 
-use super::{registry_response, unauthorized, AppState};
+use super::{keys_response, registry_response, unauthorized, AppState};
 use crate::protocol::constant_time_eq;
 
 fn session_token(password: &str) -> String {
@@ -52,6 +52,25 @@ pub async fn dashboard_status(State(state): State<AppState>, headers: HeaderMap)
             .map(|owner| json!({"name": owner.name, "created_at": owner.created_at}))
             .collect();
         object.insert("owners".to_string(), Value::Array(owners));
+        let usage = state.usage.snapshot();
+        let keys: Vec<Value> = state.keys.list().into_iter()
+            .map(|key| {
+                let stats = usage.get(&key.key_id);
+                json!({
+                    "key_id": key.key_id,
+                    "owner": key.owner,
+                    "label": key.label,
+                    "created_at": key.created_at,
+                    "last_used_at": key.last_used_at,
+                    "requests": stats.map(|s| s.requests).unwrap_or(0),
+                    "prompt_tokens": stats.map(|s| s.prompt_tokens).unwrap_or(0),
+                    "completion_tokens": stats.map(|s| s.completion_tokens).unwrap_or(0),
+                    "cached_tokens": stats.map(|s| s.cached_tokens).unwrap_or(0),
+                    "total_tokens": stats.map(|s| s.total_tokens()).unwrap_or(0),
+                })
+            })
+            .collect();
+        object.insert("keys".to_string(), Value::Array(keys));
     }
     Json(value).into_response()
 }
@@ -81,7 +100,11 @@ pub async fn delete_owner(State(state): State<AppState>, headers: HeaderMap,
         return unauthorized("Sign in to manage owners.");
     }
     match state.registry.delete(&name) {
-        Ok(()) => (StatusCode::OK, Json(json!({"ok": true}))).into_response(),
+        Ok(()) => {
+            let key_ids = state.keys.delete_for_owner(&name);
+            state.usage.forget(&key_ids);
+            (StatusCode::OK, Json(json!({"ok": true}))).into_response()
+        }
         Err(err) => registry_response(err),
     }
 }
@@ -95,5 +118,42 @@ pub async fn reset_owner_password(State(state): State<AppState>, headers: Header
     match state.registry.reset_password(&name, password) {
         Ok(()) => (StatusCode::OK, Json(json!({"ok": true}))).into_response(),
         Err(err) => registry_response(err),
+    }
+}
+
+pub async fn create_key(State(state): State<AppState>, headers: HeaderMap,
+                        Json(body): Json<Value>) -> Response {
+    if !authorized(&state, &headers) {
+        return unauthorized("Sign in to manage API keys.");
+    }
+    let name = body.get("owner").and_then(Value::as_str).unwrap_or("");
+    if state.registry.get(name).is_none() {
+        return registry_response(crate::owners::RegistryError::Invalid(
+            "no such owner".to_string()));
+    }
+    let label = body.get("label").and_then(Value::as_str);
+    match state.keys.create(name, label) {
+        Ok((key, secret)) => {
+            let mut value = serde_json::to_value(&key).unwrap_or_else(|_| json!({}));
+            if let Some(object) = value.as_object_mut() {
+                object.insert("secret".to_string(), Value::String(secret));
+            }
+            (StatusCode::OK, Json(value)).into_response()
+        }
+        Err(err) => keys_response(err),
+    }
+}
+
+pub async fn revoke_key(State(state): State<AppState>, headers: HeaderMap,
+                        Path(key_id): Path<String>) -> Response {
+    if !authorized(&state, &headers) {
+        return unauthorized("Sign in to manage API keys.");
+    }
+    match state.keys.revoke(&key_id) {
+        Ok(()) => {
+            state.usage.forget(std::slice::from_ref(&key_id));
+            (StatusCode::OK, Json(json!({"ok": true}))).into_response()
+        }
+        Err(err) => keys_response(err),
     }
 }

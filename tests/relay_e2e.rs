@@ -30,9 +30,13 @@ async fn start_server(tag: &str, owners: &[(&str, &str)]) -> Server {
     for (name, password) in owners {
         registry.create(name, password).unwrap();
     }
+    let keys = Arc::new(relay::keys::KeyRegistry::open(temp_path(&format!("{tag}-keys"))).unwrap());
+    let usage = Arc::new(relay::usage::UsageStore::open(temp_path(&format!("{tag}-usage"))).unwrap());
     let state = AppState::new(
-        RelayCore::new(),
+        RelayCore::new(usage.clone()),
         registry,
+        keys,
+        usage,
         Config { dashboard_password: "dashboard-password-123".to_string(), api_token: None },
     );
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -67,29 +71,41 @@ async fn fake_worker(url: String, bearer: String, owner: String, name: String,
     }
     let _ = ready.send(()).await;
 
-    while let Some(Ok(Message::Text(text))) = ws.next().await {
-        let Ok(ServerFrame::Job { id, body }) = serde_json::from_str::<ServerFrame>(&text) else {
-            continue;
-        };
-        let completion = serde_json::json!({
-            "id": format!("chatcmpl-{id}"),
-            "model": body.get("model").cloned().unwrap_or(serde_json::Value::Null),
-            "choices": [{ "index": 0, "message": { "role": "assistant", "content": content.clone() },
-                          "finish_reason": "stop" }],
-            "usage": { "prompt_tokens": 5, "completion_tokens": 10, "total_tokens": 15 },
-        });
-        let payload = serde_json::to_string(&completion).unwrap();
-        let frames = [
-            WorkerFrame::Headers { id: id.clone(), status: 200,
-                content_type: "application/json".to_string() },
-            WorkerFrame::Chunk { id: id.clone(), data: STANDARD.encode(payload.as_bytes()) },
-            WorkerFrame::Stats { id: id.clone(), tokens: 10, seconds: 1.0 },
-            WorkerFrame::End { id: id.clone() },
-        ];
-        for frame in frames {
-            if ws.send(Message::text(serde_json::to_string(&frame).unwrap())).await.is_err() {
-                return;
+    loop {
+        match ws.next().await {
+            Some(Ok(Message::Text(text))) => {
+                let Ok(ServerFrame::Job { id, body }) = serde_json::from_str::<ServerFrame>(&text) else {
+                    continue;
+                };
+                let completion = serde_json::json!({
+                    "id": format!("chatcmpl-{id}"),
+                    "model": body.get("model").cloned().unwrap_or(serde_json::Value::Null),
+                    "choices": [{ "index": 0, "message": { "role": "assistant", "content": content.clone() },
+                                  "finish_reason": "stop" }],
+                    "usage": { "prompt_tokens": 5, "completion_tokens": 10, "total_tokens": 15 },
+                });
+                let payload = serde_json::to_string(&completion).unwrap();
+                let frames = [
+                    WorkerFrame::Headers { id: id.clone(), status: 200,
+                        content_type: "application/json".to_string() },
+                    WorkerFrame::Chunk { id: id.clone(), data: STANDARD.encode(payload.as_bytes()) },
+                    WorkerFrame::Stats { id: id.clone(), tokens: 10, seconds: 1.0,
+                                         prompt_tokens: Some(5), cached_tokens: None },
+                    WorkerFrame::End { id: id.clone() },
+                ];
+                for frame in frames {
+                    if ws.send(Message::text(serde_json::to_string(&frame).unwrap())).await.is_err() {
+                        return;
+                    }
+                }
             }
+            Some(Ok(Message::Ping(payload))) => {
+                if ws.send(Message::Pong(payload)).await.is_err() {
+                    return;
+                }
+            }
+            Some(Ok(Message::Close(_))) | None | Some(Err(_)) => return,
+            Some(Ok(_)) => {}
         }
     }
 }

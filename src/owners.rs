@@ -192,6 +192,12 @@ impl Registry {
         owners
     }
 
+    pub fn get(&self, name: &str) -> Option<Owner> {
+        let inner = self.lock();
+        inner.records.get(name)
+            .map(|record| Owner { name: name.to_string(), created_at: record.created_at })
+    }
+
     pub fn create(&self, raw_name: &str, password: &str) -> Result<Owner, RegistryError> {
         let name = valid_name(raw_name).ok_or_else(|| RegistryError::Invalid(format!(
             "owner names use 1-{MAX_OWNER_NAME} characters, starting alphanumeric, then lowercase letters, digits, dot, dash or underscore")))?;

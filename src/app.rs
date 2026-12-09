@@ -10,9 +10,11 @@ use serde_json::json;
 use axum::routing::{delete, get, post};
 use axum::Router;
 
+use crate::keys::{KeyRegistry, KeysError};
 use crate::owners::{Owner, Registry, RegistryError};
 use crate::protocol::{constant_time_eq, RelayError};
 use crate::scheduling::RelayCore;
+use crate::usage::UsageStore;
 
 mod api;
 mod dashboard;
@@ -20,7 +22,7 @@ mod worker;
 
 pub use api::{chat_completions, list_models, healthz};
 pub use dashboard::{dashboard_status, dashboard_logout, create_owner, delete_owner,
-                    reset_owner_password, dashboard_login};
+                    reset_owner_password, dashboard_login, create_key, revoke_key};
 pub use worker::worker_upgrade;
 
 pub fn epoch_secs() -> f64 {
@@ -38,17 +40,21 @@ pub struct Config {
 pub struct AppState {
     pub core: Arc<RelayCore>,
     pub registry: Arc<Registry>,
+    pub keys: Arc<KeyRegistry>,
+    pub usage: Arc<UsageStore>,
     pub config: Arc<Config>,
 }
 
 impl AppState {
-    pub fn new(core: Arc<RelayCore>, registry: Arc<Registry>, config: Config) -> Self {
-        Self { core, registry, config: Arc::new(config) }
+    pub fn new(core: Arc<RelayCore>, registry: Arc<Registry>, keys: Arc<KeyRegistry>,
+               usage: Arc<UsageStore>, config: Config) -> Self {
+        Self { core, registry, keys, usage, config: Arc::new(config) }
     }
 }
 
 pub enum Auth {
     Owner(Owner),
+    ApiKey(Owner, String),
     Guest,
 }
 
@@ -65,6 +71,11 @@ pub fn bearer(headers: &HeaderMap) -> Option<&str> {
 pub fn authenticate(state: &AppState, headers: &HeaderMap) -> Result<Auth, RelayError> {
     let token = bearer(headers)
         .ok_or_else(|| RelayError::new(401, "unauthorized", "A bearer token is required."))?;
+    if let Some((key_id, owner)) = state.keys.resolve(token) {
+        if let Some(owner) = state.registry.get(&owner) {
+            return Ok(Auth::ApiKey(owner, key_id));
+        }
+    }
     if let Some(owner) = state.registry.resolve(token) {
         return Ok(Auth::Owner(owner));
     }
@@ -82,6 +93,12 @@ pub fn error_response(err: RelayError) -> Response {
 }
 
 pub fn registry_response(err: RegistryError) -> Response {
+    let status = StatusCode::from_u16(err.status()).unwrap_or(StatusCode::INTERNAL_SERVER_ERROR);
+    let body = json!({"error": {"message": err.message(), "type": "invalid_request_error", "code": err.code()}});
+    (status, Json(body)).into_response()
+}
+
+pub fn keys_response(err: KeysError) -> Response {
     let status = StatusCode::from_u16(err.status()).unwrap_or(StatusCode::INTERNAL_SERVER_ERROR);
     let body = json!({"error": {"message": err.message(), "type": "invalid_request_error", "code": err.code()}});
     (status, Json(body)).into_response()
@@ -108,6 +125,8 @@ pub fn build_router(state: AppState) -> Router {
         .route("/api/owners", post(create_owner))
         .route("/api/owners/{name}", delete(delete_owner))
         .route("/api/owners/{name}/password", post(reset_owner_password))
+        .route("/api/keys", post(create_key))
+        .route("/api/keys/{key_id}", delete(revoke_key))
         .with_state(state)
 }
 

@@ -68,6 +68,36 @@ function renderOwners(owners) {
   byId('owner-rows').replaceChildren(...rows);
 }
 
+function renderKeys(keys, owners) {
+  const select = byId('key-owner');
+  const names = owners.map(owner => owner.name);
+  const fingerprint = names.join(',');
+  if (select.dataset.owners !== fingerprint) {
+    const previous = select.value;
+    select.dataset.owners = fingerprint;
+    select.replaceChildren(...names.map(name => new Option(name, name)));
+    if (names.includes(previous)) select.value = previous;
+  }
+  const rows = keys.map(key => {
+    const revoke = document.createElement('button');
+    revoke.className = 'secondary danger';
+    revoke.textContent = 'Revoke';
+    revoke.addEventListener('click', () => removeKey(key.key_id, key.label || key.owner));
+    const actions = document.createElement('span');
+    actions.append(revoke);
+    const count = value => Number(value || 0).toLocaleString();
+    return row([
+      key.owner, key.label || '—', count(key.requests), count(key.prompt_tokens),
+      count(key.completion_tokens), count(key.cached_tokens), count(key.total_tokens),
+      time.format(key.created_at * 1000),
+      key.last_used_at != null ? time.format(key.last_used_at * 1000) : '—',
+      actions,
+    ]);
+  });
+  if (!rows.length) rows.push(emptyRow('No API keys yet. Create one below.', 10));
+  byId('key-rows').replaceChildren(...rows);
+}
+
 function updateModels() {
   const workers = lastStatus?.workers || [];
   const select = byId('model');
@@ -94,6 +124,7 @@ function render(data) {
   if (!workerRows.length) workerRows.push(emptyRow('Start a worker CLI to connect a local model.', 7));
   byId('worker-rows').replaceChildren(...workerRows);
   renderOwners(data.owners || []);
+  renderKeys(data.keys || [], data.owners || []);
   const activityRows = (data.activity || []).map(item => row([
     time.format(item.timestamp * 1000), item.model, item.preference,
     item.caller || 'guest', item.worker || '—',
@@ -143,7 +174,7 @@ async function removeOwner(name) {
 }
 
 async function resetPassword(name) {
-  const password = prompt(`New password for ${name} (12+ characters):`);
+  const password = prompt(`New password for ${name} (8+ characters):`);
   if (!password) return;
   try {
     await api(`/api/owners/${encodeURIComponent(name)}/password`, {
@@ -188,6 +219,33 @@ byId('owner-form').addEventListener('submit', async event => {
     await refresh();
   } catch (error) { setText('owner-feedback', error.message); }
 });
+
+byId('key-form').addEventListener('submit', async event => {
+  event.preventDefault();
+  setText('key-feedback', '');
+  try {
+    const response = await api('/api/keys', {
+      method: 'POST', headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ owner: byId('key-owner').value, label: byId('key-label').value }),
+    });
+    const data = await response.json();
+    setText('key-secret-value', data.secret || '');
+    byId('key-secret').hidden = false;
+    byId('key-label').value = '';
+    setText('key-feedback', 'API key created.');
+    await refresh();
+  } catch (error) { setText('key-feedback', error.message); }
+});
+
+async function removeKey(keyId, label) {
+  if (!confirm(`Revoke the API key${label ? ` "${label}"` : ''}? Its secret stops working immediately and its usage history is deleted.`)) return;
+  try {
+    await api(`/api/keys/${encodeURIComponent(keyId)}`, { method: 'DELETE' });
+    byId('key-secret').hidden = true;
+    setText('key-feedback', '');
+    await refresh();
+  } catch (error) { setText('key-feedback', error.message); }
+}
 
 byId('stop').addEventListener('click', () => generation?.abort());
 byId('playground-form').addEventListener('submit', async event => {

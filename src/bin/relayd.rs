@@ -3,8 +3,10 @@ use std::sync::Arc;
 use anyhow::{Context, Result};
 
 use relay::app::{build_router, AppState, Config};
+use relay::keys::KeyRegistry;
 use relay::owners::Registry;
 use relay::scheduling::RelayCore;
+use relay::usage::UsageStore;
 
 #[tokio::main]
 async fn main() -> Result<()> {
@@ -26,6 +28,10 @@ async fn main() -> Result<()> {
         .filter(|token| !token.is_empty());
     let owners_file = std::env::var("RELAY_OWNERS_FILE")
         .unwrap_or_else(|_| "data/owners.json".to_string());
+    let keys_file = std::env::var("RELAY_KEYS_FILE")
+        .unwrap_or_else(|_| "data/keys.json".to_string());
+    let usage_file = std::env::var("RELAY_USAGE_FILE")
+        .unwrap_or_else(|_| "data/usage.json".to_string());
     let bind = std::env::var("RELAY_BIND")
         .unwrap_or_else(|_| "127.0.0.1:8395".to_string());
 
@@ -33,9 +39,19 @@ async fn main() -> Result<()> {
         Ok(registry) => Arc::new(registry),
         Err(err) => anyhow::bail!("cannot open owners file {owners_file}: {}", err.message()),
     };
+    let keys = match KeyRegistry::open(&keys_file) {
+        Ok(keys) => Arc::new(keys),
+        Err(err) => anyhow::bail!("cannot open keys file {keys_file}: {}", err.message()),
+    };
+    let usage = match UsageStore::open(&usage_file) {
+        Ok(usage) => Arc::new(usage),
+        Err(err) => anyhow::bail!("cannot open usage file {usage_file}: {err}"),
+    };
     let state = AppState::new(
-        RelayCore::new(),
+        RelayCore::new(usage.clone()),
         registry,
+        keys,
+        usage,
         Config { dashboard_password, api_token },
     );
 

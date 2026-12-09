@@ -173,12 +173,15 @@ async fn run_connection(endpoint: &str, cli: &Cli, password: &str, name: &str, s
     let mut jobs: HashMap<String, JoinHandle<()>> = HashMap::new();
     let mut outbox: Vec<WorkerFrame> = Vec::new();
     let mut closed = false;
+    let mut pings = tokio::time::interval(Duration::from_secs(25));
+    let mut last_seen = Instant::now();
     while !closed {
         jobs.retain(|_, handle| !handle.is_finished());
         tokio::select! {
             incoming = ws.next() => {
                 match incoming {
                     Some(Ok(Message::Text(text))) => {
+                        last_seen = Instant::now();
                         match serde_json::from_str::<ServerFrame>(&text) {
                             Ok(ServerFrame::Job { id, body }) => {
                                 let job_id = id.clone();
@@ -196,13 +199,32 @@ async fn run_connection(endpoint: &str, cli: &Cli, password: &str, name: &str, s
                             Ok(ServerFrame::Registered { .. }) | Err(_) => {}
                         }
                     }
+                    Some(Ok(Message::Ping(payload))) => {
+                        last_seen = Instant::now();
+                        if ws.send(Message::Pong(payload)).await.is_err() {
+                            closed = true;
+                        }
+                    }
+                    Some(Ok(Message::Pong(_))) | Some(Ok(Message::Binary(_))) => {
+                        last_seen = Instant::now();
+                    }
                     Some(Ok(Message::Close(_))) | None | Some(Err(_)) => closed = true,
-                    Some(Ok(_)) => {}
+                    Some(Ok(_)) => {
+                        last_seen = Instant::now();
+                    }
                 }
             }
             frame = frame_rx.recv() => {
                 if let Some(frame) = frame {
                     outbox.push(frame);
+                }
+            }
+            _ = pings.tick() => {
+                if last_seen.elapsed() >= Duration::from_secs(75) {
+                    tracing::warn!("the relay went silent; dropping the connection");
+                    closed = true;
+                } else if ws.send(Message::Ping(Default::default())).await.is_err() {
+                    closed = true;
                 }
             }
         }
@@ -234,6 +256,10 @@ async fn proxy_job(id: String, body: Value, backend: String, client: reqwest::Cl
                    tx: mpsc::UnboundedSender<WorkerFrame>) {
     let url = format!("{}/chat/completions", backend.trim_end_matches('/'));
     let streaming = body.get("stream").and_then(Value::as_bool).unwrap_or(false);
+    let mut body = body;
+    if streaming && body.get("stream_options").is_none() {
+        body["stream_options"] = serde_json::json!({"include_usage": true});
+    }
     let started = Instant::now();
     let response = match client.post(&url).json(&body).send().await {
         Ok(response) => response,
@@ -251,6 +277,7 @@ async fn proxy_job(id: String, body: Value, backend: String, client: reqwest::Cl
         .trim().to_string();
     let _ = tx.send(WorkerFrame::Headers { id: id.clone(), status, content_type });
 
+    let mut usage = StreamUsage::default();
     let mut tokens: u64 = 0;
     if streaming {
         let mut stream = response.bytes_stream();
@@ -266,7 +293,7 @@ async fn proxy_job(id: String, body: Value, backend: String, client: reqwest::Cl
             if chunk.is_empty() {
                 continue;
             }
-            tokens += count_deltas(&mut buffer, &chunk);
+            tokens += count_deltas(&mut buffer, &chunk, &mut usage);
             for piece in chunk.chunks(CHUNK_SIZE) {
                 let _ = tx.send(WorkerFrame::Chunk {
                     id: id.clone(),
@@ -278,11 +305,11 @@ async fn proxy_job(id: String, body: Value, backend: String, client: reqwest::Cl
         match response.text().await {
             Ok(text) => {
                 if let Ok(value) = serde_json::from_str::<Value>(&text) {
-                    tokens = value.get("usage")
-                        .and_then(|usage| usage.get("completion_tokens"))
-                        .and_then(Value::as_u64)
-                        .unwrap_or(0);
+                    if let Some(report) = value.get("usage") {
+                        harvest_usage(report, &mut usage);
+                    }
                 }
+                tokens = usage.completion.unwrap_or(0);
                 let _ = tx.send(WorkerFrame::Chunk {
                     id: id.clone(),
                     data: STANDARD.encode(text.as_bytes()),
@@ -294,20 +321,45 @@ async fn proxy_job(id: String, body: Value, backend: String, client: reqwest::Cl
             }
         }
     }
+    if usage.completion.is_some() {
+        tokens = usage.completion.unwrap_or(tokens);
+    }
     let seconds = started.elapsed().as_secs_f64();
-    if tokens > 0 && seconds.is_finite() && seconds > 0.0 {
-        let _ = tx.send(WorkerFrame::Stats { id: id.clone(), tokens, seconds });
+    if tokens > 0 || usage.prompt.is_some() {
+        let _ = tx.send(WorkerFrame::Stats {
+            id: id.clone(),
+            tokens,
+            seconds,
+            prompt_tokens: usage.prompt,
+            cached_tokens: usage.cached,
+        });
     }
     let _ = tx.send(WorkerFrame::End { id });
 }
 
-fn count_deltas(buffer: &mut String, chunk: &[u8]) -> u64 {
+#[derive(Default)]
+struct StreamUsage {
+    completion: Option<u64>,
+    prompt: Option<u64>,
+    cached: Option<u64>,
+}
+
+fn harvest_usage(report: &Value, usage: &mut StreamUsage) {
+    usage.completion = report.get("completion_tokens").and_then(Value::as_u64).or(usage.completion);
+    usage.prompt = report.get("prompt_tokens").and_then(Value::as_u64).or(usage.prompt);
+    usage.cached = report.get("prompt_tokens_details")
+        .and_then(|details| details.get("cached_tokens"))
+        .and_then(Value::as_u64)
+        .or(usage.cached);
+}
+
+fn count_deltas(buffer: &mut String, chunk: &[u8], usage: &mut StreamUsage) -> u64 {
     buffer.push_str(&String::from_utf8_lossy(chunk));
     let mut count = 0u64;
     let mut start = 0;
     for (idx, ch) in buffer.char_indices() {
         if ch == '\n' {
-            count += delta_tokens(&buffer[start..idx]);
+            count += delta_tokens(&buffer[start..idx], usage);
             start = idx + 1;
         }
     }
@@ -316,7 +368,7 @@ fn count_deltas(buffer: &mut String, chunk: &[u8]) -> u64 {
     count
 }
 
-fn delta_tokens(line: &str) -> u64 {
+fn delta_tokens(line: &str, usage: &mut StreamUsage) -> u64 {
     let line = line.trim_end_matches('\r');
     let Some(payload) = line.strip_prefix("data:").map(str::trim) else {
         return 0;
@@ -327,6 +379,9 @@ fn delta_tokens(line: &str) -> u64 {
     let Ok(value) = serde_json::from_str::<Value>(payload) else {
         return 0;
     };
+    if let Some(report) = value.get("usage") {
+        harvest_usage(report, usage);
+    }
     let Some(choices) = value.get("choices").and_then(Value::as_array) else {
         return 0;
     };

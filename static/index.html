@@ -27,6 +27,7 @@
         <a href="#overview">Overview</a>
         <a href="#workers">Workers</a>
         <a href="#owners">Owners</a>
+        <a href="#keys">Keys &amp; usage</a>
         <a href="#playground">Playground</a>
         <a href="#activity">Activity</a>
       </nav>
@@ -58,10 +59,26 @@
         </table></div>
         <form id="owner-form" class="owner-form">
           <input id="owner-name" placeholder="new owner name" autocomplete="off" required>
-          <input id="owner-password" type="text" placeholder="password (12+ chars)" autocomplete="off" required>
+          <input id="owner-password" type="text" placeholder="password (8+ chars)" autocomplete="off" required>
           <button class="primary" type="submit">Add owner</button>
         </form>
         <p class="feedback" id="owner-feedback" role="status"></p>
+      </section>
+      <section id="keys" class="panel">
+        <header class="section-header"><h2>API keys &amp; usage</h2><span>Keys identify their owner; token usage is tracked per key</span></header>
+        <div class="table-wrap"><table>
+          <thead><tr><th>Owner</th><th>Label</th><th>Requests</th><th>Prefill</th><th>Generation</th><th>Cached prefill</th><th>Total</th><th>Created</th><th>Last used</th><th>Actions</th></tr></thead>
+          <tbody id="key-rows"></tbody>
+        </table></div>
+        <form id="key-form" class="owner-form">
+          <select id="key-owner" aria-label="Key owner" required></select>
+          <input id="key-label" placeholder="label (optional)" autocomplete="off" maxlength="64">
+          <button class="primary" type="submit">Create key</button>
+        </form>
+        <div class="key-secret" id="key-secret" hidden>
+          <div class="endpoint"><span>New API key — copy it now; it is never shown again</span><code id="key-secret-value"></code><button class="secondary copy" type="button" data-target="key-secret-value" aria-label="Copy">Copy</button></div>
+        </div>
+        <p class="feedback" id="key-feedback" role="status"></p>
       </section>
       <div class="details">
         <section id="playground" class="panel">
@@ -72,8 +89,8 @@
                 <label>Speed<select id="preference"><option value="fastest">Fastest</option><option value="slowest">Slowest</option></select></label>
                 <label>Model<select id="model" required></select></label>
               </div>
-              <label for="bearer">Owner password (Bearer)</label>
-              <input id="bearer" type="password" autocomplete="off" placeholder="owner password to route with priority">
+              <label for="bearer">Owner password or API key (Bearer)</label>
+              <input id="bearer" type="password" autocomplete="off" placeholder="owner password or relay- key to route with priority">
               <label for="cache-key">Cache key (optional, sticky routing)</label>
               <input id="cache-key" type="text" autocomplete="off" placeholder="e.g. conversation id">
               <label for="prompt">Prompt</label>
@@ -88,7 +105,7 @@
           <div class="api-body">
             <div class="endpoint"><span>Fastest base URL</span><code id="fast-url"></code><button class="secondary copy" type="button" data-target="fast-url" aria-label="Copy">Copy</button></div>
             <div class="endpoint"><span>Slowest base URL</span><code id="slow-url"></code><button class="secondary copy" type="button" data-target="slow-url" aria-label="Copy">Copy</button></div>
-            <p>Use an owner password as the Bearer credential for <code>GET /v1/models</code> and <code>POST /v1/chat/completions</code>. Owners reach their own machines first; idle machines lend to others.</p>
+            <p>Use an owner password or an API key (<code>relay-…</code>, created under Keys &amp; usage) as the Bearer credential for <code>GET /v1/models</code> and <code>POST /v1/chat/completions</code>. Owners reach their own machines first; idle machines lend to others.</p>
             <p>Run a worker: <code>relay-worker --server wss://HOST/ --owner NAME --backend http://127.0.0.1:11434/v1</code></p>
           </div>
         </section>

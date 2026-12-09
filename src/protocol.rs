@@ -12,6 +12,9 @@ pub const MAX_OWNERS: usize = 64;
 pub const MAX_OWNER_NAME: usize = 32;
 pub const MIN_PASSWORD: usize = 8;
 pub const MAX_PASSWORD: usize = 256;
+pub const MAX_KEYS: usize = 256;
+pub const MAX_KEYS_PER_OWNER: usize = 8;
+pub const MAX_KEY_LABEL: usize = 64;
 pub const OWNER_SAMPLES: usize = 10;
 pub const BENCHMARK_TOKENS: u32 = 32;
 pub const CACHE_KEYS: usize = 512;
@@ -58,7 +61,15 @@ pub enum WorkerFrame {
         slots: u32,
         models: Vec<String>,
     },
-    Stats { id: String, tokens: u64, seconds: f64 },
+    Stats {
+        id: String,
+        tokens: u64,
+        seconds: f64,
+        #[serde(default)]
+        prompt_tokens: Option<u64>,
+        #[serde(default)]
+        cached_tokens: Option<u64>,
+    },
     Headers { id: String, status: u16, content_type: String },
     Chunk { id: String, data: String },
     End { id: String },

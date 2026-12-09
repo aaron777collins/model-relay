@@ -11,6 +11,7 @@ use crate::protocol::{
     BENCHMARK_TOKENS, CACHE_KEYS, CHUNK_SIZE, OWNER_SAMPLES, RelayError, SPEED_FASTEST, ServerFrame,
     WorkerFrame,
 };
+use crate::usage::UsageStore;
 
 pub const WAIT: Duration = Duration::from_secs(20);
 pub const REISSUE_WAIT: Duration = Duration::from_secs(8);
@@ -51,6 +52,7 @@ pub enum Downstream {
 
 pub struct Session {
     pub caller: Option<String>,
+    pub key_id: Option<String>,
     pub preference: String,
     pub cache_key: Option<String>,
     pub model: String,
@@ -63,6 +65,7 @@ pub struct Session {
 impl Session {
     pub fn new(
         caller: Option<String>,
+        key_id: Option<String>,
         preference: String,
         cache_key: Option<String>,
         model: String,
@@ -72,6 +75,7 @@ impl Session {
         let (tx, rx) = mpsc::channel(CHANNEL_CAPACITY);
         let session = Arc::new(Self {
             caller,
+            key_id,
             preference,
             cache_key,
             model,
@@ -236,12 +240,18 @@ fn epoch() -> f64 {
 pub struct RelayCore {
     inner: Mutex<Core>,
     pub waiting: AtomicUsize,
+    usage: Arc<UsageStore>,
     changed: Notify,
 }
 
 impl RelayCore {
-    pub fn new() -> Arc<Self> {
-        Arc::new(Self { inner: Mutex::new(Core::default()), waiting: AtomicUsize::new(0), changed: Notify::new() })
+    pub fn new(usage: Arc<UsageStore>) -> Arc<Self> {
+        Arc::new(Self {
+            inner: Mutex::new(Core::default()),
+            waiting: AtomicUsize::new(0),
+            usage,
+            changed: Notify::new(),
+        })
     }
 
     fn lock(&self) -> std::sync::MutexGuard<'_, Core> {
@@ -304,20 +314,25 @@ impl RelayCore {
         self.changed.notify_waiters();
     }
 
-    pub fn record_stats(&self, lease: &Arc<Lease>, tokens: u64, seconds: f64) {
-        if tokens == 0 || !seconds.is_finite() || seconds <= 0.0 || seconds > JOB.as_secs_f64() {
-            return;
+    pub fn record_stats(&self, lease: &Arc<Lease>, tokens: u64, seconds: f64,
+                        prompt: Option<u64>, cached: Option<u64>) {
+        if tokens > 0 && seconds.is_finite() && seconds > 0.0 && seconds <= JOB.as_secs_f64() {
+            let worker = {
+                let core = self.lock();
+                core.workers.get(&lease.worker).cloned()
+            };
+            if let Some(worker) = worker {
+                let value = tokens as f64 / seconds;
+                worker.record(lease.kind, value);
+                if lease.kind == JobKind::Benchmark && value.is_finite() && value > 0.0 && value <= MAX_SPEED {
+                    let mut core = self.lock();
+                    core.counters.benchmarks += 1;
+                }
+            }
         }
-        let worker = {
-            let core = self.lock();
-            core.workers.get(&lease.worker).cloned()
-        };
-        if let Some(worker) = worker {
-            let value = tokens as f64 / seconds;
-            worker.record(lease.kind, value);
-            if lease.kind == JobKind::Benchmark && value.is_finite() && value > 0.0 && value <= MAX_SPEED {
-                let mut core = self.lock();
-                core.counters.benchmarks += 1;
+        if tokens > 0 || prompt.is_some() {
+            if let Some(key_id) = lease.session.key_id.as_deref() {
+                self.usage.record(key_id, prompt, tokens, cached);
             }
         }
     }
@@ -586,9 +601,9 @@ impl RelayCore {
     pub async fn route(self: &Arc<Self>, worker_id: &str, frame: WorkerFrame) {
         match frame {
             WorkerFrame::Register { .. } => {}
-            WorkerFrame::Stats { id, tokens, seconds } => {
+            WorkerFrame::Stats { id, tokens, seconds, prompt_tokens, cached_tokens } => {
                 if let Some(lease) = self.lookup(worker_id, &id) {
-                    self.record_stats(&lease, tokens, seconds);
+                    self.record_stats(&lease, tokens, seconds, prompt_tokens, cached_tokens);
                 }
             }
             WorkerFrame::Headers { id, status, content_type } => {
@@ -628,7 +643,7 @@ impl RelayCore {
             "temperature": 0,
         });
         let (session, mut rx) = Session::new(
-            None, SPEED_FASTEST.to_string(), None, model, body, JobKind::Benchmark);
+            None, None, SPEED_FASTEST.to_string(), None, model, body, JobKind::Benchmark);
         let lease = match self.reserve(session, false, Duration::from_secs(2), None).await {
             Ok(lease) => lease,
             Err(_) => return,

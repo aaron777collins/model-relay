@@ -1,3 +1,6 @@
+use std::time::{Duration, Instant};
+
+use axum::body::Bytes;
 use axum::extract::ws::{Message, WebSocket, WebSocketUpgrade};
 use axum::extract::State;
 use axum::http::HeaderMap;
@@ -10,12 +13,15 @@ use crate::scheduling::WorkerState;
 
 const MAX_WORKER_NAME: usize = 64;
 const MAX_MODEL_LEN: usize = 256;
+const PING_INTERVAL: Duration = Duration::from_secs(25);
+const PING_STALL: Duration = Duration::from_secs(75);
 
 pub async fn worker_upgrade(State(state): State<AppState>, headers: HeaderMap,
                             ws: WebSocketUpgrade) -> Response {
     let owner = match authenticate(&state, &headers) {
         Ok(Auth::Owner(owner)) => owner,
-        Ok(Auth::Guest) => return unauthorized("Workers must register with an owner password."),
+        Ok(Auth::ApiKey(owner, _)) => owner,
+        Ok(Auth::Guest) => return unauthorized("Workers must register with an owner password or API key."),
         Err(err) => return error_response(err),
     };
     ws.on_upgrade(move |socket| handle_worker(socket, state, owner))
@@ -94,23 +100,40 @@ async fn handle_worker(mut socket: WebSocket, state: AppState, owner: Owner) {
 
     let mut outbox: Vec<ServerFrame> = Vec::new();
     let mut closed = false;
+    let mut last_seen = Instant::now();
+    let mut pings = tokio::time::interval(PING_INTERVAL);
     while !closed {
         tokio::select! {
             incoming = socket.recv() => {
                 match incoming {
                     Some(Ok(Message::Text(text))) => {
+                        last_seen = Instant::now();
                         if let Ok(frame) = serde_json::from_str::<WorkerFrame>(text.as_str()) {
                             state.core.route(&worker_id, frame).await;
                         }
                     }
+                    Some(Ok(Message::Ping(payload))) => {
+                        last_seen = Instant::now();
+                        if socket.send(Message::Pong(payload)).await.is_err() {
+                            closed = true;
+                        }
+                    }
+                    Some(Ok(Message::Pong(_))) | Some(Ok(Message::Binary(_))) => {
+                        last_seen = Instant::now();
+                    }
                     Some(Ok(Message::Close(_))) | None | Some(Err(_)) => closed = true,
-                    Some(Ok(_)) => {}
                 }
             }
             outgoing = cmd_rx.recv() => {
                 match outgoing {
                     Some(frame) => outbox.push(frame),
                     None => closed = true,
+                }
+            }
+            _ = pings.tick() => {
+                if last_seen.elapsed() >= PING_STALL
+                    || socket.send(Message::Ping(Bytes::new())).await.is_err() {
+                    closed = true;
                 }
             }
         }
