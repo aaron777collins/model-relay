@@ -17,8 +17,9 @@ use relay::protocol::{ServerFrame, WorkerFrame, CHUNK_SIZE, MAX_SLOTS};
 #[derive(Parser)]
 #[command(name = "relay-worker", about = "Attach a local model machine to a model relay")]
 struct Cli {
-    /// Relay URL: wss:// (or ws:// for a loopback address)
-    #[arg(long, default_value = "wss://127.0.0.1:8395/")]
+    /// Relay URL: wss:// (or ws:// for a loopback address); a root path is
+    /// completed to /worker automatically
+    #[arg(long, default_value = "wss://127.0.0.1:8395/worker")]
     server: String,
     /// Owner name this worker registers under
     #[arg(long)]
@@ -48,10 +49,24 @@ fn valid_server(server: &str) -> bool {
     } else {
         return false;
     };
-    let host = rest.split(['/', '?']).next().unwrap_or("");
-    let host = host.rsplit('@').next().unwrap_or(host);
-    let host = host.split(':').next().unwrap_or(host);
+    let mut host = rest.split(['/', '?']).next().unwrap_or("");
+    host = host.rsplit('@').next().unwrap_or(host);
+    host = match host.strip_prefix('[') {
+        Some(bracketed) => bracketed.split(']').next().unwrap_or(host),
+        None => host.split(':').next().unwrap_or(host),
+    };
     server.starts_with("wss://") || matches!(host, "127.0.0.1" | "localhost" | "::1")
+}
+
+/// Maps a relay base URL to the worker endpoint: a root or empty path becomes
+/// `/worker`; explicit paths are left untouched.
+fn worker_endpoint(server: &str) -> Result<String> {
+    let mut url = url::Url::parse(server)
+        .map_err(|err| anyhow::anyhow!("cannot parse --server {server:?}: {err}"))?;
+    if url.path() == "/" || url.path().is_empty() {
+        url.set_path("/worker");
+    }
+    Ok(url.to_string())
 }
 
 fn default_hostname() -> String {
@@ -84,6 +99,7 @@ async fn main() -> Result<()> {
     if !valid_server(&cli.server) {
         bail!("--server must be a wss:// URL, or ws:// to a loopback address");
     }
+    let endpoint = worker_endpoint(&cli.server)?;
     let password = cli.token.clone()
         .or_else(|| std::env::var("RELAY_OWNER_PASSWORD").ok())
         .filter(|value| !value.trim().is_empty())
@@ -107,7 +123,7 @@ async fn main() -> Result<()> {
 
     let mut backoff = Duration::from_secs(1);
     loop {
-        match run_connection(&cli, &password, &name, slots, &models, &client).await {
+        match run_connection(&endpoint, &cli, &password, &name, slots, &models, &client).await {
             Ok(()) => {
                 tracing::warn!("disconnected from the relay; reconnecting");
                 backoff = Duration::from_secs(1);
@@ -119,9 +135,9 @@ async fn main() -> Result<()> {
     }
 }
 
-async fn run_connection(cli: &Cli, password: &str, name: &str, slots: u32,
+async fn run_connection(endpoint: &str, cli: &Cli, password: &str, name: &str, slots: u32,
                         models: &[String], client: &reqwest::Client) -> Result<()> {
-    let mut request = cli.server.as_str().into_client_request()?;
+    let mut request = endpoint.into_client_request()?;
     request.headers_mut().insert("Authorization",
         HeaderValue::from_str(&format!("Bearer {password}"))?);
     let (mut ws, _response) = connect_async(request).await.context("WebSocket handshake failed")?;
@@ -330,4 +346,34 @@ fn delta_tokens(line: &str) -> u64 {
         }
     }
     count
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{valid_server, worker_endpoint};
+
+    #[test]
+    fn root_urls_map_to_worker_path() {
+        assert_eq!(worker_endpoint("ws://127.0.0.1:8395/").unwrap(),
+                   "ws://127.0.0.1:8395/worker");
+        assert_eq!(worker_endpoint("wss://relay.example.com").unwrap(),
+                   "wss://relay.example.com/worker");
+    }
+
+    #[test]
+    fn explicit_paths_are_kept() {
+        assert_eq!(worker_endpoint("wss://relay.example.com/worker").unwrap(),
+                   "wss://relay.example.com/worker");
+        assert_eq!(worker_endpoint("ws://[::1]:8395/custom").unwrap(),
+                   "ws://[::1]:8395/custom");
+    }
+
+    #[test]
+    fn loopback_ws_and_wss_anywhere_are_valid() {
+        assert!(valid_server("ws://127.0.0.1:8395/"));
+        assert!(valid_server("ws://[::1]:8395/"));
+        assert!(valid_server("wss://relay.example.com/worker"));
+        assert!(!valid_server("ws://relay.example.com/"));
+        assert!(!valid_server("http://127.0.0.1:8395/"));
+    }
 }
