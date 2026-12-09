@@ -1,0 +1,22 @@
+[build-system]
+requires = ["setuptools>=77"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "model-relay"
+version = "0.1.0"
+description = "Route OpenAI-compatible chat requests to outbound local workers"
+requires-python = ">=3.11"
+dependencies = ["httpx==0.28.1", "websockets==15.0.1"]
+
+[project.optional-dependencies]
+server = ["fastapi==0.166.0", "uvicorn==0.56.0"]
+
+[project.scripts]
+model-relay-worker = "relay.worker:main"
+
+[tool.setuptools]
+packages = ["relay"]
+
+[tool.setuptools.package-data]
+relay = ["static/*"]
