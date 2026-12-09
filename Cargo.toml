@@ -1,0 +1,47 @@
+[package]
+name = "model-relay"
+version = "0.2.0"
+edition = "2024"
+rust-version = "1.85"
+description = "Owner-prioritized relay that routes OpenAI-compatible chat requests to outbound local model workers"
+license = "MIT"
+
+[lib]
+name = "relay"
+path = "src/lib.rs"
+
+[[bin]]
+name = "relayd"
+path = "src/bin/relayd.rs"
+
+[[bin]]
+name = "relay-worker"
+path = "src/bin/relay-worker.rs"
+
+[dependencies]
+anyhow = "1.0.105"
+axum = { version = "0.8.9", features = ["ws"] }
+base64 = "0.23.1"
+clap = { version = "4.6.10", features = ["derive"] }
+futures = "0.3.34"
+hex = "0.4.3"
+hmac = "0.13.0"
+pbkdf2 = "0.13.0"
+reqwest = { version = "0.13.5", default-features = false, features = ["json", "stream", "http2", "native-tls", "charset"] }
+serde = { version = "1.0.230", features = ["derive"] }
+serde_json = "1.0.157"
+sha2 = "0.11.3"
+subtle = "2.6.1"
+tokio = { version = "1.54.1", features = ["full"] }
+tokio-tungstenite = { version = "0.30.0", features = ["native-tls"] }
+tracing = "0.1.44"
+tracing-subscriber = { version = "0.3.23", features = ["env-filter"] }
+url = "2.5.9"
+uuid = { version = "1.29.3", features = ["v4"] }
+
+[dev-dependencies]
+tokio = { version = "1.54.1", features = ["full", "test-util"] }
+
+[profile.release]
+lto = true
+strip = true

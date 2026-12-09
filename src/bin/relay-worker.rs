@@ -1,0 +1,333 @@
+use std::collections::HashMap;
+use std::time::{Duration, Instant};
+
+use anyhow::{bail, Context, Result};
+use base64::{engine::general_purpose::STANDARD, Engine as _};
+use clap::Parser;
+use futures::{SinkExt, StreamExt};
+use serde_json::Value;
+use tokio::sync::mpsc;
+use tokio::task::JoinHandle;
+use tokio_tungstenite::tungstenite::client::IntoClientRequest;
+use tokio_tungstenite::tungstenite::http::HeaderValue;
+use tokio_tungstenite::{connect_async, tungstenite::Message};
+
+use relay::protocol::{ServerFrame, WorkerFrame, CHUNK_SIZE, MAX_SLOTS};
+
+#[derive(Parser)]
+#[command(name = "relay-worker", about = "Attach a local model machine to a model relay")]
+struct Cli {
+    /// Relay URL: wss:// (or ws:// for a loopback address)
+    #[arg(long, default_value = "wss://127.0.0.1:8395/")]
+    server: String,
+    /// Owner name this worker registers under
+    #[arg(long)]
+    owner: String,
+    /// Owner password; falls back to RELAY_OWNER_PASSWORD
+    #[arg(long)]
+    token: Option<String>,
+    /// OpenAI-compatible backend base URL
+    #[arg(long, default_value = "http://127.0.0.1:11434/v1")]
+    backend: String,
+    /// Friendly machine name shown on the dashboard
+    #[arg(long)]
+    name: Option<String>,
+    /// Maximum concurrent jobs
+    #[arg(long, default_value_t = 1)]
+    slots: u32,
+    /// Models to advertise; auto-detected from the backend when omitted
+    #[arg(long, value_delimiter = ',')]
+    models: Vec<String>,
+}
+
+fn valid_server(server: &str) -> bool {
+    let rest = if let Some(rest) = server.strip_prefix("wss://") {
+        rest
+    } else if let Some(rest) = server.strip_prefix("ws://") {
+        rest
+    } else {
+        return false;
+    };
+    let host = rest.split(['/', '?']).next().unwrap_or("");
+    let host = host.rsplit('@').next().unwrap_or(host);
+    let host = host.split(':').next().unwrap_or(host);
+    server.starts_with("wss://") || matches!(host, "127.0.0.1" | "localhost" | "::1")
+}
+
+fn default_hostname() -> String {
+    std::env::var("COMPUTERNAME")
+        .or_else(|_| std::env::var("HOSTNAME"))
+        .unwrap_or_else(|_| "worker".to_string())
+        .to_lowercase()
+}
+
+async fn detect_models(client: &reqwest::Client, backend: &str) -> Result<Vec<String>> {
+    let url = format!("{}/models", backend.trim_end_matches('/'));
+    let response = client.get(&url).send().await.context("backend /models request failed")?;
+    let value: Value = response.json().await.context("backend /models was not valid JSON")?;
+    let mut models = Vec::new();
+    if let Some(list) = value.get("data").and_then(Value::as_array) {
+        for entry in list {
+            if let Some(id) = entry.get("id").and_then(Value::as_str) {
+                models.push(id.to_string());
+            }
+        }
+    }
+    models.sort();
+    models.dedup();
+    Ok(models)
+}
+
+#[tokio::main]
+async fn main() -> Result<()> {
+    let cli = Cli::parse();
+    if !valid_server(&cli.server) {
+        bail!("--server must be a wss:// URL, or ws:// to a loopback address");
+    }
+    let password = cli.token.clone()
+        .or_else(|| std::env::var("RELAY_OWNER_PASSWORD").ok())
+        .filter(|value| !value.trim().is_empty())
+        .context("provide --token or set RELAY_OWNER_PASSWORD")?;
+    let name = cli.name.clone().unwrap_or_else(default_hostname);
+    let slots = cli.slots.clamp(1, MAX_SLOTS);
+
+    tracing_subscriber::fmt()
+        .with_env_filter(tracing_subscriber::EnvFilter::try_from_default_env()
+            .unwrap_or_else(|_| tracing_subscriber::EnvFilter::new("info")))
+        .init();
+
+    let client = reqwest::Client::builder().build().context("cannot build the HTTP client")?;
+    let mut models = cli.models.clone();
+    if models.is_empty() {
+        models = detect_models(&client, &cli.backend).await?;
+    }
+    if models.is_empty() {
+        bail!("no models to advertise; pass --models or serve a /models endpoint");
+    }
+
+    let mut backoff = Duration::from_secs(1);
+    loop {
+        match run_connection(&cli, &password, &name, slots, &models, &client).await {
+            Ok(()) => {
+                tracing::warn!("disconnected from the relay; reconnecting");
+                backoff = Duration::from_secs(1);
+            }
+            Err(err) => tracing::warn!("relay connection failed: {err:#}"),
+        }
+        tokio::time::sleep(backoff).await;
+        backoff = (backoff * 2).min(Duration::from_secs(30));
+    }
+}
+
+async fn run_connection(cli: &Cli, password: &str, name: &str, slots: u32,
+                        models: &[String], client: &reqwest::Client) -> Result<()> {
+    let mut request = cli.server.as_str().into_client_request()?;
+    request.headers_mut().insert("Authorization",
+        HeaderValue::from_str(&format!("Bearer {password}"))?);
+    let (mut ws, _response) = connect_async(request).await.context("WebSocket handshake failed")?;
+
+    let register = WorkerFrame::Register {
+        protocol: relay::protocol::PROTOCOL,
+        owner: cli.owner.clone(),
+        name: name.to_string(),
+        slots,
+        models: models.to_vec(),
+    };
+    if ws.send(Message::text(serde_json::to_string(&register)?)).await.is_err() {
+        bail!("could not send the registration frame");
+    }
+
+    let worker_id = loop {
+        match ws.next().await {
+            Some(Ok(Message::Text(text))) => {
+                if let Ok(ServerFrame::Registered { id }) = serde_json::from_str::<ServerFrame>(&text) {
+                    break id;
+                }
+            }
+            Some(Ok(Message::Close(_))) | None => {
+                bail!("the relay closed the connection before confirming registration");
+            }
+            Some(Ok(_)) => {}
+            Some(Err(err)) => return Err(err.into()),
+        }
+    };
+    tracing::info!("registered worker {worker_id} as {name} ({slots} slot(s))");
+
+    let (frame_tx, mut frame_rx) = mpsc::unbounded_channel::<WorkerFrame>();
+    let mut jobs: HashMap<String, JoinHandle<()>> = HashMap::new();
+    let mut outbox: Vec<WorkerFrame> = Vec::new();
+    let mut closed = false;
+    while !closed {
+        jobs.retain(|_, handle| !handle.is_finished());
+        tokio::select! {
+            incoming = ws.next() => {
+                match incoming {
+                    Some(Ok(Message::Text(text))) => {
+                        match serde_json::from_str::<ServerFrame>(&text) {
+                            Ok(ServerFrame::Job { id, body }) => {
+                                let job_id = id.clone();
+                                let tx = frame_tx.clone();
+                                let handle = tokio::spawn(proxy_job(
+                                    id, body, cli.backend.clone(), client.clone(), tx));
+                                jobs.insert(job_id, handle);
+                            }
+                            Ok(ServerFrame::Cancel { id }) => {
+                                if let Some(handle) = jobs.remove(&id) {
+                                    handle.abort();
+                                }
+                                outbox.push(WorkerFrame::Cancelled { id });
+                            }
+                            Ok(ServerFrame::Registered { .. }) | Err(_) => {}
+                        }
+                    }
+                    Some(Ok(Message::Close(_))) | None | Some(Err(_)) => closed = true,
+                    Some(Ok(_)) => {}
+                }
+            }
+            frame = frame_rx.recv() => {
+                if let Some(frame) = frame {
+                    outbox.push(frame);
+                }
+            }
+        }
+        if closed {
+            break;
+        }
+        for frame in outbox.drain(..) {
+            match serde_json::to_string(&frame) {
+                Ok(text) => {
+                    if ws.send(Message::text(text)).await.is_err() {
+                        closed = true;
+                        break;
+                    }
+                }
+                Err(_) => {
+                    closed = true;
+                    break;
+                }
+            }
+        }
+    }
+    for (_, handle) in jobs.drain() {
+        handle.abort();
+    }
+    Ok(())
+}
+
+async fn proxy_job(id: String, body: Value, backend: String, client: reqwest::Client,
+                   tx: mpsc::UnboundedSender<WorkerFrame>) {
+    let url = format!("{}/chat/completions", backend.trim_end_matches('/'));
+    let streaming = body.get("stream").and_then(Value::as_bool).unwrap_or(false);
+    let started = Instant::now();
+    let response = match client.post(&url).json(&body).send().await {
+        Ok(response) => response,
+        Err(_) => {
+            let _ = tx.send(WorkerFrame::Error { id });
+            return;
+        }
+    };
+    let status = response.status().as_u16();
+    let content_type = response.headers()
+        .get(reqwest::header::CONTENT_TYPE)
+        .and_then(|value| value.to_str().ok())
+        .unwrap_or("application/json")
+        .split(';').next().unwrap_or("application/json")
+        .trim().to_string();
+    let _ = tx.send(WorkerFrame::Headers { id: id.clone(), status, content_type });
+
+    let mut tokens: u64 = 0;
+    if streaming {
+        let mut stream = response.bytes_stream();
+        let mut buffer = String::new();
+        while let Some(chunk) = stream.next().await {
+            let chunk = match chunk {
+                Ok(chunk) => chunk,
+                Err(_) => {
+                    let _ = tx.send(WorkerFrame::Error { id });
+                    return;
+                }
+            };
+            if chunk.is_empty() {
+                continue;
+            }
+            tokens += count_deltas(&mut buffer, &chunk);
+            for piece in chunk.chunks(CHUNK_SIZE) {
+                let _ = tx.send(WorkerFrame::Chunk {
+                    id: id.clone(),
+                    data: STANDARD.encode(piece),
+                });
+            }
+        }
+    } else {
+        match response.text().await {
+            Ok(text) => {
+                if let Ok(value) = serde_json::from_str::<Value>(&text) {
+                    tokens = value.get("usage")
+                        .and_then(|usage| usage.get("completion_tokens"))
+                        .and_then(Value::as_u64)
+                        .unwrap_or(0);
+                }
+                let _ = tx.send(WorkerFrame::Chunk {
+                    id: id.clone(),
+                    data: STANDARD.encode(text.as_bytes()),
+                });
+            }
+            Err(_) => {
+                let _ = tx.send(WorkerFrame::Error { id });
+                return;
+            }
+        }
+    }
+    let seconds = started.elapsed().as_secs_f64();
+    if tokens > 0 && seconds.is_finite() && seconds > 0.0 {
+        let _ = tx.send(WorkerFrame::Stats { id: id.clone(), tokens, seconds });
+    }
+    let _ = tx.send(WorkerFrame::End { id });
+}
+
+fn count_deltas(buffer: &mut String, chunk: &[u8]) -> u64 {
+    buffer.push_str(&String::from_utf8_lossy(chunk));
+    let mut count = 0u64;
+    let mut start = 0;
+    for (idx, ch) in buffer.char_indices() {
+        if ch == '\n' {
+            count += delta_tokens(&buffer[start..idx]);
+            start = idx + 1;
+        }
+    }
+    let rest = buffer[start..].to_string();
+    *buffer = rest;
+    count
+}
+
+fn delta_tokens(line: &str) -> u64 {
+    let line = line.trim_end_matches('\r');
+    let Some(payload) = line.strip_prefix("data:").map(str::trim) else {
+        return 0;
+    };
+    if payload.is_empty() || payload == "[DONE]" {
+        return 0;
+    }
+    let Ok(value) = serde_json::from_str::<Value>(payload) else {
+        return 0;
+    };
+    let Some(choices) = value.get("choices").and_then(Value::as_array) else {
+        return 0;
+    };
+    let mut count = 0u64;
+    for choice in choices {
+        let Some(content) = choice.get("delta").and_then(|delta| delta.get("content")) else {
+            continue;
+        };
+        match content {
+            Value::String(text) if !text.is_empty() => count += 1,
+            Value::Array(parts) => {
+                count += parts.iter()
+                    .filter(|part| part.get("text").and_then(Value::as_str).is_some_and(|t| !t.is_empty()))
+                    .count() as u64;
+            }
+            _ => {}
+        }
+    }
+    count
+}

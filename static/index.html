@@ -26,6 +26,7 @@
       <nav aria-label="Dashboard">
         <a href="#overview">Overview</a>
         <a href="#workers">Workers</a>
+        <a href="#owners">Owners</a>
         <a href="#playground">Playground</a>
         <a href="#activity">Activity</a>
       </nav>
@@ -33,25 +34,34 @@
     </aside>
     <main id="overview">
       <header class="page-header">
-        <div><h1>Overview</h1><p>Worker capacity and request activity</p></div>
+        <div><h1>Overview</h1><p>Owner-prioritized capacity and request activity</p></div>
         <span class="connection" id="connection" role="status">Connecting</span>
       </header>
       <div class="metrics">
         <article><p>Workers online</p><strong id="worker-count">0</strong></article>
         <article><p>Requests queued</p><strong id="waiting">0</strong></article>
         <article><p>Requests served</p><strong id="succeeded">0</strong></article>
-        <article><p>Fast → slow fallbacks</p><strong id="fallbacks">0</strong></article>
+        <article><p>Preemptions</p><strong id="preempts">0</strong></article>
       </div>
-      <section class="pools" aria-label="Pool capacity">
-        <article class="pool"><div><h2>Fast pool</h2><p>Falls back to slow when fast is full or offline</p></div><span id="fast-capacity" class="capacity"></span></article>
-        <article class="pool"><div><h2>Slow pool</h2><p>Uses slow workers only</p></div><span id="slow-capacity" class="capacity"></span></article>
-      </section>
       <section id="workers" class="panel">
-        <header class="section-header"><h2>Connected workers</h2><span>Live capacity</span></header>
+        <header class="section-header"><h2>Connected workers</h2><span>Measured tok/s from recent queries</span></header>
         <div class="table-wrap"><table>
-          <thead><tr><th>Worker</th><th>Pool</th><th>Models</th><th>Busy / total</th><th>Connected at</th></tr></thead>
+          <thead><tr><th>Worker</th><th>Owner</th><th>Models</th><th>Busy / slots</th><th>Benchmark</th><th>Avg tok/s</th><th>Online</th></tr></thead>
           <tbody id="worker-rows"></tbody>
         </table></div>
+      </section>
+      <section id="owners" class="panel">
+        <header class="section-header"><h2>Owners</h2><span>Each owner routes to their own machines first</span></header>
+        <div class="table-wrap"><table>
+          <thead><tr><th>Owner</th><th>Created</th><th>Actions</th></tr></thead>
+          <tbody id="owner-rows"></tbody>
+        </table></div>
+        <form id="owner-form" class="owner-form">
+          <input id="owner-name" placeholder="new owner name" autocomplete="off" required>
+          <input id="owner-password" type="text" placeholder="password (12+ chars)" autocomplete="off" required>
+          <button class="primary" type="submit">Add owner</button>
+        </form>
+        <p class="feedback" id="owner-feedback" role="status"></p>
       </section>
       <div class="details">
         <section id="playground" class="panel">
@@ -59,9 +69,13 @@
           <div class="playground-body">
             <form id="playground-form">
               <div class="form-row">
-                <label>Route<select id="pool"><option value="fast">Fast</option><option value="slow">Slow</option></select></label>
+                <label>Speed<select id="preference"><option value="fastest">Fastest</option><option value="slowest">Slowest</option></select></label>
                 <label>Model<select id="model" required></select></label>
               </div>
+              <label for="bearer">Owner password (Bearer)</label>
+              <input id="bearer" type="password" autocomplete="off" placeholder="owner password to route with priority">
+              <label for="cache-key">Cache key (optional, sticky routing)</label>
+              <input id="cache-key" type="text" autocomplete="off" placeholder="e.g. conversation id">
               <label for="prompt">Prompt</label>
               <textarea id="prompt" rows="3" required placeholder="Send a test prompt"></textarea>
               <div class="actions"><button id="send" class="primary" type="submit">Run prompt</button><button id="stop" type="button" class="secondary" hidden>Stop</button></div>
@@ -72,16 +86,17 @@
         <section class="panel api-panel">
           <header class="section-header"><h2>API endpoints</h2></header>
           <div class="api-body">
-            <div class="endpoint"><span>Fast base URL</span><code id="fast-url"></code><button class="secondary copy" type="button" data-target="fast-url" aria-label="Copy fast base URL">Copy</button></div>
-            <div class="endpoint"><span>Slow base URL</span><code id="slow-url"></code><button class="secondary copy" type="button" data-target="slow-url" aria-label="Copy slow base URL">Copy</button></div>
-            <p>Use your API token as the Bearer credential for <code>GET /models</code> and <code>POST /chat/completions</code>.</p>
+            <div class="endpoint"><span>Fastest base URL</span><code id="fast-url"></code><button class="secondary copy" type="button" data-target="fast-url" aria-label="Copy">Copy</button></div>
+            <div class="endpoint"><span>Slowest base URL</span><code id="slow-url"></code><button class="secondary copy" type="button" data-target="slow-url" aria-label="Copy">Copy</button></div>
+            <p>Use an owner password as the Bearer credential for <code>GET /v1/models</code> and <code>POST /v1/chat/completions</code>. Owners reach their own machines first; idle machines lend to others.</p>
+            <p>Run a worker: <code>relay-worker --server wss://HOST/ --owner NAME --backend http://127.0.0.1:11434/v1</code></p>
           </div>
         </section>
       </div>
       <section id="activity" class="panel">
         <header class="section-header"><h2>Recent requests</h2><span>Since relay startup</span></header>
         <div class="table-wrap"><table>
-          <thead><tr><th>Time</th><th>Model</th><th>Route</th><th>Worker</th><th>Status</th><th>Duration</th></tr></thead>
+          <thead><tr><th>Time</th><th>Model</th><th>Speed</th><th>Caller</th><th>Worker</th><th>Status</th><th>Duration</th></tr></thead>
           <tbody id="activity-rows"></tbody>
         </table></div>
       </section>

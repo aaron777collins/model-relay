@@ -1,0 +1,31 @@
+[Unit]
+Description=Model Relay - owner-prioritized OpenAI-compatible routing to local model workers
+Documentation=https://github.com/aaron777collins/model-relay
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=exec
+User=llmcloud
+Group=llmcloud
+WorkingDirectory=/opt/llm-cloud
+EnvironmentFile=/opt/llm-cloud/.env
+ExecStart=/opt/llm-cloud/target/release/relayd
+Restart=always
+RestartSec=3
+
+# Security hardening (the relay only binds 127.0.0.1:8395 behind nginx)
+NoNewPrivileges=true
+PrivateTmp=true
+ProtectSystem=full
+ProtectHome=true
+ProtectKernelTunables=true
+ProtectControlGroups=true
+RestrictSUIDSGID=true
+ReadWritePaths=/opt/llm-cloud/data
+
+# Resource limits appropriate for a small shared server
+LimitNOFILE=65536
+
+[Install]
+WantedBy=multi-user.target
