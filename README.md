@@ -83,7 +83,8 @@ curl -b cookies -X POST http://127.0.0.1:8395/api/owners \
 ```
 
 Owners can be listed in the dashboard, deleted, or have passwords reset
-(`DELETE /api/owners/{name}`, `POST /api/owners/{name}/password`).
+(`DELETE /api/owners/{name}`, `POST /api/owners/{name}/password`). Owner
+passwords must be 8–256 printable ASCII characters.
 
 ### 3. Attach a worker
 
