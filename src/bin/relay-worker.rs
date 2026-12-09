@@ -101,7 +101,9 @@ async fn detect_models(client: &reqwest::Client, backend: &str) -> Result<Vec<St
 
 async fn detect_props_context(client: &reqwest::Client, backend: &str,
                               model: &str) -> Option<u64> {
-    let mut url = url::Url::parse(&format!("{}/props", backend.trim_end_matches('/'))).ok()?;
+    let root = backend.trim_end_matches('/');
+    let root = root.strip_suffix("/v1").unwrap_or(root);
+    let mut url = url::Url::parse(&format!("{root}/props")).ok()?;
     url.query_pairs_mut().append_pair("model", model);
     let response = client.get(url.as_str()).send().await.ok()?;
     let value: Value = response.json().await.ok()?;
