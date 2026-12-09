@@ -53,6 +53,7 @@ pub enum Downstream {
 pub struct Session {
     pub caller: Option<String>,
     pub key_id: Option<String>,
+    pub min_context: u64,
     pub preference: String,
     pub cache_key: Option<String>,
     pub model: String,
@@ -63,9 +64,11 @@ pub struct Session {
 }
 
 impl Session {
+    #[allow(clippy::too_many_arguments)]
     pub fn new(
         caller: Option<String>,
         key_id: Option<String>,
+        min_context: u64,
         preference: String,
         cache_key: Option<String>,
         model: String,
@@ -76,6 +79,7 @@ impl Session {
         let session = Arc::new(Self {
             caller,
             key_id,
+            min_context,
             preference,
             cache_key,
             model,
@@ -143,6 +147,7 @@ pub struct WorkerState {
     pub owner: String,
     pub slots: u32,
     pub models: Vec<String>,
+    pub contexts: HashMap<String, u64>,
     pub connected_at: f64,
     pub last_assigned: AtomicU64,
     pub cmd: mpsc::UnboundedSender<ServerFrame>,
@@ -153,13 +158,14 @@ pub struct WorkerState {
 
 impl WorkerState {
     pub fn new(name: String, owner: String, slots: u32, models: Vec<String>,
-               cmd: mpsc::UnboundedSender<ServerFrame>) -> Self {
+               contexts: HashMap<String, u64>, cmd: mpsc::UnboundedSender<ServerFrame>) -> Self {
         Self {
             id: String::new(),
             name,
             owner,
             slots,
             models,
+            contexts,
             connected_at: epoch(),
             last_assigned: AtomicU64::new(0),
             cmd,
@@ -235,6 +241,16 @@ struct Core {
 
 fn epoch() -> f64 {
     SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_secs_f64()).unwrap_or_default()
+}
+
+pub fn human_context(value: u64) -> String {
+    if value >= 1024 * 1024 && value % (1024 * 1024) == 0 {
+        format!("{}M", value / (1024 * 1024))
+    } else if value >= 1024 && value % 1024 == 0 {
+        format!("{}K", value / 1024)
+    } else {
+        value.to_string()
+    }
 }
 
 pub struct RelayCore {
@@ -382,12 +398,21 @@ impl RelayCore {
                 let eligible: Vec<Arc<WorkerState>> = core.workers.values()
                     .filter(|w| !w.closing.load(Ordering::Relaxed)
                         && w.models.iter().any(|m| m == &session.model)
+                        && (session.min_context == 0
+                            || w.contexts.get(&session.model).copied().unwrap_or(0)
+                                >= session.min_context)
                         && exclude.as_deref().map(|e| e != w.id.as_str()).unwrap_or(true))
                     .cloned()
                     .collect();
                 if eligible.is_empty() {
-                    return Err(RelayError::new(503, "no_worker",
-                        format!("No connected worker serves the model {}.", session.model)));
+                    return Err(if session.min_context > 0 {
+                        RelayError::new(503, "no_worker_sized",
+                            format!("No connected worker serves {} with at least {} context.",
+                                session.model, human_context(session.min_context)))
+                    } else {
+                        RelayError::new(503, "no_worker",
+                            format!("No connected worker serves the model {}.", session.model))
+                    });
                 }
                 let sticky_id: Option<String> = session.cache_key.as_ref().and_then(|key|
                     core.sticky.iter().find(|(k, _)| k == key).map(|(_, wid)| wid.clone()));
@@ -643,7 +668,7 @@ impl RelayCore {
             "temperature": 0,
         });
         let (session, mut rx) = Session::new(
-            None, None, SPEED_FASTEST.to_string(), None, model, body, JobKind::Benchmark);
+            None, None, 0, SPEED_FASTEST.to_string(), None, model, body, JobKind::Benchmark);
         let lease = match self.reserve(session, false, Duration::from_secs(2), None).await {
             Ok(lease) => lease,
             Err(_) => return,
@@ -685,12 +710,21 @@ impl RelayCore {
         }
     }
 
-    pub fn models(&self) -> Vec<String> {
+    pub fn models_with_context(&self, min_context: u64) -> Vec<(String, u64)> {
         let core = self.lock();
-        let mut names: Vec<String> = core.workers.values().flat_map(|worker| worker.models.clone()).collect();
-        names.sort();
-        names.dedup();
-        names
+        let mut contexts: HashMap<String, u64> = HashMap::new();
+        for worker in core.workers.values() {
+            for model in &worker.models {
+                let known = worker.contexts.get(model).copied().unwrap_or(0);
+                let entry = contexts.entry(model.clone()).or_insert(0);
+                *entry = (*entry).max(known);
+            }
+        }
+        let mut pairs: Vec<(String, u64)> = contexts.into_iter()
+            .filter(|(_, best)| min_context == 0 || *best >= min_context)
+            .collect();
+        pairs.sort();
+        pairs
     }
 
     pub fn status(&self) -> serde_json::Value {

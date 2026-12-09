@@ -106,6 +106,7 @@
             <div class="endpoint"><span>Fastest base URL</span><code id="fast-url"></code><button class="secondary copy" type="button" data-target="fast-url" aria-label="Copy">Copy</button></div>
             <div class="endpoint"><span>Slowest base URL</span><code id="slow-url"></code><button class="secondary copy" type="button" data-target="slow-url" aria-label="Copy">Copy</button></div>
             <p>Use an owner password or an API key (<code>relay-…</code>, created under Keys &amp; usage) as the Bearer credential for <code>GET /v1/models</code> and <code>POST /v1/chat/completions</code>. Owners reach their own machines first; idle machines lend to others.</p>
+            <p>Route tokens: <code>/fast/</code>, <code>/slow/</code>, or context floors like <code>/256k/v1/chat/completions</code> — up to two tokens, any order. <code>GET /256k/v1/models</code> lists models meeting the floor.</p>
             <p>Run a worker: <code>relay-worker --server wss://HOST/ --owner NAME --backend http://127.0.0.1:11434/v1</code></p>
           </div>
         </section>

@@ -1,3 +1,4 @@
+use std::collections::HashMap;
 use std::time::{Duration, Instant};
 
 use axum::body::Bytes;
@@ -8,7 +9,7 @@ use axum::response::Response;
 
 use super::{authenticate, error_response, unauthorized, Auth, AppState};
 use crate::owners::Owner;
-use crate::protocol::{RelayError, ServerFrame, WorkerFrame, MAX_MODELS, MAX_SLOTS, PROTOCOL};
+use crate::protocol::{RelayError, ServerFrame, WorkerFrame, MAX_CONTEXT, MAX_MODELS, MAX_SLOTS, PROTOCOL};
 use crate::scheduling::WorkerState;
 
 const MAX_WORKER_NAME: usize = 64;
@@ -71,7 +72,7 @@ fn validate_register(owner: &Owner, protocol: u32, who: &str, name: &str, slots:
 }
 
 async fn handle_worker(mut socket: WebSocket, state: AppState, owner: Owner) {
-    let Some(WorkerFrame::Register { protocol, owner: who, name, slots, models }) =
+    let Some(WorkerFrame::Register { protocol, owner: who, name, slots, models, contexts }) =
         recv_frame(&mut socket).await
     else {
         return;
@@ -83,8 +84,12 @@ async fn handle_worker(mut socket: WebSocket, state: AppState, owner: Owner) {
             return;
         }
     };
+    let contexts: HashMap<String, u64> = contexts.into_iter()
+        .filter(|(model, ctx)| models.contains(model) && *ctx > 0 && *ctx <= MAX_CONTEXT)
+        .collect();
     let (cmd, mut cmd_rx) = tokio::sync::mpsc::unbounded_channel();
-    let worker = match state.core.attach(WorkerState::new(name, owner.name.clone(), slots, models, cmd)) {
+    let worker = match state.core.attach(WorkerState::new(
+        name, owner.name.clone(), slots, models, contexts, cmd)) {
         Ok(worker) => worker,
         Err(err) => {
             let _ = socket.send(Message::text(err.payload().to_string())).await;

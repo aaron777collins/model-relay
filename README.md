@@ -124,6 +124,7 @@ and re-advertises on every connect.
 | `--name` | hostname | Friendly machine name on the dashboard. |
 | `--slots` | `1` | Max concurrent jobs (1–8). |
 | `--models` | auto-detect | Comma-separated model IDs to advertise. |
+| `--context` | auto-detect | Declare context windows `NAME=SIZE` (e.g. `qwen4=1m`); overrides detection. |
 
 ### 4. Call the API
 
@@ -136,6 +137,29 @@ curl https://relay.example.com/v1/chat/completions \
   -H 'Content-Type: application/json' \
   -d '{"model":"llama3.2:3b","messages":[{"role":"user","content":"Hi"}]}'
 ```
+
+#### Route tokens
+
+Optionally prefix the path with up to two tokens, in any order — bodies stay
+standard OpenAI:
+
+| Token | Meaning |
+|---|---|
+| `fast` | prefer the fastest eligible workers (the default) |
+| `slow` | prefer the slowest eligible workers |
+| `256k`, `1m`, … | context floor: only workers advertising at least that context for the model |
+
+```text
+POST /256k/v1/chat/completions       fastest worker with >=256k (262144) context
+POST /slow/1m/v1/chat/completions    slowest worker with >=1M context
+GET  /256k/v1/models                 models that meet the floor (min_context metadata)
+```
+
+Workers detect their context automatically (llama.cpp `/props`, Ollama
+`/api/show`) or declare it with `--context NAME=256k` (`k`/`m` are binary).
+A tier route answers 503 when no connected worker meets the floor — it never
+silently under-serves. The `x-relay-preference` header still overrides the
+`fast`/`slow` token; unknown or >2 tokens are 404.
 
 ## Endpoints
 

@@ -12,7 +12,9 @@ use tokio_tungstenite::tungstenite::client::IntoClientRequest;
 use tokio_tungstenite::tungstenite::http::HeaderValue;
 use tokio_tungstenite::{connect_async, tungstenite::Message};
 
-use relay::protocol::{ServerFrame, WorkerFrame, CHUNK_SIZE, MAX_SLOTS};
+use relay::protocol::{
+    parse_context_size, ServerFrame, WorkerFrame, CHUNK_SIZE, MAX_CONTEXT, MAX_SLOTS,
+};
 
 #[derive(Parser)]
 #[command(name = "relay-worker", about = "Attach a local model machine to a model relay")]
@@ -39,6 +41,10 @@ struct Cli {
     /// Models to advertise; auto-detected from the backend when omitted
     #[arg(long, value_delimiter = ',')]
     models: Vec<String>,
+    /// Declare a context window as NAME=SIZE (e.g. qwen4=1m or my-model=262144);
+    /// k/m suffixes are binary (256k = 262144). Overrides auto-detection.
+    #[arg(long, value_delimiter = ',')]
+    context: Vec<String>,
 }
 
 fn valid_server(server: &str) -> bool {
@@ -93,6 +99,45 @@ async fn detect_models(client: &reqwest::Client, backend: &str) -> Result<Vec<St
     Ok(models)
 }
 
+async fn detect_props_context(client: &reqwest::Client, backend: &str,
+                              model: &str) -> Option<u64> {
+    let mut url = url::Url::parse(&format!("{}/props", backend.trim_end_matches('/'))).ok()?;
+    url.query_pairs_mut().append_pair("model", model);
+    let response = client.get(url.as_str()).send().await.ok()?;
+    let value: Value = response.json().await.ok()?;
+    let tokens = value.get("n_ctx").and_then(Value::as_u64).or_else(|| value
+        .get("default_generation_settings")
+        .and_then(|settings| settings.get("n_ctx"))
+        .and_then(Value::as_u64))?;
+    if tokens > 0 && tokens <= MAX_CONTEXT {
+        Some(tokens)
+    } else {
+        None
+    }
+}
+
+async fn detect_ollama_context(client: &reqwest::Client, backend: &str,
+                               model: &str) -> Option<u64> {
+    let root = backend.trim_end_matches('/');
+    let root = root.strip_suffix("/v1").unwrap_or(root);
+    let response = client.post(format!("{root}/api/show"))
+        .json(&serde_json::json!({"model": model}))
+        .send().await.ok()?;
+    let value: Value = response.json().await.ok()?;
+    let info = value.get("model_info")?.as_object()?;
+    let mut best = 0u64;
+    for (key, entry) in info {
+        if key.ends_with(".context_length") {
+            best = best.max(entry.as_u64().unwrap_or(0));
+        }
+    }
+    if best > 0 && best <= MAX_CONTEXT {
+        Some(best)
+    } else {
+        None
+    }
+}
+
 #[tokio::main]
 async fn main() -> Result<()> {
     let cli = Cli::parse();
@@ -120,10 +165,43 @@ async fn main() -> Result<()> {
     if models.is_empty() {
         bail!("no models to advertise; pass --models or serve a /models endpoint");
     }
+    let mut contexts: HashMap<String, u64> = HashMap::new();
+    for entry in &cli.context {
+        match entry.split_once('=') {
+            Some((model, size)) => match parse_context_size(size) {
+                Some(value) => {
+                    contexts.insert(model.trim().to_string(), value);
+                }
+                None => tracing::warn!("ignoring --context {entry:?}: cannot parse the size"),
+            },
+            None => tracing::warn!("ignoring --context {entry:?}: expected NAME=SIZE"),
+        }
+    }
+    for model in &models {
+        if contexts.contains_key(model) {
+            continue;
+        }
+        match detect_props_context(&client, &cli.backend, model).await {
+            Some(value) => {
+                contexts.insert(model.clone(), value);
+            }
+            None => match detect_ollama_context(&client, &cli.backend, model).await {
+                Some(value) => {
+                    contexts.insert(model.clone(), value);
+                }
+                None => tracing::warn!(
+                    "no context window found for {model}; context-tier routes will not serve it"),
+            },
+        }
+    }
+    contexts.retain(|model, _| models.iter().any(|advertised| advertised == model));
+    for (model, value) in &contexts {
+        tracing::info!("context window for {model}: {value} tokens");
+    }
 
     let mut backoff = Duration::from_secs(1);
     loop {
-        match run_connection(&endpoint, &cli, &password, &name, slots, &models, &client).await {
+        match run_connection(&endpoint, &cli, &password, &name, slots, &models, &contexts, &client).await {
             Ok(()) => {
                 tracing::warn!("disconnected from the relay; reconnecting");
                 backoff = Duration::from_secs(1);
@@ -135,8 +213,10 @@ async fn main() -> Result<()> {
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn run_connection(endpoint: &str, cli: &Cli, password: &str, name: &str, slots: u32,
-                        models: &[String], client: &reqwest::Client) -> Result<()> {
+                        models: &[String], contexts: &HashMap<String, u64>,
+                        client: &reqwest::Client) -> Result<()> {
     let mut request = endpoint.into_client_request()?;
     request.headers_mut().insert("Authorization",
         HeaderValue::from_str(&format!("Bearer {password}"))?);
@@ -148,6 +228,7 @@ async fn run_connection(endpoint: &str, cli: &Cli, password: &str, name: &str, s
         name: name.to_string(),
         slots,
         models: models.to_vec(),
+        contexts: contexts.clone(),
     };
     if ws.send(Message::text(serde_json::to_string(&register)?)).await.is_err() {
         bail!("could not send the registration frame");

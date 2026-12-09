@@ -12,7 +12,9 @@ use serde_json::{json, Value};
 use tokio::sync::mpsc;
 
 use super::{authenticate, epoch_secs, error_response, Auth, AppState};
-use crate::protocol::{RelayError, MAX_REQUEST, SPEED_FASTEST, SPEED_SLOWEST};
+use crate::protocol::{
+    parse_route_tokens, RelayError, RouteOptions, MAX_REQUEST, SPEED_FASTEST, SPEED_SLOWEST,
+};
 use crate::scheduling::{Activity, Downstream, JobKind, Lease, RelayCore, Session};
 
 pub struct LeaseGuard {
@@ -38,7 +40,7 @@ impl Drop for LeaseGuard {
     }
 }
 
-fn preference_for(headers: &HeaderMap, path: &str) -> String {
+fn preference_for(headers: &HeaderMap, options: RouteOptions) -> String {
     if let Some(value) = headers.get("x-relay-preference").and_then(|v| v.to_str().ok()) {
         let value = value.trim().to_ascii_lowercase();
         if value == SPEED_SLOWEST {
@@ -48,11 +50,28 @@ fn preference_for(headers: &HeaderMap, path: &str) -> String {
             return SPEED_FASTEST.to_string();
         }
     }
-    if path.contains("/slow/") {
+    if options.slowest {
         SPEED_SLOWEST.to_string()
     } else {
         SPEED_FASTEST.to_string()
     }
+}
+
+fn route_options(path: &str, suffix: &[&str]) -> Option<RouteOptions> {
+    let segments: Vec<&str> = path.split('/').filter(|segment| !segment.is_empty()).collect();
+    if segments.len() < suffix.len() || &segments[segments.len() - suffix.len()..] != suffix {
+        return None;
+    }
+    let prefix = &segments[..segments.len() - suffix.len()];
+    if prefix.len() > 2 {
+        return None;
+    }
+    let tokens: Vec<String> = prefix.iter().map(|segment| segment.to_string()).collect();
+    parse_route_tokens(&tokens)
+}
+
+fn not_found() -> axum::response::Response {
+    error_response(RelayError::new(404, "not_found", "No such endpoint."))
 }
 
 fn record(state: &AppState, session: &Session, worker: &str, started: Instant, status: u16) {
@@ -94,12 +113,23 @@ pub async fn healthz() -> Response {
     Json(json!({"status": "ok"})).into_response()
 }
 
-pub async fn list_models(State(state): State<AppState>, headers: HeaderMap) -> Response {
+pub async fn list_models(State(state): State<AppState>, request: Request) -> Response {
+    let (parts, _) = request.into_parts();
+    let headers = parts.headers;
     if let Err(err) = authenticate(&state, &headers) {
         return error_response(err);
     }
-    let data: Vec<Value> = state.core.models().into_iter()
-        .map(|id| json!({"id": id, "object": "model", "owned_by": "relay"}))
+    let Some(options) = route_options(parts.uri.path(), &["v1", "models"]) else {
+        return not_found();
+    };
+    let data: Vec<Value> = state.core.models_with_context(options.min_context).into_iter()
+        .map(|(id, context)| {
+            let mut entry = json!({"id": id, "object": "model", "owned_by": "relay"});
+            if context > 0 {
+                entry["min_context"] = json!(context);
+            }
+            entry
+        })
         .collect();
     Json(json!({"object": "list", "data": data})).into_response()
 }
@@ -111,6 +141,9 @@ pub async fn chat_completions(State(state): State<AppState>, request: Request) -
     let auth = match authenticate(&state, &headers) {
         Ok(auth) => auth,
         Err(err) => return error_response(err),
+    };
+    let Some(options) = route_options(&path, &["v1", "chat", "completions"]) else {
+        return not_found();
     };
     let caller = match &auth {
         Auth::Owner(owner) => Some(owner.name.clone()),
@@ -137,11 +170,12 @@ pub async fn chat_completions(State(state): State<AppState>, request: Request) -
         None => return error_response(
             RelayError::new(400, "missing_model", "A model is required.")),
     };
-    let preference = preference_for(&headers, &path);
+    let preference = preference_for(&headers, options);
     let cache_key = headers.get("x-relay-cache-key")
         .and_then(|v| v.to_str().ok()).map(str::to_string);
     let (session, rx) = Session::new(
-        caller, key_id, preference.clone(), cache_key, model.clone(), parsed, JobKind::Chat);
+        caller, key_id, options.min_context, preference.clone(), cache_key, model.clone(),
+        parsed, JobKind::Chat);
     let started = Instant::now();
     let lease = match state.core.reserve(session.clone(), allow_preempt,
                                          crate::scheduling::WAIT, None).await {

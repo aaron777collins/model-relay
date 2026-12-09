@@ -1,4 +1,5 @@
 use serde::{Deserialize, Serialize};
+use std::collections::HashMap;
 use subtle::ConstantTimeEq;
 
 pub const PROTOCOL: u32 = 2;
@@ -20,9 +21,53 @@ pub const BENCHMARK_TOKENS: u32 = 32;
 pub const CACHE_KEYS: usize = 512;
 pub const SPEED_FASTEST: &str = "fastest";
 pub const SPEED_SLOWEST: &str = "slowest";
+pub const MAX_CONTEXT: u64 = 1 << 30;
+
+pub fn parse_context_size(raw: &str) -> Option<u64> {
+    let raw = raw.trim();
+    let (digits, multiplier) = if let Some(rest) = raw.strip_suffix(['k', 'K']) {
+        (rest, 1024u64)
+    } else if let Some(rest) = raw.strip_suffix(['m', 'M']) {
+        (rest, 1024 * 1024)
+    } else {
+        (raw, 1u64)
+    };
+    if digits.is_empty() || !digits.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    let value = digits.parse::<u64>().ok()?;
+    if value == 0 || value > MAX_CONTEXT / multiplier {
+        return None;
+    }
+    Some(value * multiplier)
+}
 
 pub fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
     a.len() == b.len() && bool::from(a.ct_eq(b))
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct RouteOptions {
+    pub slowest: bool,
+    pub min_context: u64,
+}
+
+pub fn parse_route_tokens(tokens: &[String]) -> Option<RouteOptions> {
+    if tokens.len() > 2 {
+        return None;
+    }
+    let mut options = RouteOptions::default();
+    for token in tokens {
+        let token = token.to_ascii_lowercase();
+        if token == "fast" {
+            options.slowest = false;
+        } else if token == "slow" {
+            options.slowest = true;
+        } else {
+            options.min_context = parse_context_size(&token)?;
+        }
+    }
+    Some(options)
 }
 
 #[derive(Debug)]
@@ -60,6 +105,8 @@ pub enum WorkerFrame {
         name: String,
         slots: u32,
         models: Vec<String>,
+        #[serde(default)]
+        contexts: HashMap<String, u64>,
     },
     Stats {
         id: String,
