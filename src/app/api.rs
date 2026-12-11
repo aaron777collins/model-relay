@@ -126,7 +126,14 @@ pub async fn list_models(State(state): State<AppState>, request: Request) -> Res
         .map(|(id, context)| {
             let mut entry = json!({"id": id, "object": "model", "owned_by": "relay"});
             if context > 0 {
+                // `min_context` is the relay's original key (used by tier routing).
+                // `context_length` is the standard OpenAI-compatible key that
+                // generic clients (Hermes, most chat UIs) probe for — without it
+                // they fall back to family defaults and under-report the window.
+                // NOTE: this is the largest window any connected worker serves;
+                // tier tokens (/256k/...) remain the way to *require* a floor.
                 entry["min_context"] = json!(context);
+                entry["context_length"] = json!(context);
             }
             entry
         })
