@@ -52,6 +52,11 @@ loopback), so machines behind NAT or firewalls need no ports forwarded.
 
 ## Quick start
 
+> Running your own inference node behind this relay? See
+> [`docs/STRATA-NODE-SETUP-GUIDE.md`](docs/STRATA-NODE-SETUP-GUIDE.md)
+> for the full Strata node setup (model download, tuned serve flags,
+> benchmarks, and worker-attachment checklist).
+
 ### 1. Run the server
 
 ```bash
@@ -101,6 +106,11 @@ included) when the key is revoked or the owner is deleted.
 
 On any machine with a local OpenAI-compatible model server (Ollama,
 LM Studio, vLLM, llama-swap, ...):
+
+> **Setting up a GPU node running Qwen4-35B-A3B via Strata?** Follow
+> [`docs/STRATA-NODE-SETUP-GUIDE.md`](docs/STRATA-NODE-SETUP-GUIDE.md) —
+> SSD-vs-HDD placement, tuned flags (`--kv k8v4`, MTP, 256k context),
+> benchmarking, troubleshooting, and a pre-flight checklist for this relay.
 
 ```bash
 relay-worker \
