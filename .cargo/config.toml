@@ -1,0 +1,7 @@
+[target.x86_64-unknown-linux-gnu]
+linker = "zigcc-x86_64-linux-gnu"
+
+[target.x86_64-unknown-linux-gnu.env]
+CC_x86_64-unknown-linux-gnu = "x86_64-linux-gnu-gcc"
+CXX_x86_64-unknown-linux-gnu = "x86_64-linux-gnu-g++"
+AR_x86_64-unknown-linux-gnu = "zig ar"

@@ -11,20 +11,23 @@ h1,h2,p{margin:0}
 h1{font-size:clamp(30px,4vw,42px);font-weight:680;letter-spacing:-.055em;line-height:1.13}
 h2{font-size:17px;letter-spacing:-.025em}
 code,pre,.capacity,td:last-child{font-family:"SFMono-Regular",Consolas,monospace}
-.layout{display:grid;grid-template-columns:218px minmax(0,1fr);min-height:100vh}
-.sidebar{position:sticky;top:0;height:100vh;background:var(--nav);color:#f4f9f5;display:flex;flex-direction:column;gap:50px;padding:30px 22px}
+.layout{display:block;min-height:100vh}
+.sidebar{position:sticky;top:0;z-index:20;background:var(--nav);color:#f4f9f5;display:flex;align-items:center;gap:16px;padding:10px 22px;flex-wrap:wrap}
 .brand{font-size:20px;font-weight:670;letter-spacing:-.045em;display:flex;align-items:center;gap:11px;white-space:nowrap}
-.mark{width:30px;height:30px;display:inline-flex;flex:none;align-items:center;justify-content:center;gap:3px;background:#cbe9d4;border-radius:8px;color:#254734}
-.mark i{width:3px;border-radius:3px;background:currentColor;height:9px;transform:rotate(23deg)}
-.mark i:nth-child(2){height:16px}
-.mark i:nth-child(3){height:12px}
-.sidebar nav{display:grid;gap:5px}
-.sidebar nav a,.ghost{border-radius:8px;padding:11px 12px;color:#d4dfd8;font-size:14px;font-weight:560}
+/* Brand mark: transparent ring+keyhole PNGs, no tile. Two variants —
+   light scheme (deep green + mint) on light surfaces, dark scheme
+   (pale + mint, pale keyhole) on the dark sidebar. Dec 19 logo set. */
+.mark{width:30px;height:30px;flex:none;display:block;object-fit:contain}
+.mark-dark{display:none}
+.sidebar .mark-light{display:none}
+.sidebar .mark-dark{display:block}
+.sidebar nav{display:flex;align-items:center;gap:4px;flex:1 1 auto;min-width:0;overflow-x:auto;scrollbar-width:thin}
+.sidebar nav a,.ghost{border-radius:8px;padding:8px 12px;color:#d4dfd8;font-size:14px;font-weight:560;white-space:nowrap;flex:none}
 .sidebar nav a:hover,.sidebar nav a[aria-current]{background:#30443a;color:#f6fff8}
-.ghost{margin-top:auto;background:none;border:1px solid #506059;text-align:left}
+.ghost{margin-left:auto;background:none;border:1px solid #506059;text-align:center}
 .ghost:hover{background:#30443a}
-main{width:min(100%,1460px);padding:36px clamp(20px,4vw,58px) 46px;margin-inline:auto;display:grid;gap:20px;align-content:start}
-section[id]{scroll-margin-top:18px}
+main{width:min(100%,1460px);padding:36px clamp(20px,4vw,58px) 46px;margin-inline:auto;display:grid;grid-template-columns:minmax(0,1fr);gap:20px;align-content:start}
+section[id]{scroll-margin-top:64px}
 .page-header{display:flex;justify-content:space-between;align-items:center;gap:14px;margin-bottom:5px}
 .page-header p{margin-top:8px;color:var(--muted)}
 .connection,.capacity,.tag{display:inline-flex;align-items:center;gap:7px;padding:6px 10px;border-radius:7px;background:var(--pale);color:var(--green);font-size:12px;font-weight:620;white-space:nowrap}
@@ -41,8 +44,8 @@ section[id]{scroll-margin-top:18px}
 .pool:nth-child(2){border-left-color:#c59071}
 .pool p{margin-top:5px}
 .capacity{background:#f1f4ef;color:#36473e}
-.section-header{display:flex;justify-content:space-between;align-items:center;padding:17px 19px;gap:12px;border-bottom:1px solid var(--line)}
-.section-header span{font-size:12px;color:var(--muted);white-space:nowrap}
+.section-header{display:flex;justify-content:space-between;align-items:center;flex-wrap:wrap;padding:17px 19px;gap:6px 12px;border-bottom:1px solid var(--line)}
+.section-header span{font-size:12px;color:var(--muted);white-space:normal;overflow-wrap:anywhere}
 .table-wrap{overflow:auto}
 table{width:100%;border-collapse:collapse;white-space:nowrap;text-align:left}
 th,td{padding:11px 13px;border-bottom:1px solid #edf0ec;font-size:13px}
@@ -52,12 +55,24 @@ th{background:#f8faf7;color:var(--muted);font-weight:600;font-size:12px}
 tr:last-child td{border-bottom:0}
 td.models{white-space:normal;min-width:140px;overflow-wrap:anywhere}
 td.empty{padding:22px 19px;color:var(--muted);font-family:inherit}
+/* Effective tok/s column: the speed credits are paid on — give it the accent. */
+th.effective{color:var(--green);font-weight:700}
+.speed-effective{color:var(--green);font-weight:650;font-variant-numeric:tabular-nums}
 .details{grid-template-columns:minmax(0,1.25fr) minmax(0,1fr);align-items:start}
 .playground-body,.api-body{padding:17px 19px}
 form,label{display:grid;gap:7px}
 label{color:#394740;font-size:13px;font-weight:600}
 .form-row{display:grid;grid-template-columns:minmax(95px,1fr) minmax(0,2fr);gap:10px;margin-bottom:6px}
 input,textarea,select{display:block;width:100%;min-width:0;border:1px solid #cfd9d1;border-radius:8px;background:#fff;padding:9px 10px;color:var(--ink);font-weight:400}
+/* Password visibility toggle (eye icon) — Dec 18 */
+.pw-wrap{position:relative}
+.pw-wrap>input{padding-right:44px}
+.pw-toggle{position:absolute;right:5px;top:50%;transform:translateY(-50%);display:inline-flex;align-items:center;justify-content:center;width:34px;height:34px;padding:0;border:0;border-radius:7px;background:none;color:#5c6b63;cursor:pointer}
+.pw-toggle:hover{background:#eef2ec;color:var(--ink)}
+.pw-toggle svg{width:18px;height:18px;display:block}
+.pw-toggle .pw-icon-off{display:none}
+.pw-toggle[aria-pressed="true"] .pw-icon-on{display:none}
+.pw-toggle[aria-pressed="true"] .pw-icon-off{display:block}
 textarea{resize:vertical}
 .actions{display:flex;gap:9px;margin-top:5px}
 .primary,.secondary{padding:8px 12px;border-radius:8px;font-weight:630;border:1px solid transparent}
@@ -73,14 +88,22 @@ textarea{resize:vertical}
 .signin{min-height:100vh;display:grid;place-items:center;padding:24px;background:radial-gradient(ellipse at 50% 30%,#e1f0e5,var(--bg) 65%)}
 .signin-card{width:min(100%,408px);padding:32px;background:white;border:1px solid var(--line);border-radius:20px;box-shadow:0 20px 70px #21433013}
 .signin-card h1{margin:13px 0 27px}
-.signin-card button{margin-top:6px}
+#login-submit{margin-top:6px}
+/* Ghost buttons inside the white signin card ("Back to sign in", "Resend
+   verification email") need light-background styling — the bare .ghost colors
+   (#d4dfd8 text) are designed for the dark sidebar and were near-invisible
+   on white. Dec 18. */
+.signin-card .ghost{margin-top:14px;width:100%;padding:10px 12px;border-radius:8px;
+  background:#fff;border:1px solid var(--line);color:var(--ink);text-align:center;font-weight:600}
+.signin-card .ghost:hover{background:#f2f5f0}
 .feedback{color:var(--rust);font-size:13px}
+.hint{color:var(--muted,#8a8f98);font-size:12px;font-weight:400}
 .signin-docs{margin-top:18px;padding-top:14px;border-top:1px solid var(--line);font-size:12px;color:var(--muted);display:flex;flex-wrap:wrap;gap:6px 10px}
 .signin-docs a{color:var(--green);font-weight:560}
 .signin-docs a:hover{text-decoration:underline}
 .feedback:empty{display:none}
-@media(max-width:1000px){.layout{grid-template-columns:174px minmax(0,1fr)}.sidebar{padding-inline:15px}.details{grid-template-columns:1fr}}
-@media(max-width:740px){.layout{display:block}.sidebar{position:static;height:auto;display:grid;grid-template-columns:1fr auto;gap:10px;padding:13px 17px}.sidebar nav{grid-row:2;grid-column:1/-1;display:flex;overflow:auto}.sidebar nav a{padding:7px 9px}.ghost{grid-column:2;grid-row:1;padding:6px 8px}main{padding-top:23px}.metrics{grid-template-columns:repeat(2,minmax(0,1fr))}.pools{grid-template-columns:1fr}.page-header p{font-size:13px}}
+@media(max-width:1000px){.sidebar{padding-inline:15px}.details{grid-template-columns:1fr}}
+@media(max-width:740px){.brand{font-size:17px}.sidebar{gap:10px;padding:8px 13px}.sidebar nav a{padding:7px 9px}.ghost{padding:6px 10px}main{padding-top:23px}.metrics{grid-template-columns:repeat(2,minmax(0,1fr))}.pools{grid-template-columns:1fr}.page-header p{font-size:13px}}
 @media(prefers-reduced-motion:no-preference){html{scroll-behavior:smooth}}
 .secondary.danger{color:var(--rust);border-color:#e7c9bb}
 .secondary.danger:hover{background:var(--peach)}
@@ -147,3 +170,107 @@ a.secondary.big{display:inline-flex;align-items:center;font-weight:630}
 .landing-footer .ghost{margin:0;background:none;border:1px solid var(--line);color:var(--ink);padding:8px 14px;border-radius:8px;font-weight:600}
 .landing-footer .ghost:hover{background:#f2f5f0}
 @media(max-width:760px){.landing-cols{grid-template-columns:1fr}.landing-nav nav a:not(.primary){display:none}}
+
+/* Per-user dashboard (Dec 16): login mode toggle + My stats note */
+.login-modes{display:flex;gap:8px;margin-bottom:14px}
+.login-modes .mode{flex:1;padding:8px 10px;border:1px solid var(--line);border-radius:7px;
+  background:transparent;color:inherit;font-size:13px;cursor:pointer}
+.login-modes .mode.active{background:var(--pale);border-color:var(--green);color:var(--green);font-weight:620}
+#login-email-row{margin-bottom:12px}
+#login-email-row label{display:block;font-size:13px;margin-bottom:5px}
+#login-email-row input{width:100%;box-sizing:border-box}
+.my-stats-note{margin:16px 0 0;font-size:13px;color:var(--muted,inherit);line-height:1.5}
+
+/* Per-user stat groups (Dec 18): labelled stat-card groups inside My stats */
+.stats-body{padding:4px 19px 17px}
+.stat-group{padding:15px 0}
+.stat-group + .stat-group{border-top:1px solid var(--line)}
+.stat-group h3{margin:0 0 12px;font-size:12px;font-weight:680;letter-spacing:.05em;text-transform:uppercase;color:var(--muted)}
+.stat-row{display:grid;grid-template-columns:repeat(auto-fit,minmax(150px,1fr));gap:12px}
+.stat-row article{border:1px solid var(--line);border-radius:10px;background:#fbfcfa;padding:13px 15px;display:grid;gap:8px;align-content:start}
+.stat-row p{margin:0;font-size:12px;line-height:1.35;color:var(--muted)}
+.stat-row strong{font-size:24px;font-weight:630;line-height:1;letter-spacing:-.05em;font-variant-numeric:tabular-nums}
+/* Admin ledger uses .stat-row directly under a panel; give it the same breathing room */
+.panel > .stat-row{padding:16px 19px}
+
+/* ---- Capacity + contribution panels (Dec 18) ---- */
+/* Network capacity card: big live numbers, admin dashboard. */
+.capacity-row{display:grid;grid-template-columns:repeat(auto-fit,minmax(190px,1fr));gap:12px;padding:16px 19px}
+.capacity-row article{border:1px solid var(--line);border-radius:10px;background:#fbfcfa;padding:15px 17px;display:grid;gap:7px;align-content:start}
+.capacity-row p{margin:0;font-size:12px;line-height:1.35;color:var(--muted)}
+.capacity-row strong{font-size:30px;font-weight:630;line-height:1;letter-spacing:-.05em;font-variant-numeric:tabular-nums;color:var(--green)}
+/* Muted explainer above the contribution table / owner card. */
+.explainer{margin:0;padding:14px 19px 0;font-size:13px;line-height:1.5;color:var(--muted);max-width:80ch}
+/* Abuse badges (warning) + flagged accounts (muted) — only rendered when non-zero. */
+.abuse-row{display:flex;flex-wrap:wrap;gap:8px;padding:12px 19px 0}
+.abuse-row .tag{white-space:normal;overflow-wrap:anywhere}
+.tag.muted{background:#edf0ec;color:var(--muted)}
+/* Online/offline status dot (contribution table + owner card). */
+.status-dot{display:inline-block;width:8px;height:8px;border-radius:50%;margin-right:7px;vertical-align:middle}
+.status-dot.on{background:var(--green)}
+.status-dot.off{background:#b9c3bc}
+
+/* ---- Server time allocation (Dec 19): prefill vs generation split ---- */
+/* Two-segment bar: warm = prefill (time-to-first-token), green = generation.
+   Widths are set inline by relay.js from the measured percentages. */
+.alloc-bar{display:flex;height:14px;border-radius:7px;overflow:hidden;background:#edf0ec;margin:2px 0 9px}
+.alloc-seg{display:block;height:100%}
+.alloc-prefill{background:#c59071}
+.alloc-gen{background:var(--green)}
+/* Work vs overhead reconciliation (Dec 19): full request time split into
+   backend work (green, same hue as generation) and non-GPU overhead
+   (rust). Widths are set inline by relay.js from the measured split. */
+.alloc-work{background:var(--green)}
+.alloc-overhead{background:var(--rust)}
+.alloc-legend{display:flex;flex-wrap:wrap;gap:6px 16px;margin:0 0 12px;font-size:12px;color:var(--muted)}
+.alloc-legend span{display:inline-flex;align-items:center;gap:6px}
+.alloc-swatch{display:inline-block;width:9px;height:9px;border-radius:2px;flex:none}
+
+/* ---- Get started with this key: client-config snippet tabs ---- */
+#key-getstarted{padding:4px 19px 0}
+.key-gs-title{color:var(--muted);font-size:12px;font-weight:630;margin-bottom:8px}
+.key-gs-tabs{display:flex;flex-wrap:wrap;gap:4px;margin-bottom:9px}
+.key-gs-tab{border:1px solid var(--line);background:#f8faf7;color:var(--muted);border-radius:8px;padding:6px 12px;font-size:12px;font-weight:600}
+.key-gs-tab:hover{background:var(--pale);color:var(--green)}
+.key-gs-tab[aria-selected="true"]{background:var(--pale);border-color:#b9d6c6;color:var(--green);font-weight:630}
+.key-gs-hint{color:var(--muted);font-size:12px;line-height:1.5;margin-bottom:8px;overflow-wrap:anywhere}
+.key-gs-code{display:grid;grid-template-columns:minmax(0,1fr) auto;gap:8px;align-items:start}
+.key-gs-code pre{margin:0;min-width:0;padding:11px 12px;background:#f8faf7;border:1px solid var(--line);border-radius:9px;overflow-x:auto;font-size:12px;line-height:1.5;color:var(--ink)}
+.key-gs-code code{white-space:pre}
+#key-getstarted .copy-dyn{flex:none}
+
+/* ---- Admin-only: critical-failure banner (Dec 22) ---- */
+/* #critical-banner sits at the very top of the dashboard (above the metrics
+   row) and only the admin render path ever un-hides it. */
+#critical-banner{border:1px solid #f0b6b1;border-left:4px solid #b3261e;border-radius:12px;background:#fdecec;padding:15px 18px;display:grid;gap:11px;min-width:0}
+#critical-banner .crit-head{margin:0;color:#b3261e;font-weight:700;font-size:15px;letter-spacing:-.02em}
+#critical-banner .crit-incident{border:1px solid #f0b6b1;border-radius:9px;background:#fff;padding:10px 13px;display:grid;gap:7px;min-width:0}
+#critical-banner .crit-toggle{display:flex;justify-content:space-between;align-items:center;gap:10px;width:100%;padding:0;border:0;background:none;color:var(--ink);font-weight:630;font-size:13px;text-align:left}
+#critical-banner .crit-toggle:hover{color:#b3261e}
+#critical-banner .crit-head-line{min-width:0;overflow-wrap:anywhere}
+#critical-banner .crit-chevron{color:#b3261e;flex:none;font-size:12px}
+#critical-banner .crit-excerpt{margin:0;font-size:13px;line-height:1.45;color:#4a1f1b;overflow-wrap:anywhere}
+#critical-banner .crit-attempts{margin:0;font-size:12px;line-height:1.55;color:var(--muted);overflow-wrap:anywhere}
+#critical-banner .crit-detail{border-top:1px dashed #f0b6b1;padding-top:8px;display:grid;gap:6px}
+#critical-banner .crit-detail ul{margin:0;padding-left:18px;font-size:12px;line-height:1.6;color:var(--muted)}
+#critical-banner .crit-detail li{overflow-wrap:anywhere}
+#critical-banner .crit-span{margin:0;font-size:12px;color:var(--muted)}
+
+/* ---- Admin-only: Communication logs panel (Dec 22) ---- */
+#comms .comms-controls{display:flex;flex-wrap:wrap;gap:9px;align-items:center;padding:14px 19px}
+#comms .comms-controls select{width:auto;min-width:180px;max-width:100%}
+#comms .comms-controls .secondary{flex:none}
+#comms #comms-error{padding:0 19px;margin:0}
+#comms #comms-error:empty{display:none}
+#comms .table-wrap tr.comms-row{cursor:pointer}
+#comms .table-wrap tr.comms-row:hover td{background:#f6faf4}
+#comms tr.comms-detail-row td{white-space:normal}
+#comms .comms-detail{display:grid;gap:8px;background:#f8faf7;border:1px solid var(--line);border-radius:9px;padding:12px 13px;min-width:0}
+#comms .comms-detail-label{margin:0;font-size:11px;font-weight:680;letter-spacing:.06em;text-transform:uppercase;color:var(--muted)}
+#comms .comms-detail pre{margin:0;white-space:pre-wrap;word-break:break-word;overflow-wrap:anywhere;max-height:300px;overflow:auto;background:#fff;border:1px solid var(--line);border-radius:8px;padding:10px 11px;font-size:12px;line-height:1.5;color:var(--ink)}
+#comms .comms-note{margin:0;padding:10px 19px 14px;font-size:12px;color:var(--muted)}
+#comms .comms-note:empty{display:none}
+
+/* Worker-table "Failed" column (all roles): cumulative failed attempts. */
+.hang-count{font-variant-numeric:tabular-nums}
+.hang-count.nonzero{color:#b3261e;font-weight:650}

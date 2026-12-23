@@ -1,4 +1,5 @@
 use std::collections::HashMap;
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use anyhow::{bail, Context, Result};
@@ -52,6 +53,13 @@ struct Cli {
     /// vision support by probing the backend itself.
     #[arg(long, value_delimiter = ',')]
     vision: Vec<String>,
+    /// Disable self-update polling (also: RELAY_WORKER_AUTOUPDATE=0)
+    #[arg(long)]
+    no_auto_update: bool,
+    /// Minutes between worker-release manifest checks (default 60; env
+    /// RELAY_WORKER_UPDATE_INTERVAL_MINUTES)
+    #[arg(long)]
+    update_interval_minutes: Option<u64>,
 }
 
 fn valid_server(server: &str) -> bool {
@@ -149,6 +157,13 @@ async fn detect_ollama_context(client: &reqwest::Client, backend: &str,
 
 #[tokio::main]
 async fn main() -> Result<()> {
+    // rustls auto-selects a process-wide crypto provider only when exactly
+    // one is linked. The worker binary links both aws-lc-rs (via reqwest)
+    // and ring (via lettre), so install ring explicitly — the provider
+    // lettre already uses for mail — before any TLS is touched.
+    rustls::crypto::ring::default_provider()
+        .install_default()
+        .map_err(|e| anyhow::anyhow!("install rustls crypto provider: {e:?}"))?;
     let cli = Cli::parse();
     if !valid_server(&cli.server) {
         bail!("--server must be a wss:// URL, or ws:// to a loopback address");
@@ -166,16 +181,63 @@ async fn main() -> Result<()> {
             .unwrap_or_else(|_| tracing_subscriber::EnvFilter::new("info")))
         .init();
 
+    // If an earlier update launched us from a staged `<exe>.new` copy
+    // (Windows path — a running .exe cannot be replaced in place), move the
+    // staged binary into its canonical location now.
+    if let Ok(current) = std::env::current_exe() {
+        if let Some(promoted) = relay::autoupdate::promote_pending_update(&current) {
+            tracing::info!("promoted staged update into {}", promoted.display());
+        }
+    }
+
     let client = reqwest::Client::builder()
         // Hard limits so a wedged local backend cannot hold a job forever:
-        // - 10s to connect and receive response headers (llama-swap/llama.cpp
-        //   model swaps can take a while to load, but headers should arrive
-        //   promptly even while loading; the relay's own JOB budget is 300s)
-        // - 60s max gap between body chunks while streaming
+        // - 10s to connect: a dead/unreachable backend still fails fast.
+        // - read timeout raised 60s -> 300s to MATCH the relay's JOB budget:
+        //   a large fresh prefill legitimately produces a long silent window
+        //   (no body bytes at all when non-streaming, no first token while
+        //   streaming). A healthy-but-long query must not be killed at 60s
+        //   and reported to the relay as a worker failure. The overall cap
+        //   is still 300s — enforced jointly by this client, by the relay's
+        //   per-request budget, and the caller gets a clean 504 at the cap.
         .connect_timeout(Duration::from_secs(10))
-        .read_timeout(Duration::from_secs(60))
+        .read_timeout(Duration::from_secs(300))
         .build()
         .context("cannot build the HTTP client")?;
+
+    // In-flight job counter shared with the auto-update task: updates are
+    // only applied when no job is running.
+    let busy = relay::autoupdate::BusyCounter::new();
+    if relay::autoupdate::autoupdate_enabled(cli.no_auto_update) {
+        let env_interval = std::env::var(relay::autoupdate::ENV_INTERVAL_MINUTES).ok();
+        let minutes = relay::autoupdate::resolve_interval_minutes(
+            cli.update_interval_minutes, env_interval.as_deref());
+        match (relay::autoupdate::manifest_url(&cli.server), std::env::current_exe()) {
+            (Some(manifest_url), Ok(exe)) => {
+                let cfg = relay::autoupdate::UpdateConfig {
+                    manifest_url,
+                    interval: Duration::from_secs(minutes.saturating_mul(60)),
+                    // Stage against the CANONICAL install path, not whatever
+                    // file this process was launched from — otherwise a
+                    // process left running from `<exe>.new` (a previously
+                    // failed promotion) stages its next update as
+                    // `<exe>.new.new` and the suffixes stack.
+                    exe: relay::autoupdate::canonical_exe(&exe),
+                    args: std::env::args_os().skip(1).collect(),
+                    current_version: env!("CARGO_PKG_VERSION").to_string(),
+                };
+                tracing::info!(
+                    "auto-update enabled: polling {} every {minutes} min (current version {})",
+                    cfg.manifest_url, cfg.current_version
+                );
+                tokio::spawn(relay::autoupdate::update_loop(client.clone(), cfg, busy.clone()));
+            }
+            (None, _) => tracing::warn!("auto-update enabled but no manifest URL for --server; updates disabled"),
+            (_, Err(err)) => tracing::warn!("auto-update enabled but cannot resolve the executable path ({err}); updates disabled"),
+        }
+    } else {
+        tracing::info!("worker auto-update disabled");
+    }
     let mut models = cli.models.clone();
     if models.is_empty() {
         models = detect_models(&client, &cli.backend).await?;
@@ -237,7 +299,7 @@ async fn main() -> Result<()> {
     let mut backoff = Duration::from_secs(1);
     loop {
         match run_connection(&endpoint, &cli, &password, &name, slots, &models, &contexts,
-                             &vision, &client).await {
+                             &vision, &client, &busy).await {
             Ok(()) => {
                 tracing::warn!("disconnected from the relay; reconnecting");
                 backoff = Duration::from_secs(1);
@@ -253,7 +315,8 @@ async fn main() -> Result<()> {
 async fn run_connection(endpoint: &str, cli: &Cli, password: &str, name: &str, slots: u32,
                         models: &[String], contexts: &HashMap<String, u64>,
                         vision: &HashMap<String, bool>,
-                        client: &reqwest::Client) -> Result<()> {
+                        client: &reqwest::Client,
+                        busy: &Arc<relay::autoupdate::BusyCounter>) -> Result<()> {
     let mut request = endpoint.into_client_request()?;
     request.headers_mut().insert("Authorization",
         HeaderValue::from_str(&format!("Bearer {password}"))?);
@@ -271,6 +334,7 @@ async fn run_connection(endpoint: &str, cli: &Cli, password: &str, name: &str, s
         models: models.to_vec(),
         contexts: contexts.clone(),
         vision: vision.clone(),
+        version: Some(env!("CARGO_PKG_VERSION").to_string()),
     };
     if ws.send(Message::text(serde_json::to_string(&register)?)).await.is_err() {
         bail!("could not send the registration frame");
@@ -309,8 +373,16 @@ async fn run_connection(endpoint: &str, cli: &Cli, password: &str, name: &str, s
                             Ok(ServerFrame::Job { id, body }) => {
                                 let job_id = id.clone();
                                 let tx = frame_tx.clone();
-                                let handle = tokio::spawn(proxy_job(
-                                    id, body, cli.backend.clone(), client.clone(), tx));
+                                // Hold a busy guard for the lifetime of the
+                                // job (dropped on completion or abort) so the
+                                // auto-updater knows when the worker is idle.
+                                let guard = busy.guard();
+                                let backend = cli.backend.clone();
+                                let job_client = client.clone();
+                                let handle = tokio::spawn(async move {
+                                    let _guard = guard;
+                                    proxy_job(id, body, backend, job_client, tx).await;
+                                });
                                 jobs.insert(job_id, handle);
                             }
                             Ok(ServerFrame::Cancel { id }) => {
@@ -375,6 +447,26 @@ async fn run_connection(endpoint: &str, cli: &Cli, password: &str, name: &str, s
     Ok(())
 }
 
+/// Post-first-token decode idle limit in seconds: once the first
+/// content-bearing delta has arrived, decoding is continuous (>=10 tok/s
+/// fleet-wide), so silence longer than this means the backend is wedged
+/// mid-generation. Env `RELAY_WORKER_DECODE_IDLE_SECS`, parsed as u64
+/// seconds; 0 disables the detector. Unset or unparseable values fall
+/// back to the default of 60.
+fn decode_idle_secs() -> u64 {
+    parse_decode_idle_secs(std::env::var("RELAY_WORKER_DECODE_IDLE_SECS").ok().as_deref())
+}
+
+/// Pure parser behind `decode_idle_secs` so the fallback rules are testable
+/// without touching process-global env.
+fn parse_decode_idle_secs(raw: Option<&str>) -> u64 {
+    const DEFAULT: u64 = 60;
+    match raw.map(str::trim).filter(|value| !value.is_empty()) {
+        Some(value) => value.parse().unwrap_or(DEFAULT),
+        None => DEFAULT,
+    }
+}
+
 async fn proxy_job(id: String, body: Value, backend: String, client: reqwest::Client,
                    tx: mpsc::UnboundedSender<WorkerFrame>) {
     let url = format!("{}/chat/completions", backend.trim_end_matches('/'));
@@ -386,8 +478,9 @@ async fn proxy_job(id: String, body: Value, backend: String, client: reqwest::Cl
     let started = Instant::now();
     let response = match client.post(&url).json(&body).send().await {
         Ok(response) => response,
-        Err(_) => {
-            let _ = tx.send(WorkerFrame::Error { id });
+        Err(e) => {
+            let reason = if e.is_timeout() { "timeout" } else { "connect" };
+            let _ = tx.send(WorkerFrame::Error { id, reason: Some(reason.to_string()) });
             return;
         }
     };
@@ -402,21 +495,64 @@ async fn proxy_job(id: String, body: Value, backend: String, client: reqwest::Cl
 
     let mut usage = StreamUsage::default();
     let mut tokens: u64 = 0;
+    // Time-to-first-token for the prefill-speed measurement: elapsed when the
+    // first chunk carrying real content tokens arrives (role-only/empty deltas
+    // and the usage tail count zero tokens, so they are skipped naturally).
+    let mut ttft: Option<f64> = None;
     if streaming {
         let mut stream = response.bytes_stream();
         let mut buffer = String::new();
-        while let Some(chunk) = stream.next().await {
+        // Post-first-token stall detector: silence BEFORE the first
+        // content-bearing delta is legal prefill (large prompts take
+        // minutes), so the idle timeout only arms once `added > 0` has
+        // been observed (the same condition that records ttft). After
+        // that, no bytes for `decode_idle` seconds means the backend is
+        // wedged mid-generation — fail fast with reason "stall" so the
+        // relay can fail the job over to another worker. reqwest's
+        // 300s client-level read timeout remains the outer cap.
+        let decode_idle = decode_idle_secs();
+        let mut decoding = false;
+        loop {
+            let next = if decoding && decode_idle > 0 {
+                match tokio::time::timeout(
+                    Duration::from_secs(decode_idle),
+                    stream.next(),
+                ).await {
+                    Ok(next) => next,
+                    Err(_) => {
+                        tracing::warn!(
+                            "backend stalled mid-generation (no bytes for {decode_idle}s); job {id} aborted"
+                        );
+                        let _ = tx.send(WorkerFrame::Error {
+                            id,
+                            reason: Some("stall".to_string()),
+                        });
+                        return;
+                    }
+                }
+            } else {
+                stream.next().await
+            };
+            let Some(chunk) = next else { break; };
             let chunk = match chunk {
                 Ok(chunk) => chunk,
-                Err(_) => {
-                    let _ = tx.send(WorkerFrame::Error { id });
+                Err(e) => {
+                    let reason = if e.is_timeout() { "timeout" } else { "stall" };
+                    let _ = tx.send(WorkerFrame::Error { id, reason: Some(reason.to_string()) });
                     return;
                 }
             };
             if chunk.is_empty() {
                 continue;
             }
-            tokens += count_deltas(&mut buffer, &chunk, &mut usage);
+            let added = count_deltas(&mut buffer, &chunk, &mut usage);
+            if added > 0 {
+                if ttft.is_none() {
+                    ttft = Some(started.elapsed().as_secs_f64());
+                }
+                decoding = true;
+            }
+            tokens += added;
             for piece in chunk.chunks(CHUNK_SIZE) {
                 let _ = tx.send(WorkerFrame::Chunk {
                     id: id.clone(),
@@ -438,8 +574,9 @@ async fn proxy_job(id: String, body: Value, backend: String, client: reqwest::Cl
                     data: STANDARD.encode(text.as_bytes()),
                 });
             }
-            Err(_) => {
-                let _ = tx.send(WorkerFrame::Error { id });
+            Err(e) => {
+                let reason = if e.is_timeout() { "timeout" } else { "stall" };
+                let _ = tx.send(WorkerFrame::Error { id, reason: Some(reason.to_string()) });
                 return;
             }
         }
@@ -448,13 +585,18 @@ async fn proxy_job(id: String, body: Value, backend: String, client: reqwest::Cl
         tokens = usage.completion.unwrap_or(tokens);
     }
     let seconds = started.elapsed().as_secs_f64();
+    tracing::info!("job {id} completed: {tokens} tokens in {seconds:.1}s");
     if tokens > 0 || usage.prompt.is_some() {
+        // Prefill measurement: only meaningful when the job streamed and the
+        // first content token landed strictly before the request completed.
+        let ttft_secs = if streaming { ttft.filter(|t| *t < seconds) } else { None };
         let _ = tx.send(WorkerFrame::Stats {
             id: id.clone(),
             tokens,
             seconds,
             prompt_tokens: usage.prompt,
             cached_tokens: usage.cached,
+            ttft_secs,
         });
     }
     let _ = tx.send(WorkerFrame::End { id });
@@ -510,17 +652,30 @@ fn delta_tokens(line: &str, usage: &mut StreamUsage) -> u64 {
     };
     let mut count = 0u64;
     for choice in choices {
-        let Some(content) = choice.get("delta").and_then(|delta| delta.get("content")) else {
+        let Some(delta) = choice.get("delta") else {
             continue;
         };
-        match content {
-            Value::String(text) if !text.is_empty() => count += 1,
-            Value::Array(parts) => {
-                count += parts.iter()
-                    .filter(|part| part.get("text").and_then(Value::as_str).is_some_and(|t| !t.is_empty()))
-                    .count() as u64;
+        // Thinking models (strata) stream reasoning tokens FIRST, in
+        // `delta.reasoning_content`, before any `delta.content` answer
+        // token. Counting only `content` made the worker's time-to-first-
+        // token swallow the whole thinking phase and left "generation
+        // time" as the short answer tail — while usage.completion_tokens
+        // still included the thinking tokens, so the derived decode speed
+        // was wildly inflated (502 tok/s on a ~25-100 tok/s box, Doug,
+        // Dec 22 2026). Reasoning deltas count as first/output tokens too.
+        for key in ["content", "reasoning_content", "reasoning"] {
+            let Some(content) = delta.get(key) else {
+                continue;
+            };
+            match content {
+                Value::String(text) if !text.is_empty() => count += 1,
+                Value::Array(parts) => {
+                    count += parts.iter()
+                        .filter(|part| part.get("text").and_then(Value::as_str).is_some_and(|t| !t.is_empty()))
+                        .count() as u64;
+                }
+                _ => {}
             }
-            _ => {}
         }
     }
     count
@@ -528,7 +683,38 @@ fn delta_tokens(line: &str, usage: &mut StreamUsage) -> u64 {
 
 #[cfg(test)]
 mod tests {
-    use super::{valid_server, worker_endpoint};
+    use super::{delta_tokens, parse_decode_idle_secs, valid_server, worker_endpoint, StreamUsage};
+
+    #[test]
+    fn decode_idle_parsing_default_override_disable() {
+        // Default 60s when the env var is absent or blank.
+        assert_eq!(parse_decode_idle_secs(None), 60);
+        assert_eq!(parse_decode_idle_secs(Some("")), 60);
+        assert_eq!(parse_decode_idle_secs(Some("   ")), 60);
+        // "0" disables the stall detector.
+        assert_eq!(parse_decode_idle_secs(Some("0")), 0);
+        // Explicit override.
+        assert_eq!(parse_decode_idle_secs(Some("90")), 90);
+        // Garbage falls back to the default rather than disabling.
+        assert_eq!(parse_decode_idle_secs(Some("garbage")), 60);
+        assert_eq!(parse_decode_idle_secs(Some("-5")), 60);
+    }
+
+    #[test]
+    fn reasoning_deltas_count_as_output_tokens() {
+        // Thinking models stream reasoning_content before content; it must
+        // count, or time-to-first-token lands after the whole thinking
+        // phase and the derived decode speed is inflated.
+        let mut usage = StreamUsage::default();
+        let think = r#"data: {"choices":[{"index":0,"delta":{"reasoning_content":"thinking..."}}]}"#;
+        assert_eq!(delta_tokens(think, &mut usage), 1, "reasoning delta counts");
+        let answer = r#"data: {"choices":[{"index":0,"delta":{"content":"hi"}}]}"#;
+        assert_eq!(delta_tokens(answer, &mut usage), 1, "content delta counts");
+        let empty = r#"data: {"choices":[{"index":0,"delta":{"content":""}}]}"#;
+        assert_eq!(delta_tokens(empty, &mut usage), 0, "empty delta ignored");
+        let done = "data: [DONE]";
+        assert_eq!(delta_tokens(done, &mut usage), 0, "[DONE] ignored");
+    }
 
     #[test]
     fn root_urls_map_to_worker_path() {

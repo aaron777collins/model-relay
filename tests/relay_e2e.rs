@@ -6,7 +6,7 @@ use serde_json::Value;
 use futures::{SinkExt, StreamExt};
 use relay::app::{build_router, AppState, Config};
 use relay::owners::Registry;
-use relay::protocol::{PROTOCOL, ServerFrame, WorkerFrame};
+use relay::protocol::{BENCHMARK_TOKENS, PROTOCOL, ServerFrame, WorkerFrame};
 use relay::scheduling::RelayCore;
 use tokio::net::TcpListener;
 use tokio::sync::mpsc;
@@ -21,10 +21,22 @@ fn temp_path(tag: &str) -> std::path::PathBuf {
     path
 }
 
+fn temp_releases_dir(tag: &str) -> std::path::PathBuf {
+    let mut dir = std::env::temp_dir();
+    dir.push(format!("model-relay-e2e-releases-{tag}-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    dir
+}
+
 struct Server {
     port: u16,
     path: std::path::PathBuf,
+    releases: std::path::PathBuf,
     ledger: Arc<relay::ledger::LedgerStore>,
+    exchange: Arc<relay::exchange::ExchangeStore>,
+    core: Arc<RelayCore>,
+    comms: Arc<relay::comms::CommsStore>,
 }
 
 /// Log in to the dashboard and return the session cookie value.
@@ -39,30 +51,76 @@ async fn dashboard_cookie(port: u16) -> String {
         .unwrap_or("").to_string()
 }
 
+/// Machine credential for an owner: log in (email + password), create an
+/// API key, return the key string. Owner passwords are no longer accepted
+/// as bearer tokens (Doug, Dec 16: "the login token thing is a disaster"),
+/// so every test that talks to /v1 or /worker uses a real relay-... key.
+async fn owner_api_key(port: u16, name: &str, password: &str) -> String {
+    let client = reqwest::Client::new();
+    let cookie = owner_cookie(port, name, password).await;
+    let response = client
+        .post(format!("http://127.0.0.1:{port}/api/keys"))
+        .header("Cookie", &cookie)
+        .json(&serde_json::json!({"label": format!("{name}-test-key")}))
+        .send().await.unwrap();
+    assert_eq!(response.status(), 200, "owner must be able to create an API key");
+    let key: serde_json::Value = response.json().await.unwrap();
+    key["secret"].as_str().unwrap_or("").to_string()
+}
+
 async fn start_server(tag: &str, owners: &[(&str, &str)]) -> Server {
     let path = temp_path(tag);
     let registry = Arc::new(Registry::open(&path).unwrap());
     for (name, password) in owners {
-        registry.create(name, password).unwrap();
+        // Test accounts are created THROUGH the signup flow (email + password,
+        // then verified) so the e2e tests exercise the same path real users
+        // take. The owner name stays the email local part.
+        let (owner, token, _code) = registry.signup(&format!("{name}@example.com"), password).unwrap();
+        assert_eq!(owner.name, *name);
+        registry.verify_email(&token).unwrap();
     }
     let keys = Arc::new(relay::keys::KeyRegistry::open(temp_path(&format!("{tag}-keys"))).unwrap());
     let usage = Arc::new(relay::usage::UsageStore::open(temp_path(&format!("{tag}-usage"))).unwrap());
     let ledger = Arc::new(relay::ledger::LedgerStore::open(temp_path(&format!("{tag}-ledger"))).unwrap());
+    let exchange = Arc::new(relay::exchange::ExchangeStore::open(temp_path(&format!("{tag}-exchange"))).unwrap());
+    let availability = Arc::new(relay::availability::AvailabilityStore::open(temp_path(&format!("{tag}-availability"))).unwrap());
+    let abuse = Arc::new(relay::abuse::AbuseMonitor::open(temp_path(&format!("{tag}-abuse"))).unwrap());
     let server_ledger = ledger.clone();
+    let server_exchange = exchange.clone();
+    let releases_dir = temp_releases_dir(tag);
+    let releases = Arc::new(relay::releases::ReleaseStore::open(&releases_dir).unwrap());
+    // Comms capture is always on in tests (bounded ring, temp file) so the
+    // failover/comms assertions can read it; the drain task mirrors relayd.
+    let comms = Arc::new(relay::comms::CommsStore::new(
+        500, 8192, Some(temp_path(&format!("{tag}-comms")))));
+    let (comms_tx, mut comms_rx) = mpsc::unbounded_channel::<relay::comms::CommsEntry>();
+    let comms_drain = comms.clone();
+    tokio::spawn(async move {
+        while let Some(entry) = comms_rx.recv().await {
+            comms_drain.record(entry);
+        }
+    });
+    let core = RelayCore::new(usage.clone(), ledger.clone(), exchange, availability, abuse,
+                              comms_tx, 2);
     let state = AppState::new(
-        RelayCore::new(usage.clone(), ledger.clone()),
+        core.clone(),
         registry,
         keys,
         usage,
         ledger,
-        Config { dashboard_password: "dashboard-password-123".to_string(), api_token: None },
+        releases,
+        comms.clone(),
+        Config { dashboard_password: "dashboard-password-123".to_string(), api_token: None,
+            admin_owners: vec![], public_url: "http://127.0.0.1".to_string() },
+        None,
     );
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let port = listener.local_addr().unwrap().port();
     tokio::spawn(async move {
         axum::serve(listener, build_router(state)).await.unwrap();
     });
-    Server { port, path, ledger: server_ledger }
+    Server { port, path, releases: releases_dir, ledger: server_ledger,
+             exchange: server_exchange, core, comms }
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -84,7 +142,8 @@ async fn fake_worker_vision(url: String, bearer: String, owner: String, name: St
     let Ok((mut ws, _response)) = connect_async(request).await else { return };
 
     let register = WorkerFrame::Register { protocol: PROTOCOL, owner, name, slots: 2, models,
-                                           contexts, vision: vision.clone() };
+                                           contexts, vision: vision.clone(),
+                                           version: Some("0.7.0-test".to_string()) };
     if ws.send(Message::text(serde_json::to_string(&register).unwrap())).await.is_err() {
         return;
     }
@@ -161,11 +220,31 @@ async fn fake_worker_vision(url: String, bearer: String, owner: String, name: St
                     // "cache:N" => report N cached prefill tokens per job so
                     // tests can exercise the dashboard's cache statistics.
                     rest.to_string()
+                } else if let Some(rest) = content.strip_prefix("ttft:") {
+                    // "ttft:N" => report N seconds of time-to-first-token per
+                    // job so tests can exercise the prefill-speed measurement.
+                    rest.to_string()
                 } else {
                     content.clone()
                 };
                 let cached_report: Option<u64> = content.strip_prefix("cache:")
                     .and_then(|rest| rest.parse().ok());
+                // "slow:MS" => hold the job MS milliseconds before answering
+                // and report that real elapsed time as the backend job
+                // seconds (ttft = a third of it). Exercises the relay-side
+                // lifecycle reconciliation with a realistic A >= B split.
+                let slow_ms: Option<u64> = content.strip_prefix("slow:")
+                    .and_then(|rest| rest.parse().ok());
+                if let Some(ms) = slow_ms {
+                    tokio::time::sleep(std::time::Duration::from_millis(ms)).await;
+                }
+                let seconds_report = match slow_ms {
+                    Some(ms) => ms as f64 / 1000.0,
+                    None => 1.0,
+                };
+                let ttft_report: Option<f64> = content.strip_prefix("ttft:")
+                    .and_then(|rest| rest.parse().ok())
+                    .or_else(|| slow_ms.map(|ms| ms as f64 / 3000.0));
                 let completion = serde_json::json!({
                     "id": format!("chatcmpl-{id}"),
                     "model": body.get("model").cloned().unwrap_or(serde_json::Value::Null),
@@ -178,8 +257,9 @@ async fn fake_worker_vision(url: String, bearer: String, owner: String, name: St
                     WorkerFrame::Headers { id: id.clone(), status: 200,
                         content_type: "application/json".to_string() },
                     WorkerFrame::Chunk { id: id.clone(), data: STANDARD.encode(payload.as_bytes()) },
-                    WorkerFrame::Stats { id: id.clone(), tokens: 10, seconds: 1.0,
-                                         prompt_tokens: Some(5), cached_tokens: cached_report },
+                    WorkerFrame::Stats { id: id.clone(), tokens: 10, seconds: seconds_report,
+                                         prompt_tokens: Some(5), cached_tokens: cached_report,
+                                         ttft_secs: ttft_report },
                     WorkerFrame::End { id: id.clone() },
                 ];
                 for frame in frames {
@@ -203,10 +283,11 @@ async fn fake_worker_vision(url: String, bearer: String, owner: String, name: St
 async fn routes_chat_to_owner_worker() {
     let server = start_server("chat", &[("alice", "alice-password-123")]).await;
     server.ledger.credit_owner_for_test("alice", 100_000.0);
+    let key = owner_api_key(server.port, "alice", "alice-password-123").await;
     let (ready_tx, mut ready_rx) = mpsc::channel::<()>(1);
     let worker = tokio::spawn(fake_worker(
         format!("ws://127.0.0.1:{}/worker", server.port),
-        "alice-password-123".to_string(), "alice".to_string(), "w1".to_string(),
+        key.clone(), "alice".to_string(), "w1".to_string(),
         vec!["test-model".to_string()], HashMap::new(), "hello from w1".to_string(), ready_tx,
     ));
     ready_rx.recv().await.unwrap();
@@ -214,7 +295,7 @@ async fn routes_chat_to_owner_worker() {
     let client = reqwest::Client::new();
     let response = client
         .post(format!("http://127.0.0.1:{}/v1/chat/completions", server.port))
-        .bearer_auth("alice-password-123")
+        .bearer_auth(&key)
         .json(&serde_json::json!({
             "model": "test-model",
             "messages": [{ "role": "user", "content": "hi" }],
@@ -233,10 +314,11 @@ async fn routes_chat_to_owner_worker() {
 async fn body_limit_accepts_multi_megabyte_requests_and_rejects_over_16_mib() {
     let server = start_server("bodylimit", &[("alice", "alice-password-123")]).await;
     server.ledger.credit_owner_for_test("alice", 100_000.0);
+    let key = owner_api_key(server.port, "alice", "alice-password-123").await;
     let (ready_tx, mut ready_rx) = mpsc::channel::<()>(1);
     let worker = tokio::spawn(fake_worker(
         format!("ws://127.0.0.1:{}/worker", server.port),
-        "alice-password-123".to_string(), "alice".to_string(), "w1".to_string(),
+        key.clone(), "alice".to_string(), "w1".to_string(),
         vec!["test-model".to_string()], HashMap::new(), "ok".to_string(), ready_tx,
     ));
     ready_rx.recv().await.unwrap();
@@ -246,7 +328,7 @@ async fn body_limit_accepts_multi_megabyte_requests_and_rejects_over_16_mib() {
     let big = "x".repeat(3 * 1024 * 1024);
     let response = client
         .post(format!("http://127.0.0.1:{}/v1/chat/completions", server.port))
-        .bearer_auth("alice-password-123")
+        .bearer_auth(&key)
         .json(&serde_json::json!({
             "model": "test-model",
             "messages": [{ "role": "user", "content": big }],
@@ -259,7 +341,7 @@ async fn body_limit_accepts_multi_megabyte_requests_and_rejects_over_16_mib() {
     let huge = "x".repeat(16 * 1024 * 1024 + 4096);
     let response = client
         .post(format!("http://127.0.0.1:{}/v1/chat/completions", server.port))
-        .bearer_auth("alice-password-123")
+        .bearer_auth(&key)
         .json(&serde_json::json!({
             "model": "test-model",
             "messages": [{ "role": "user", "content": huge }],
@@ -278,20 +360,21 @@ async fn body_limit_accepts_multi_megabyte_requests_and_rejects_over_16_mib() {
 async fn vision_discovered_by_probe_then_routes_to_capable_worker() {
     let server = start_server("vision", &[("alice", "alice-password-1")]).await;
     server.ledger.credit_owner_for_test("alice", 100_000.0);
+    let key = owner_api_key(server.port, "alice", "alice-password-1").await;
     let (t_tx, mut t_rx) = mpsc::channel::<()>(1);
     let (v_tx, mut v_rx) = mpsc::channel::<()>(1);
     // Both workers serve the same model. The text-only worker registers first;
     // neither declares vision up front — the relay must discover it by probing.
     let w_text = tokio::spawn(fake_worker_vision(
         format!("ws://127.0.0.1:{}/worker", server.port),
-        "alice-password-1".to_string(), "alice".to_string(), "text-w".to_string(),
+        key.clone(), "alice".to_string(), "text-w".to_string(),
         vec!["vis-model".to_string()], HashMap::new(), HashMap::new(),
         "text-only reply".to_string(), t_tx));
     let mut vision_map = HashMap::new();
     vision_map.insert("vis-model".to_string(), true);
     let w_vision = tokio::spawn(fake_worker_vision(
         format!("ws://127.0.0.1:{}/worker", server.port),
-        "alice-password-1".to_string(), "alice".to_string(), "vision-w".to_string(),
+        key.clone(), "alice".to_string(), "vision-w".to_string(),
         vec!["vis-model".to_string()], HashMap::new(), vision_map,
         "vision reply".to_string(), v_tx));
     t_rx.recv().await.unwrap();
@@ -329,7 +412,7 @@ async fn vision_discovered_by_probe_then_routes_to_capable_worker() {
     // Image request: must land on the discovered vision worker only.
     let response = client
         .post(format!("{base}/v1/chat/completions"))
-        .bearer_auth("alice-password-1")
+        .bearer_auth(&key)
         .json(&serde_json::json!({
             "model": "vis-model",
             "messages": [{ "role": "user", "content": [
@@ -347,7 +430,7 @@ async fn vision_discovered_by_probe_then_routes_to_capable_worker() {
     let (x_tx, mut x_rx) = mpsc::channel::<()>(1);
     let w_other = tokio::spawn(fake_worker_vision(
         format!("ws://127.0.0.1:{}/worker", server.port),
-        "alice-password-1".to_string(), "alice".to_string(), "other-w".to_string(),
+        key.clone(), "alice".to_string(), "other-w".to_string(),
         vec!["other-model".to_string()], HashMap::new(), HashMap::new(),
         "x".to_string(), x_tx));
     x_rx.recv().await.unwrap();
@@ -363,7 +446,7 @@ async fn vision_discovered_by_probe_then_routes_to_capable_worker() {
     }
     let response = client
         .post(format!("{base}/v1/chat/completions"))
-        .bearer_auth("alice-password-1")
+        .bearer_auth(&key)
         .json(&serde_json::json!({
             "model": "other-model",
             "messages": [{ "role": "user", "content": [
@@ -388,22 +471,24 @@ async fn owner_requests_use_own_worker() {
         &[("alice", "alice-password-1"), ("bob", "bob-password-1")]).await;
     server.ledger.credit_owner_for_test("alice", 100_000.0);
     server.ledger.credit_owner_for_test("bob", 100_000.0);
+    let alice_key = owner_api_key(server.port, "alice", "alice-password-1").await;
+    let bob_key = owner_api_key(server.port, "bob", "bob-password-1").await;
     let (a_tx, mut a_rx) = mpsc::channel::<()>(1);
     let (b_tx, mut b_rx) = mpsc::channel::<()>(1);
     let w_alice = tokio::spawn(fake_worker(
         format!("ws://127.0.0.1:{}/worker", server.port),
-        "alice-password-1".to_string(), "alice".to_string(), "alice-w".to_string(),
+        alice_key.clone(), "alice".to_string(), "alice-w".to_string(),
         vec!["shared-model".to_string()], HashMap::new(), "alice-machine".to_string(), a_tx));
     let w_bob = tokio::spawn(fake_worker(
         format!("ws://127.0.0.1:{}/worker", server.port),
-        "bob-password-1".to_string(), "bob".to_string(), "bob-w".to_string(),
+        bob_key.clone(), "bob".to_string(), "bob-w".to_string(),
         vec!["shared-model".to_string()], HashMap::new(), "bob-machine".to_string(), b_tx));
     a_rx.recv().await.unwrap();
     b_rx.recv().await.unwrap();
 
-    let alice_body = chat_completion(server.port, "alice-password-1", "shared-model").await;
+    let alice_body = chat_completion(server.port, &alice_key, "shared-model").await;
     assert_eq!(alice_body["choices"][0]["message"]["content"], "alice-machine");
-    let bob_body = chat_completion(server.port, "bob-password-1", "shared-model").await;
+    let bob_body = chat_completion(server.port, &bob_key, "shared-model").await;
     assert_eq!(bob_body["choices"][0]["message"]["content"], "bob-machine");
 
     w_alice.abort();
@@ -428,17 +513,18 @@ async fn chat_completion(port: u16, bearer: &str, model: &str) -> serde_json::Va
 async fn prefix_routing_keeps_conversations_on_the_warm_worker() {
     let server = start_server("prefix", &[("alice", "alice-password-1")]).await;
     server.ledger.credit_owner_for_test("alice", 100_000.0);
+    let key = owner_api_key(server.port, "alice", "alice-password-1").await;
     let (a_tx, mut a_rx) = mpsc::channel::<()>(1);
     let (b_tx, mut b_rx) = mpsc::channel::<()>(1);
     // Two workers, same model. "echo:" makes each reply with the last user
     // message so the test can see which worker served each turn.
     let w_a = tokio::spawn(fake_worker(
         format!("ws://127.0.0.1:{}/worker", server.port),
-        "alice-password-1".to_string(), "alice".to_string(), "worker-a".to_string(),
+        key.clone(), "alice".to_string(), "worker-a".to_string(),
         vec!["prefix-model".to_string()], HashMap::new(), "echo:A".to_string(), a_tx));
     let w_b = tokio::spawn(fake_worker(
         format!("ws://127.0.0.1:{}/worker", server.port),
-        "alice-password-1".to_string(), "alice".to_string(), "worker-b".to_string(),
+        key.clone(), "alice".to_string(), "worker-b".to_string(),
         vec!["prefix-model".to_string()], HashMap::new(), "echo:B".to_string(), b_tx));
     a_rx.recv().await.unwrap();
     b_rx.recv().await.unwrap();
@@ -447,9 +533,10 @@ async fn prefix_routing_keeps_conversations_on_the_warm_worker() {
     let post = |messages: Vec<serde_json::Value>| {
         let client = client.clone();
         let port = server.port;
+        let key = key.clone();
         async move {
             client.post(format!("http://127.0.0.1:{port}/v1/chat/completions"))
-                .bearer_auth("alice-password-1")
+                .bearer_auth(&key)
                 .json(&serde_json::json!({"model": "prefix-model", "messages": messages, "stream": false}))
                 .send().await.unwrap().json::<serde_json::Value>().await.unwrap()
         }
@@ -498,12 +585,13 @@ async fn prefix_routing_keeps_conversations_on_the_warm_worker() {
 async fn tier_routes_enforce_context_floor() {
     let server = start_server("tiers", &[("alice", "alice-password-123")]).await;
     server.ledger.credit_owner_for_test("alice", 100_000.0);
+    let key = owner_api_key(server.port, "alice", "alice-password-123").await;
     let (ready_tx, mut ready_rx) = mpsc::channel::<()>(1);
     let mut contexts = HashMap::new();
     contexts.insert("big-model".to_string(), 262144u64);
     let worker = tokio::spawn(fake_worker(
         format!("ws://127.0.0.1:{}/worker", server.port),
-        "alice-password-123".to_string(), "alice".to_string(), "w1".to_string(),
+        key.clone(), "alice".to_string(), "w1".to_string(),
         vec!["big-model".to_string()], contexts, "tiered reply".to_string(), ready_tx,
     ));
     ready_rx.recv().await.unwrap();
@@ -518,30 +606,30 @@ async fn tier_routes_enforce_context_floor() {
 
     for prefix in ["256k", "fast/256k", "256k/fast", "slow/256k"] {
         let response = client.post(format!("{base}/{prefix}/v1/chat/completions"))
-            .bearer_auth("alice-password-123").json(&body).send().await.unwrap();
+            .bearer_auth(&key).json(&body).send().await.unwrap();
         assert_eq!(response.status(), 200, "prefix {prefix}");
     }
 
     let response = client.post(format!("{base}/1m/v1/chat/completions"))
-        .bearer_auth("alice-password-123").json(&body).send().await.unwrap();
+        .bearer_auth(&key).json(&body).send().await.unwrap();
     assert_eq!(response.status(), 503);
 
     let response = client.post(format!("{base}/foo/v1/chat/completions"))
-        .bearer_auth("alice-password-123").json(&body).send().await.unwrap();
+        .bearer_auth(&key).json(&body).send().await.unwrap();
     assert_eq!(response.status(), 404);
     let response = client.post(format!("{base}/a/b/c/v1/chat/completions"))
-        .bearer_auth("alice-password-123").json(&body).send().await.unwrap();
+        .bearer_auth(&key).json(&body).send().await.unwrap();
     assert_eq!(response.status(), 404);
 
     let listed: serde_json::Value = client.get(format!("{base}/v1/models"))
-        .bearer_auth("alice-password-123").send().await.unwrap().json().await.unwrap();
+        .bearer_auth(&key).send().await.unwrap().json().await.unwrap();
     assert_eq!(listed["data"][0]["id"], "big-model");
     assert_eq!(listed["data"][0]["min_context"], 262144);
     let tiered: serde_json::Value = client.get(format!("{base}/256k/v1/models"))
-        .bearer_auth("alice-password-123").send().await.unwrap().json().await.unwrap();
+        .bearer_auth(&key).send().await.unwrap().json().await.unwrap();
     assert_eq!(tiered["data"].as_array().unwrap().len(), 1);
     let excluded: serde_json::Value = client.get(format!("{base}/1m/v1/models"))
-        .bearer_auth("alice-password-123").send().await.unwrap().json().await.unwrap();
+        .bearer_auth(&key).send().await.unwrap().json().await.unwrap();
     assert_eq!(excluded["data"].as_array().unwrap().len(), 0);
 
     let response = client.get(format!("{base}/v1/models")).send().await.unwrap();
@@ -561,6 +649,7 @@ async fn docs_endpoints_serve_embedded_readme() {
         ("/README.md", "model-relay"),
         ("/docs/HOW-TO-ADD-A-WORKER.md", "How to add a worker"),
         ("/docs/HOW-TO-SETUP-A-SERVER.md", "How to set up a server"),
+        ("/docs/HOW-TOKENS-ARE-EARNED-AND-EXCHANGED.md", "How Tokens Are Earned and Exchanged"),
     ] {
         let response = client.get(format!("{base}{path}")).send().await.unwrap();
         assert_eq!(response.status(), 200, "{path}");
@@ -575,15 +664,19 @@ async fn docs_endpoints_serve_embedded_readme() {
 
 #[tokio::test]
 async fn suspension_backoff_ladder_and_reset() {
-    use relay::protocol::{ServerFrame, WorkerFrame};
+    use relay::protocol::ServerFrame;
     use relay::scheduling::{WorkerState, BAD_STRIKES, SUSPEND_MAX_SECS, SUSPEND_SECS};
     let (cmd_tx, _cmd_rx) = tokio::sync::mpsc::unbounded_channel::<ServerFrame>();
     let worker = Arc::new(WorkerState::new(
         "flaky".to_string(), "alice".to_string(), 1,
         vec!["m".to_string()], HashMap::new(), HashMap::new(), cmd_tx));
-    let core = RelayCore::new(Arc::new(relay::usage::UsageStore::open(
-        temp_path("backoff")).unwrap()),
-        Arc::new(relay::ledger::LedgerStore::open(temp_path("backoff-ledger")).unwrap()));
+    let core = RelayCore::new(
+        Arc::new(relay::usage::UsageStore::open(temp_path("backoff")).unwrap()),
+        Arc::new(relay::ledger::LedgerStore::open(temp_path("backoff-ledger")).unwrap()),
+        Arc::new(relay::exchange::ExchangeStore::open(temp_path("backoff-exchange")).unwrap()),
+        Arc::new(relay::availability::AvailabilityStore::open(temp_path("backoff-avail")).unwrap()),
+        Arc::new(relay::abuse::AbuseMonitor::open(temp_path("backoff-abuse")).unwrap()),
+        mpsc::unbounded_channel().0, 2);
     let now = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH).unwrap().as_secs();
 
@@ -641,11 +734,12 @@ async fn suspension_backoff_ladder_and_reset() {
 async fn cache_stats_track_hits_and_pinned_chat() {
     let server = start_server("cache-stats", &[("alice", "alice-password-123")]).await;
     server.ledger.credit_owner_for_test("alice", 100_000.0);
+    let key = owner_api_key(server.port, "alice", "alice-password-123").await;
     let (ready_tx, mut ready_rx) = mpsc::channel::<()>(1);
     // Worker reports 4 cached tokens per 5-token prompt (80% hit rate).
     let _w = tokio::spawn(fake_worker(
         format!("ws://127.0.0.1:{}/worker", server.port),
-        "alice-password-123".to_string(), "alice".to_string(), "cache-worker".to_string(),
+        key.clone(), "alice".to_string(), "cache-worker".to_string(),
         vec!["cached-model".to_string()], HashMap::new(), "cache:4".to_string(), ready_tx));
     ready_rx.recv().await.unwrap();
 
@@ -653,10 +747,11 @@ async fn cache_stats_track_hits_and_pinned_chat() {
     let post = |messages: Vec<Value>, worker_header: Option<String>| {
         let client = client.clone();
         let port = server.port;
+        let key = key.clone();
         async move {
             let mut request = client
                 .post(format!("http://127.0.0.1:{port}/v1/chat/completions"))
-                .bearer_auth("alice-password-123")
+                .bearer_auth(&key)
                 .json(&serde_json::json!({"model": "cached-model", "messages": messages, "stream": false}));
             if let Some(worker) = worker_header {
                 request = request.header("X-Relay-Worker", worker);
@@ -718,13 +813,196 @@ async fn cache_stats_track_hits_and_pinned_chat() {
 }
 
 #[tokio::test]
+async fn prefill_and_effective_speeds_reported_per_worker() {
+    let server = start_server("speeds", &[("alice", "alice-password-123")]).await;
+    server.ledger.credit_owner_for_test("alice", 100_000.0);
+    let key = owner_api_key(server.port, "alice", "alice-password-123").await;
+    let (ready_tx, mut ready_rx) = mpsc::channel::<()>(1);
+    // Worker reports 0.25s time-to-first-token per job (5-token prompt).
+    let _w = tokio::spawn(fake_worker(
+        format!("ws://127.0.0.1:{}/worker", server.port),
+        key.clone(), "alice".to_string(), "speed-worker".to_string(),
+        vec!["speed-model".to_string()], HashMap::new(), "ttft:0.25".to_string(), ready_tx));
+    ready_rx.recv().await.unwrap();
+
+    let client = reqwest::Client::new();
+    let turn = client
+        .post(format!("http://127.0.0.1:{}/v1/chat/completions", server.port))
+        .bearer_auth(&key)
+        .json(&serde_json::json!({"model": "speed-model",
+            "messages": [{"role": "user", "content": "q"}], "stream": false}))
+        .send().await.unwrap();
+    assert_eq!(turn.status(), 200);
+
+    let cookie = dashboard_cookie(server.port).await;
+    let status: Value = client.get(format!("http://127.0.0.1:{}/api/status", server.port))
+        .header("Cookie", &cookie).send().await.unwrap().json().await.unwrap();
+    let worker = &status["workers"][0];
+    // Raw: true decode speed = 10 completion tokens / (1.0s wall − 0.25s TTFT)
+    // = 10 / 0.75 = 13.333 tok/s. Prefill: 5 prompt tokens / 0.25s TTFT = 20.
+    let raw = worker["raw_avg"].as_f64().unwrap();
+    assert!((raw - 10.0 / 0.75).abs() < 0.01, "raw_avg={raw}");
+    let prefill = worker["prefill_avg"].as_f64().unwrap();
+    assert!((prefill - 20.0).abs() < 0.01, "prefill_avg={prefill}");
+    // Ledger bar after this one job is FULL WORK TIME (Doug, Dec 19): the
+    // job produced 10 tokens over 1.0s of backend work (prefill + cache +
+    // inference), so the bar = 10 / 1.0 = 10 tok/s — TTFT is not subtracted;
+    // full query work time supersedes the earlier generation-only approach.
+    // Raw 10 clamped to [10, bar*3=30] stays 10, so effective still equals
+    // raw here.
+    let bar = worker["bar"].as_f64().unwrap();
+    assert!((bar - 10.0).abs() < 0.01, "bar={bar}");
+    let effective = worker["effective_avg"].as_f64().unwrap();
+    assert!((effective - 10.0).abs() < 0.01, "effective_avg={effective}");
+    let _ = std::fs::remove_file(&server.path);
+}
+
+#[tokio::test]
+async fn owner_time_allocation_reported_per_owner_and_per_worker() {
+    let server = start_server("timealloc",
+        &[("alice", "alice-password-123"), ("bob", "bob-password-1")]).await;
+    server.ledger.credit_owner_for_test("alice", 100_000.0);
+    let alice_key = owner_api_key(server.port, "alice", "alice-password-123").await;
+    let bob_key = owner_api_key(server.port, "bob", "bob-password-1").await;
+    // Alice's worker reports 0.25s time-to-first-token per job (5 prompt
+    // tokens, 10 completion tokens, 1.0s wall clock => 25% prefill / 75%
+    // generation).
+    let (ready_tx, mut ready_rx) = mpsc::channel::<()>(1);
+    let _alice_worker = tokio::spawn(fake_worker(
+        format!("ws://127.0.0.1:{}/worker", server.port),
+        alice_key.clone(), "alice".to_string(), "alice-gpu".to_string(),
+        vec!["timealloc-model".to_string()], HashMap::new(), "ttft:0.25".to_string(), ready_tx));
+    ready_rx.recv().await.unwrap();
+    // Bob's worker connects too, so scoping can be asserted.
+    let (ready_tx, mut ready_rx) = mpsc::channel::<()>(1);
+    let _bob_worker = tokio::spawn(fake_worker(
+        format!("ws://127.0.0.1:{}/worker", server.port),
+        bob_key.clone(), "bob".to_string(), "bob-gpu".to_string(),
+        vec!["timealloc-model".to_string()], HashMap::new(), "ttft:0.5".to_string(), ready_tx));
+    ready_rx.recv().await.unwrap();
+
+    let client = reqwest::Client::new();
+    let turn = client
+        .post(format!("http://127.0.0.1:{}/v1/chat/completions", server.port))
+        .bearer_auth(&alice_key)
+        .json(&serde_json::json!({"model": "timealloc-model",
+            "messages": [{"role": "user", "content": "q"}], "stream": false}))
+        .send().await.unwrap();
+    assert_eq!(turn.status(), 200);
+
+    // Alice's scoped dashboard carries her time allocation: one measured job,
+    // 0.25s prefill + 0.75s generation.
+    let cookie = owner_cookie(server.port, "alice", "alice-password-123").await;
+    let status: Value = client.get(format!("http://127.0.0.1:{}/api/status", server.port))
+        .header("Cookie", &cookie).send().await.unwrap().json().await.unwrap();
+    let alloc = &status["time_allocation"];
+    assert_eq!(alloc["jobs"], 1);
+    assert!((alloc["prefill_secs"].as_f64().unwrap() - 0.25).abs() < 1e-6);
+    assert!((alloc["generation_secs"].as_f64().unwrap() - 0.75).abs() < 1e-6);
+    assert!((alloc["prefill_pct"].as_f64().unwrap() - 0.25).abs() < 1e-6);
+    assert!((alloc["generation_pct"].as_f64().unwrap() - 0.75).abs() < 1e-6);
+    // 5 prompt tokens / 0.25s prefill; 10 completion tokens / 0.75s generation.
+    assert!((alloc["prefill_tok_s"].as_f64().unwrap() - 20.0).abs() < 1e-6);
+    assert!((alloc["generation_tok_s"].as_f64().unwrap() - 10.0 / 0.75).abs() < 1e-6);
+    // Scoping: bob's worker is NOT in alice's breakdown.
+    let rows = alloc["workers"].as_array().unwrap();
+    assert_eq!(rows.len(), 1);
+    assert_eq!(rows[0]["name"], "alice-gpu");
+    // Per-worker timing is on the worker entry too (admin/owner worker list).
+    let worker = status["workers"].as_array().unwrap().iter()
+        .find(|w| w["name"] == "alice-gpu").expect("alice's worker listed");
+    assert!((worker["timing"]["prefill_pct"].as_f64().unwrap() - 0.25).abs() < 1e-6);
+    assert!((worker["timing"]["generation_pct"].as_f64().unwrap() - 0.75).abs() < 1e-6);
+
+    // Bob's view has his own worker but zero measured jobs: nulls, not NaN,
+    // and no alice data leaking in.
+    let bob_cookie = owner_cookie(server.port, "bob", "bob-password-1").await;
+    let bob_status: Value = client.get(format!("http://127.0.0.1:{}/api/status", server.port))
+        .header("Cookie", &bob_cookie).send().await.unwrap().json().await.unwrap();
+    assert_eq!(bob_status["time_allocation"]["jobs"], 0);
+    assert!(bob_status["time_allocation"]["prefill_pct"].is_null());
+    assert!(bob_status["time_allocation"]["generation_pct"].is_null());
+    let bob_rows = bob_status["time_allocation"]["workers"].as_array().unwrap();
+    assert_eq!(bob_rows.len(), 1);
+    assert_eq!(bob_rows[0]["name"], "bob-gpu");
+
+    let _ = std::fs::remove_file(&server.path);
+}
+
+#[tokio::test]
+async fn lifecycle_reconciliation_reports_work_vs_overhead() {
+    let server = start_server("lifecycle", &[("alice", "alice-password-123")]).await;
+    server.ledger.credit_owner_for_test("alice", 100_000.0);
+    let alice_key = owner_api_key(server.port, "alice", "alice-password-123").await;
+    // The worker holds each job 150ms and reports that real elapsed time as
+    // the backend job seconds (ttft = 50ms of it). The relay-side full
+    // request time must therefore contain the backend job plus the relay's
+    // own allocation/connection/transfer overhead — measured, not guessed.
+    let (ready_tx, mut ready_rx) = mpsc::channel::<()>(1);
+    let _alice_worker = tokio::spawn(fake_worker(
+        format!("ws://127.0.0.1:{}/worker", server.port),
+        alice_key.clone(), "alice".to_string(), "alice-gpu".to_string(),
+        vec!["lifecycle-model".to_string()], HashMap::new(), "slow:150".to_string(), ready_tx));
+    ready_rx.recv().await.unwrap();
+
+    let client = reqwest::Client::new();
+    let turn = client
+        .post(format!("http://127.0.0.1:{}/v1/chat/completions", server.port))
+        .bearer_auth(&alice_key)
+        .json(&serde_json::json!({"model": "lifecycle-model",
+            "messages": [{"role": "user", "content": "q"}], "stream": false}))
+        .send().await.unwrap();
+    assert_eq!(turn.status(), 200);
+    let body: Value = turn.json().await.unwrap();
+    assert!(body.get("choices").is_some(), "response delivered end-to-end");
+
+    // The reconciliation lands when the lease completes cleanly, which races
+    // the client observing the response end: poll briefly for it.
+    let cookie = owner_cookie(server.port, "alice", "alice-password-123").await;
+    let mut status: Value = Value::Null;
+    for _ in 0..50 {
+        status = client.get(format!("http://127.0.0.1:{}/api/status", server.port))
+            .header("Cookie", &cookie).send().await.unwrap().json().await.unwrap();
+        if status["time_allocation"]["relay_jobs"].as_u64().unwrap_or(0) >= 1 {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+    }
+    let alloc = &status["time_allocation"];
+    assert_eq!(alloc["relay_jobs"], 1, "the completed job reconciled");
+    let backend = alloc["backend_secs"].as_f64().unwrap();
+    let relay = alloc["relay_secs"].as_f64().unwrap();
+    let overhead = alloc["overhead_secs"].as_f64().unwrap();
+    assert!((backend - 0.15).abs() < 1e-6, "backend_secs={backend}");
+    assert!(relay >= backend, "the full request time must contain the backend job");
+    assert!((overhead - (relay - backend)).abs() < 1e-9, "overhead = relay - backend");
+    assert!(overhead > 0.0, "relay-side overhead between request and worker is real");
+    // The breakdown adds up: work + overhead = 100% of request time.
+    let work_pct = alloc["work_pct"].as_f64().unwrap();
+    let overhead_pct = alloc["overhead_pct"].as_f64().unwrap();
+    assert!((work_pct + overhead_pct - 1.0).abs() < 1e-9);
+    assert!(work_pct > 0.0 && overhead_pct > 0.0);
+    // Averages per reconciled request.
+    assert!((alloc["avg_overhead_secs"].as_f64().unwrap() - overhead).abs() < 1e-9);
+    assert!((alloc["avg_relay_secs"].as_f64().unwrap() - relay).abs() < 1e-9);
+    // The per-worker block carries the same reconciliation.
+    let worker = status["workers"].as_array().unwrap().iter()
+        .find(|w| w["name"] == "alice-gpu").expect("worker listed");
+    assert_eq!(worker["timing"]["relay_jobs"], 1);
+    assert!((worker["timing"]["overhead_secs"].as_f64().unwrap() - overhead).abs() < 1e-9);
+
+    let _ = std::fs::remove_file(&server.path);
+}
+
+#[tokio::test]
 async fn cookie_authenticates_openai_endpoints_without_bearer() {
     let server = start_server("cookie-auth", &[("alice", "alice-password-123")]).await;
     server.ledger.credit_owner_for_test("alice", 100_000.0);
+    let alice_key = owner_api_key(server.port, "alice", "alice-password-123").await;
     let (ready_tx, mut ready_rx) = mpsc::channel::<()>(1);
     let _w = tokio::spawn(fake_worker(
         format!("ws://127.0.0.1:{}/worker", server.port),
-        "alice-password-123".to_string(), "alice".to_string(), "cookie-worker".to_string(),
+        alice_key.clone(), "alice".to_string(), "cookie-worker".to_string(),
         vec!["cookie-model".to_string()], HashMap::new(), "echo:ok".to_string(), ready_tx));
     ready_rx.recv().await.unwrap();
     let cookie = dashboard_cookie(server.port).await;
@@ -782,12 +1060,17 @@ async fn chat_window_requires_dashboard_session() {
 // --- Surplus-access gate (spec v1) ---
 
 async fn chat_status(port: u16, bearer: &str, model: &str) -> (u16, serde_json::Value) {
+    chat_status_with_content(port, bearer, model, "hi").await
+}
+
+async fn chat_status_with_content(port: u16, bearer: &str, model: &str, content: &str)
+    -> (u16, serde_json::Value) {
     let response = reqwest::Client::new()
         .post(format!("http://127.0.0.1:{port}/v1/chat/completions"))
         .bearer_auth(bearer)
         .json(&serde_json::json!({
             "model": model,
-            "messages": [{ "role": "user", "content": "hi" }],
+            "messages": [{ "role": "user", "content": content }],
             "stream": false,
         }))
         .send().await.unwrap();
@@ -796,24 +1079,192 @@ async fn chat_status(port: u16, bearer: &str, model: &str) -> (u16, serde_json::
     (status, body)
 }
 
+/// Wire frames for one plain non-streaming completion payload.
+fn completion_frames(id: &str, content: &str) -> Vec<WorkerFrame> {
+    let completion = serde_json::json!({
+        "id": format!("chatcmpl-{id}"),
+        "model": "test-model",
+        "choices": [{ "index": 0,
+            "message": { "role": "assistant", "content": content },
+            "finish_reason": "stop" }],
+        "usage": { "prompt_tokens": 5, "completion_tokens": 10, "total_tokens": 15 },
+    });
+    let payload = serde_json::to_string(&completion).unwrap();
+    vec![
+        WorkerFrame::Headers { id: id.to_string(), status: 200,
+            content_type: "application/json".to_string() },
+        WorkerFrame::Chunk { id: id.to_string(), data: STANDARD.encode(payload.as_bytes()) },
+        WorkerFrame::End { id: id.to_string() },
+    ]
+}
+
+/// Fake worker (slots configurable) that serves jobs CONCURRENTLY and honors
+/// Cancel frames: a job whose last user message is "hold" stays in-flight
+/// until the relay cancels it (the worker then acknowledges with a Cancelled
+/// frame and never responds); any other job gets an immediate completion.
+/// Used to exercise earned-credit bumping over real HTTP + WS. `seen` gets
+/// every job id the worker receives, so tests can synchronize on "the job is
+/// in flight at the relay".
+#[allow(clippy::too_many_arguments)]
+async fn bumpable_worker(url: String, bearer: String, owner: String, name: String,
+                         slots: u32, model: String, ready: mpsc::Sender<()>,
+                         seen: mpsc::UnboundedSender<String>) {
+    use std::collections::HashMap;
+    use tokio::sync::oneshot;
+
+    let mut request = url.into_client_request().unwrap();
+    request.headers_mut().insert("Authorization",
+        HeaderValue::from_str(&format!("Bearer {bearer}")).unwrap());
+    let Ok((ws, _response)) = connect_async(request).await else { return };
+    let (mut sink, mut stream) = ws.split();
+    // Single writer task: all frames (register, responses, Cancelled) leave
+    // through one sink so concurrent job tasks never race on the socket.
+    let (out_tx, mut out_rx) = mpsc::unbounded_channel::<WorkerFrame>();
+    let writer = tokio::spawn(async move {
+        while let Some(frame) = out_rx.recv().await {
+            if sink.send(Message::text(serde_json::to_string(&frame).unwrap())).await.is_err() {
+                break;
+            }
+        }
+    });
+
+    let register = WorkerFrame::Register {
+        protocol: PROTOCOL, owner, name, slots, models: vec![model],
+        contexts: HashMap::new(), vision: HashMap::new(),
+        version: Some("0.8.2-test".to_string()),
+    };
+    let _ = out_tx.send(register);
+    loop {
+        match stream.next().await {
+            Some(Ok(Message::Text(text))) => {
+                if let Ok(ServerFrame::Registered { .. }) = serde_json::from_str::<ServerFrame>(&text) {
+                    break;
+                }
+            }
+            Some(Ok(Message::Close(_))) | None => return,
+            _ => {}
+        }
+    }
+    let _ = ready.send(()).await;
+
+    // Held jobs: the oneshot sender lives here; dropping it (on Cancel) ends
+    // the job task, which never sends a response.
+    let mut held: HashMap<String, oneshot::Sender<()>> = HashMap::new();
+    loop {
+        match stream.next().await {
+            Some(Ok(Message::Text(text))) => {
+                let Ok(frame) = serde_json::from_str::<ServerFrame>(&text) else { continue };
+                match frame {
+                    ServerFrame::Job { id, body } => {
+                        // Synthetic traffic is answered immediately and is
+                        // never reported through `seen`: vision probes (1x1
+                        // image part + max_tokens: 8) get a text-only error,
+                        // speed benchmarks (max_tokens: BENCHMARK_TOKENS)
+                        // get a plain completion.
+                        let max_tokens = body.get("max_tokens").and_then(Value::as_u64);
+                        let is_probe = max_tokens == Some(8)
+                            && body.get("messages").and_then(Value::as_array)
+                                .is_some_and(|msgs| msgs.iter().any(|m| match m.get("content") {
+                                    Some(Value::Array(parts)) => parts.iter().any(|p| {
+                                        p.get("type").and_then(Value::as_str) == Some("image_url")
+                                    }),
+                                    _ => false,
+                                }));
+                        if is_probe {
+                            let out = out_tx.clone();
+                            tokio::spawn(async move {
+                                let payload = serde_json::json!({
+                                    "error": { "message": "model does not support image inputs",
+                                               "type": "invalid_request_error" }
+                                });
+                                let _ = out.send(WorkerFrame::Headers { id: id.clone(), status: 400,
+                                    content_type: "application/json".to_string() });
+                                let _ = out.send(WorkerFrame::Chunk { id: id.clone(),
+                                    data: STANDARD.encode(serde_json::to_string(&payload).unwrap().as_bytes()) });
+                                let _ = out.send(WorkerFrame::End { id });
+                            });
+                            continue;
+                        }
+                        if max_tokens == Some(BENCHMARK_TOKENS as u64) {
+                            let out = out_tx.clone();
+                            tokio::spawn(async move {
+                                for frame in completion_frames(&id, "ok") {
+                                    let _ = out.send(frame);
+                                }
+                            });
+                            continue;
+                        }
+                        let hold = body.get("messages").and_then(Value::as_array)
+                            .and_then(|msgs| msgs.iter().rev()
+                                .find(|m| m.get("role").and_then(Value::as_str) == Some("user"))
+                                .and_then(|m| m.get("content").and_then(Value::as_str)))
+                            .map(|content| content == "hold").unwrap_or(false);
+                        let _ = seen.send(id.clone());
+                        if hold {
+                            let (tx, rx) = oneshot::channel::<()>();
+                            held.insert(id.clone(), tx);
+                            tokio::spawn(async move { let _ = rx.await; });
+                        } else {
+                            let out = out_tx.clone();
+                            tokio::spawn(async move {
+                                for frame in completion_frames(&id, "served by bumpable") {
+                                    let _ = out.send(frame);
+                                }
+                            });
+                        }
+                    }
+                    ServerFrame::Cancel { id } => {
+                        // Dropping the hold sender ends the held job task.
+                        held.remove(&id);
+                        let _ = out_tx.send(WorkerFrame::Cancelled { id });
+                    }
+                    _ => {}
+                }
+            }
+            Some(Ok(Message::Close(_))) | None => break,
+            _ => {}
+        }
+    }
+    writer.abort();
+}
+
 #[tokio::test]
-async fn zero_credit_new_owner_is_rejected_no_credits() {
-    let server = start_server("surplus-new", &[("alice", "alice-password-1")]).await;
+async fn zero_credit_new_owner_with_own_worker_is_never_gated() {
+    // Doug, Dec 16: "You should always be able to access your own servers."
+    // A fresh owner with zero credits but their OWN worker online is served
+    // immediately — the surplus gate only governs drawing on OTHER people's
+    // capacity, never your own machines.
+    let server = start_server("surplus-own-online", &[("alice", "alice-password-1")]).await;
+    let alice_key = owner_api_key(server.port, "alice", "alice-password-1").await;
     let (ready_tx, mut ready_rx) = mpsc::channel::<()>(1);
     let worker = tokio::spawn(fake_worker(
         format!("ws://127.0.0.1:{}/worker", server.port),
-        "alice-password-1".to_string(), "alice".to_string(), "w1".to_string(),
+        alice_key.clone(), "alice".to_string(), "w1".to_string(),
         vec!["test-model".to_string()], HashMap::new(), "hello".to_string(), ready_tx,
     ));
     ready_rx.recv().await.unwrap();
 
-    // Fresh owner: no credits, no contribution history. Freshness is checked
-    // first, so the distinct code is surplus_expired ("earn or come back").
-    let (status, body) = chat_status(server.port, "alice-password-1", "test-model").await;
-    assert_eq!(status, 403);
-    assert_eq!(body["error"]["code"], "surplus_expired");
+    let (status, body) = chat_status(server.port, &alice_key, "test-model").await;
+    assert_eq!(status, 200, "own-server usage is never gated");
+    assert_eq!(body["choices"][0]["message"]["content"], "hello");
 
     worker.abort();
+    let _ = std::fs::remove_file(&server.path);
+}
+
+#[tokio::test]
+async fn zero_credit_new_owner_without_own_worker_is_rejected() {
+    // With NO own worker online, a fresh owner drawing on the network hits the
+    // contribution gate (spec Dec 18 2026 §13): no verified contributing node
+    // and no positive exchange balance => rejected with the distinct code
+    // no_contribution_access ("connect a node or earn credits").
+    let server = start_server("surplus-new", &[("alice", "alice-password-1")]).await;
+    let alice_key = owner_api_key(server.port, "alice", "alice-password-1").await;
+    // No worker of alice's is connected; the request has nowhere to go but
+    // the gate (which rejects before routing).
+    let (status, body) = chat_status(server.port, &alice_key, "test-model").await;
+    assert_eq!(status, 403);
+    assert_eq!(body["error"]["code"], "no_contribution_access");
     let _ = std::fs::remove_file(&server.path);
 }
 
@@ -821,15 +1272,16 @@ async fn zero_credit_new_owner_is_rejected_no_credits() {
 async fn credit_holding_owner_bypasses_surplus_gate() {
     let server = start_server("surplus-tier1", &[("alice", "alice-password-1")]).await;
     server.ledger.credit_owner_for_test("alice", 5_000.0);
+    let alice_key = owner_api_key(server.port, "alice", "alice-password-1").await;
     let (ready_tx, mut ready_rx) = mpsc::channel::<()>(1);
     let worker = tokio::spawn(fake_worker(
         format!("ws://127.0.0.1:{}/worker", server.port),
-        "alice-password-1".to_string(), "alice".to_string(), "w1".to_string(),
+        alice_key.clone(), "alice".to_string(), "w1".to_string(),
         vec!["test-model".to_string()], HashMap::new(), "hello from w1".to_string(), ready_tx,
     ));
     ready_rx.recv().await.unwrap();
 
-    let (status, body) = chat_status(server.port, "alice-password-1", "test-model").await;
+    let (status, body) = chat_status(server.port, &alice_key, "test-model").await;
     assert_eq!(status, 200);
     assert_eq!(body["choices"][0]["message"]["content"], "hello from w1");
 
@@ -844,32 +1296,100 @@ async fn credit_earners_never_hit_the_surplus_gate() {
     // utilization. Documents the tier boundary — only ZERO-credit owners
     // are subject to the surplus gate.
     let server = start_server("surplus-tier-boundary", &[("alice", "alice-password-1")]).await;
-    server.ledger.record_job("alice", 1000, 20.0, 50.0);
+    server.ledger.record_job("alice", 1000, 20.0, 50.0, None);
     server.ledger.record_consumption("alice", 3000);
+    let alice_key = owner_api_key(server.port, "alice", "alice-password-1").await;
     let (ready_tx, mut ready_rx) = mpsc::channel::<()>(1);
     let worker = tokio::spawn(fake_worker(
         format!("ws://127.0.0.1:{}/worker", server.port),
-        "alice-password-1".to_string(), "alice".to_string(), "w1".to_string(),
+        alice_key.clone(), "alice".to_string(), "w1".to_string(),
         vec!["test-model".to_string()], HashMap::new(), "hello".to_string(), ready_tx,
     ));
     ready_rx.recv().await.unwrap();
-    let (status, _body) = chat_status(server.port, "alice-password-1", "test-model").await;
+    let (status, _body) = chat_status(server.port, &alice_key, "test-model").await;
     assert_eq!(status, 200, "credit earners never hit the surplus gate");
     worker.abort();
     let _ = std::fs::remove_file(&server.path);
 }
 
 #[tokio::test]
+async fn exchange_recorded_matched_pair_for_cross_owner_service() {
+    // Spec Dec 18 2026 §4: when one member's node performs verified work for
+    // another, the exchange ledger records a matched pair — provider
+    // +credits, requester -credits — busy or idle, deduped by lease id.
+    // Self-service work earns no net reward.
+    let server = start_server("exchange-pair", &[
+        ("alice", "alice-password-1"),
+        ("bob", "bob-password-1"),
+    ]).await;
+    let alice_key = owner_api_key(server.port, "alice", "alice-password-1").await;
+    let (ready_tx, mut ready_rx) = mpsc::channel::<()>(1);
+    let worker = tokio::spawn(fake_worker(
+        format!("ws://127.0.0.1:{}/worker", server.port),
+        alice_key.clone(), "alice".to_string(), "w1".to_string(),
+        vec!["test-model".to_string()], HashMap::new(),
+        "hello from alice".to_string(), ready_tx,
+    ));
+    ready_rx.recv().await.unwrap();
+    // Seed bob with a positive exchange balance so the contribution gate lets
+    // him draw on network capacity without his own node (bob supplies, alice
+    // consumes: bob +1000, alice -1000).
+    server.exchange.record_exchange("bob", "alice", 1_000.0, "seed-bob");
+    assert!(server.exchange.balance("bob") > 999.0);
+    assert!(server.exchange.balance("alice") < -999.0);
+
+    let bob_key = owner_api_key(server.port, "bob", "bob-password-1").await;
+    let (status, body) = chat_status(server.port, &bob_key, "test-model").await;
+    assert_eq!(status, 200, "bob's request is served on alice's node");
+    assert_eq!(body["choices"][0]["message"]["content"], "hello from alice");
+
+    // The served job appears as a matched pair (fake worker reports 10
+    // completion tokens in 1.0s): the exchange ledger stores a
+    // provider-side + requester-side entry sharing one exchange_id (same
+    // fields on both sides; balance math dedupes per side by exchange_id).
+    let rows: Vec<_> = server.exchange
+        .recent("alice", 10)
+        .into_iter()
+        .filter(|e| e.provider == "alice" && e.requester == "bob"
+            && e.exchange_id != "seed-bob")
+        .collect();
+    let mut ids: Vec<&str> = rows.iter().map(|e| e.exchange_id.as_str()).collect();
+    ids.sort();
+    ids.dedup();
+    assert_eq!(ids.len(), 1, "exactly one exchange for the served job");
+    assert_eq!(rows.len(), 2, "matched pair stored as two side entries");
+    let credits = rows[0].credits;
+    assert!(credits > 0.0, "serving work earns the provider");
+    // Matched: bob consumed exactly what alice earned; balances move by the
+    // same amount in opposite directions.
+    assert!((server.exchange.consumed_total("bob") - credits).abs() < 1e-6,
+        "requester consumed the same amount the provider earned");
+    assert!((server.exchange.balance("bob") - (1_000.0 - credits)).abs() < 1e-6);
+    assert!((server.exchange.balance("alice") - (-1_000.0 + credits)).abs() < 1e-6);
+
+    // Self-service earns nothing: alice's own request is served by her own
+    // node and must not move balances.
+    let alice_balance_before = server.exchange.balance("alice");
+    let (status, _body) = chat_status(server.port, &alice_key, "test-model").await;
+    assert_eq!(status, 200);
+    assert!((server.exchange.balance("alice") - alice_balance_before).abs() < 1e-9,
+        "self-service must not earn net credits");
+
+    worker.abort();
+    let _ = std::fs::remove_file(&server.path);
+}
+
+#[tokio::test]
 async fn surplus_gate_freshness_expires_before_allowance_matters() {
-    // Freshness is checked before allowance: once the window passes, an
-    // owner with a positive allowance is still surplus_expired. Unit-level
-    // check through the ledger API (e2e server shares one store).
+    // Freshness is checked before allowance: once the window passes, the
+    // legacy surplus rights expire. Unit-level check through the ledger API
+    // (e2e server shares one store).
     let path = std::env::temp_dir().join(format!("surplus-e2e-fresh-{}.json",
         std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH)
             .unwrap().as_secs()));
     unsafe { std::env::set_var("RELAY_SURPLUS_FRESHNESS_SECS", "1") };
     let ledger = relay::ledger::LedgerStore::open(&path).unwrap();
-    ledger.record_job("alice", 1000, 20.0, 50.0);
+    ledger.record_job("alice", 1000, 20.0, 50.0, None);
     ledger.record_consumption("alice", 3000);
     assert!(ledger.is_fresh("alice"));
     assert!(ledger.surplus_allowance("alice") > 0.0);
@@ -878,4 +1398,1127 @@ async fn surplus_gate_freshness_expires_before_allowance_matters() {
     assert!(!verdict.fresh, "rights expire after the freshness window");
     unsafe { std::env::remove_var("RELAY_SURPLUS_FRESHNESS_SECS") };
     let _ = std::fs::remove_file(&path);
+}
+
+
+// --- Per-user dashboard isolation (Doug, Dec 16) ---
+
+/// Log in as a specific owner and return their session cookie.
+async fn owner_cookie(port: u16, name: &str, password: &str) -> String {
+    let client = reqwest::Client::new();
+    let response = client
+        .post(format!("http://127.0.0.1:{port}/api/login-owner"))
+        .json(&serde_json::json!({"email": format!("{name}@example.com"), "password": password}))
+        .send().await.unwrap();
+    assert_eq!(response.status(), 200, "owner login must succeed");
+    response.headers().get("set-cookie").and_then(|v| v.to_str().ok())
+        .and_then(|v| v.split(';').next())
+        .unwrap_or("").to_string()
+}
+
+#[tokio::test]
+async fn owner_login_and_scoped_status() {
+    let server = start_server("user-dash", &[
+        ("alice", "alice-password-1"),
+        ("bob", "bob-password-1"),
+    ]).await;
+    let client = reqwest::Client::new();
+    let base = format!("http://127.0.0.1:{}", server.port);
+
+    // Bad password rejected.
+    let response = client.post(format!("{base}/api/login-owner"))
+        .json(&serde_json::json!({"email": "alice@example.com", "password": "wrong"}))
+        .send().await.unwrap();
+    assert_eq!(response.status(), 401);
+
+    // Alice logs in: role user, own name.
+    let cookie = owner_cookie(server.port, "alice", "alice-password-1").await;
+    let me: Value = client.get(format!("{base}/api/me"))
+        .header("Cookie", &cookie).send().await.unwrap().json().await.unwrap();
+    assert_eq!(me["role"], "user");
+    assert_eq!(me["owner"], "alice");
+
+    // Alice's status: her keys only, no owners list, no full ledger.
+    let status: Value = client.get(format!("{base}/api/status"))
+        .header("Cookie", &cookie).send().await.unwrap().json().await.unwrap();
+    assert!(status.get("owners").and_then(Value::as_array).map(|a| a.is_empty()).unwrap_or(false),
+        "scoped users never see the owner list");
+    assert!(status["ledger"].is_null(), "scoped users never see the full ledger");
+    assert!(status["my_stats"]["owner"].as_str() == Some("alice"));
+    let keys = status["keys"].as_array().cloned().unwrap_or_default();
+    assert!(keys.iter().all(|k| k["owner"] == "alice"),
+        "scoped users only see their own keys");
+
+    // Capacity estimate block (Dec 19 2026): scoped owners get the network's
+    // live capacity plus their own proportional estimate. With no workers
+    // connected and no availability history yet, the share and estimates are
+    // zero — but the shape must be present and correctly typed.
+    let capacity = status["capacity"].as_object().expect("scoped status carries capacity");
+    let network = capacity["network"].as_object().expect("capacity.network block");
+    for field in ["workers_online", "workers_available", "total_slots", "busy_slots", "available_slots"] {
+        assert!(network[field].is_u64(), "capacity.network.{field} is a count");
+    }
+    assert!(network["total_tok_s"].is_number(), "capacity.network.total_tok_s is numeric");
+    assert!(network["available_tok_s"].is_number(), "capacity.network.available_tok_s is numeric");
+    let owner_cap = capacity["owner"].as_object().expect("capacity.owner estimate block");
+    assert!(owner_cap["availability_score"].is_number());
+    assert!(owner_cap["network_availability_total"].is_number());
+    let share = owner_cap["share"].as_f64().expect("share is numeric");
+    assert!((0.0..=1.0).contains(&share), "share stays within [0, 1]");
+    assert_eq!(share, 0.0, "no availability history yet -> zero share");
+    // Right-now share (Dec 22 2026): with nobody else requesting, the whole
+    // idle capacity is available — 100% even before any score exists.
+    let share_now = owner_cap["share_now"].as_f64().expect("share_now is numeric");
+    assert_eq!(share_now, 1.0, "no active requesters -> full idle capacity");
+    assert_eq!(owner_cap["active_requesters"].as_u64(), Some(0));
+    assert_eq!(owner_cap["estimated_available_tok_s"].as_f64(), Some(0.0));
+    assert_eq!(owner_cap["estimated_workers_available"].as_f64(), Some(0.0));
+    assert_eq!(owner_cap["estimated_available_slots"].as_f64(), Some(0.0));
+
+    // Network-right-now idle shares (Dec 20 2026): both percentages ride on
+    // the network block. No workers/speed here => 0.
+    assert_eq!(network["idle_tok_s_pct"].as_f64(), Some(0.0));
+    assert_eq!(network["idle_slots_pct"].as_f64(), Some(0.0));
+
+    // Uptime (Dec 20 2026): total eligible time vs the tenure-capped possible
+    // time + percentage. No history yet => zeros, never missing or NaN.
+    let uptime = status["contribution"]["uptime"].as_object().expect("contribution.uptime block");
+    assert_eq!(uptime["up_secs"].as_f64(), Some(0.0));
+    assert_eq!(uptime["possible_secs"].as_f64(), Some(0.0));
+    assert_eq!(uptime["pct"].as_f64(), Some(0.0));
+
+    // Alice cannot create a key for bob: scoped owners are blocked from
+    // creating keys for anyone but themselves (Doug, Dec 16).
+    let response = client.post(format!("{base}/api/keys"))
+        .header("Cookie", &cookie)
+        .json(&serde_json::json!({"owner": "bob", "label": "sneaky"}))
+        .send().await.unwrap();
+    assert_eq!(response.status(), 403, "scoped owner cannot create keys for others");
+
+    // Alice creates her own key (no owner field = self): allowed.
+    let response = client.post(format!("{base}/api/keys"))
+        .header("Cookie", &cookie)
+        .json(&serde_json::json!({"label": "mys own"}))
+        .send().await.unwrap();
+    assert_eq!(response.status(), 200);
+    let key: Value = response.json().await.unwrap();
+    assert_eq!(key["owner"], "alice", "scoped owner keys are created for self");
+
+    // Alice cannot create a key for bob via a second attempt with empty owner
+    // (still forced to self) — and bob sees no alice keys.
+    let bob_cookie = owner_cookie(server.port, "bob", "bob-password-1").await;
+    let bob_status: Value = client.get(format!("{base}/api/status"))
+        .header("Cookie", &bob_cookie).send().await.unwrap().json().await.unwrap();
+    let bob_keys = bob_status["keys"].as_array().cloned().unwrap_or_default();
+    assert!(bob_keys.iter().all(|k| k["owner"] == "bob"),
+        "bob sees only bob keys");
+
+    // Alice cannot revoke bob's keys (none exist, but the gate must 403 on
+    // any key not hers). Create a bob key as master first.
+    let master = dashboard_cookie(server.port).await;
+    let response = client.post(format!("{base}/api/keys"))
+        .header("Cookie", &master)
+        .json(&serde_json::json!({"owner": "bob", "label": "bobs-key"}))
+        .send().await.unwrap();
+    assert_eq!(response.status(), 200);
+    let bob_key: Value = response.json().await.unwrap();
+    let bob_key_id = bob_key["key_id"].as_str().unwrap();
+    let response = client.delete(format!("{base}/api/keys/{bob_key_id}"))
+        .header("Cookie", &cookie).send().await.unwrap();
+    assert_eq!(response.status(), 403, "alice cannot revoke bob's key");
+    // ...but bob can revoke his own.
+    let response = client.delete(format!("{base}/api/keys/{bob_key_id}"))
+        .header("Cookie", &bob_cookie).send().await.unwrap();
+    assert_eq!(response.status(), 200, "bob revokes his own key");
+
+    // Scoped users cannot manage owners or workers.
+    let response = client.post(format!("{base}/api/owners"))
+        .header("Cookie", &cookie)
+        .json(&serde_json::json!({"name": "mallory", "password": "mallory-password-1"}))
+        .send().await.unwrap();
+    assert_eq!(response.status(), 401, "scoped users cannot create owners");
+    let response = client.get(format!("{base}/api/status"))
+        .header("Cookie", &cookie).send().await.unwrap();
+    assert_eq!(response.status(), 200);
+
+    // Master session still sees everything.
+    let master_status: Value = client.get(format!("{base}/api/status"))
+        .header("Cookie", &master).send().await.unwrap().json().await.unwrap();
+    let owners = master_status["owners"].as_array().cloned().unwrap_or_default();
+    assert_eq!(owners.len(), 2, "master sees all owners");
+    assert!(!master_status["ledger"].is_null(), "master sees the ledger");
+
+    let _ = std::fs::remove_file(&server.path);
+}
+
+#[tokio::test]
+async fn master_password_works_from_owner_login_form() {
+    // Dec 20 2026: the "Master password" tab was removed from the login
+    // screen. The shared dashboard password must log in through the normal
+    // email+password form with ANY email, as a full admin session (Doug).
+    let server = start_server("master-form", &[("alice", "alice-password-1")]).await;
+    let client = reqwest::Client::new();
+    let base = format!("http://127.0.0.1:{}", server.port);
+
+    // Unregistered email + dashboard password => admin session.
+    let response = client.post(format!("{base}/api/login-owner"))
+        .json(&serde_json::json!({
+            "email": "whoever@nowhere.test",
+            "password": "dashboard-password-123",
+        }))
+        .send().await.unwrap();
+    assert_eq!(response.status(), 200, "dashboard password logs in via owner form");
+    let cookie = response.headers().get("set-cookie").and_then(|v| v.to_str().ok())
+        .and_then(|v| v.split(';').next())
+        .unwrap_or("").to_string();
+    let body: Value = response.json().await.unwrap();
+    assert_eq!(body["role"], "admin");
+    let me: Value = client.get(format!("{base}/api/me"))
+        .header("Cookie", &cookie).send().await.unwrap().json().await.unwrap();
+    assert_eq!(me["role"], "admin");
+    assert_eq!(me["session"], "master");
+
+    // The admin cookie gets the full admin view (owner list + ledger).
+    let status: Value = client.get(format!("{base}/api/status"))
+        .header("Cookie", &cookie).send().await.unwrap().json().await.unwrap();
+    assert_eq!(status["owners"].as_array().map(|a| a.len()), Some(1));
+    assert!(!status["ledger"].is_null());
+
+    // Wrong password still fails even with a known email.
+    let response = client.post(format!("{base}/api/login-owner"))
+        .json(&serde_json::json!({
+            "email": "alice@example.com",
+            "password": "wrong-password",
+        }))
+        .send().await.unwrap();
+    assert_eq!(response.status(), 401);
+
+    // Alice's own password still logs her in as a scoped user.
+    let alice_cookie = owner_cookie(server.port, "alice", "alice-password-1").await;
+    let me: Value = client.get(format!("{base}/api/me"))
+        .header("Cookie", &alice_cookie).send().await.unwrap().json().await.unwrap();
+    assert_eq!(me["role"], "user");
+
+    let _ = std::fs::remove_file(&server.path);
+}
+
+#[tokio::test]
+async fn admin_owner_sees_network_but_user_does_not() {
+    // alice is an admin owner (RELAY_ADMIN_OWNERS), bob is a plain user.
+    let path = temp_path("admin-owners");
+    let registry = Arc::new(Registry::open(&path).unwrap());
+    // Signup flow (email + verify) so email-based login works, matching
+    // start_server's setup.
+    for (name, password) in [("alice", "alice-password-1"), ("bob", "bob-password-1")] {
+        let (owner, token, _code) = registry.signup(&format!("{name}@example.com"), password).unwrap();
+        assert_eq!(owner.name, name);
+        registry.verify_email(&token).unwrap();
+    }
+    let keys = Arc::new(relay::keys::KeyRegistry::open(temp_path("admin-keys")).unwrap());
+    let usage = Arc::new(relay::usage::UsageStore::open(temp_path("admin-usage")).unwrap());
+    let ledger = Arc::new(relay::ledger::LedgerStore::open(temp_path("admin-ledger")).unwrap());
+    let exchange = Arc::new(relay::exchange::ExchangeStore::open(temp_path("admin-exchange")).unwrap());
+    let availability = Arc::new(relay::availability::AvailabilityStore::open(temp_path("admin-availability")).unwrap());
+    let abuse = Arc::new(relay::abuse::AbuseMonitor::open(temp_path("admin-abuse")).unwrap());
+    let state = AppState::new(
+        RelayCore::new(usage.clone(), ledger.clone(), exchange, availability, abuse,
+                       mpsc::unbounded_channel().0, 2),
+        registry, keys, usage, ledger,
+        Arc::new(relay::releases::ReleaseStore::open(temp_releases_dir("admin")).unwrap()),
+        Arc::new(relay::comms::CommsStore::new(500, 8192, None)),
+        Config {
+            dashboard_password: "dashboard-password-123".to_string(),
+            api_token: None,
+            admin_owners: vec!["alice".to_string()],
+            public_url: "http://127.0.0.1".to_string(),
+        },
+        None,
+    );
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    tokio::spawn(async move {
+        axum::serve(listener, build_router(state)).await.unwrap();
+    });
+    tokio::time::sleep(std::time::Duration::from_millis(150)).await;
+    let client = reqwest::Client::new();
+    let base = format!("http://127.0.0.1:{port}");
+
+    let alice_cookie = owner_cookie(port, "alice", "alice-password-1").await;
+    let bob_cookie = owner_cookie(port, "bob", "bob-password-1").await;
+
+    // alice: admin role, sees owners + ledger.
+    let me: Value = client.get(format!("{base}/api/me"))
+        .header("Cookie", &alice_cookie).send().await.unwrap().json().await.unwrap();
+    assert_eq!(me["role"], "admin");
+    let status: Value = client.get(format!("{base}/api/status"))
+        .header("Cookie", &alice_cookie).send().await.unwrap().json().await.unwrap();
+    assert!(!status["ledger"].is_null(), "admin owners see the ledger");
+    assert_eq!(status["owners"].as_array().map(|a| a.len()), Some(2));
+
+    // bob: user role, no owners, no ledger, but has my_stats.
+    let me: Value = client.get(format!("{base}/api/me"))
+        .header("Cookie", &bob_cookie).send().await.unwrap().json().await.unwrap();
+    assert_eq!(me["role"], "user");
+    let status: Value = client.get(format!("{base}/api/status"))
+        .header("Cookie", &bob_cookie).send().await.unwrap().json().await.unwrap();
+    assert!(status["ledger"].is_null());
+    assert!(status["my_stats"]["owner"].as_str() == Some("bob"));
+
+    let _ = std::fs::remove_file(&path);
+}
+
+#[tokio::test]
+async fn worker_release_manifest_and_binary_serving() {
+    let server = start_server("releases", &[]).await;
+    let base = format!("http://127.0.0.1:{}", server.port);
+    let client = reqwest::Client::new();
+
+    // Empty releases directory: valid manifest with no targets.
+    let manifest: Value = client.get(format!("{base}/api/worker-release"))
+        .send().await.unwrap().json().await.unwrap();
+    assert_eq!(manifest["targets"].as_array().map(|a| a.len()), Some(0));
+    assert_eq!(manifest["schema"], 1);
+    assert_eq!(manifest["protocol"], PROTOCOL);
+
+    // Operator publishes a binary by dropping a file into the directory.
+    let payload = b"\x7fELF fake relay-worker binary payload for release tests".to_vec();
+    let name = "relay-worker-9.9.9-linux-x86_64";
+    std::fs::write(server.releases.join(name), &payload).unwrap();
+    std::fs::write(server.releases.join("relay-worker-9.9.9-windows-x86_64.exe"), b"win-payload").unwrap();
+    std::fs::write(server.releases.join("notes.txt"), b"not a release").unwrap();
+
+    let response = client.get(format!("{base}/api/worker-release")).send().await.unwrap();
+    assert_eq!(response.status(), 200);
+    let manifest: Value = response.json().await.unwrap();
+    assert_eq!(manifest["latest"], "9.9.9");
+    assert_eq!(manifest["protocol"], PROTOCOL);
+    let targets = manifest["targets"].as_array().unwrap();
+    assert_eq!(targets.len(), 2);
+    let linux = targets.iter().find(|t| t["platform"] == "linux-x86_64").expect("linux target");
+    assert_eq!(linux["version"], "9.9.9");
+    assert_eq!(linux["sha256"], relay::releases::sha256_hex(&payload));
+    assert_eq!(linux["url"], format!("/releases/{name}"));
+    assert_eq!(linux["min_protocol"], PROTOCOL);
+    let windows = targets.iter().find(|t| t["platform"] == "windows-x86_64").expect("windows target");
+    assert_eq!(windows["url"], "/releases/relay-worker-9.9.9-windows-x86_64.exe");
+
+    // Binary download returns the exact bytes with an octet-stream type.
+    let response = client.get(format!("{base}/releases/{name}")).send().await.unwrap();
+    assert_eq!(response.status(), 200);
+    assert_eq!(
+        response.headers().get(reqwest::header::CONTENT_TYPE).unwrap().to_str().unwrap(),
+        "application/octet-stream"
+    );
+    assert_eq!(response.bytes().await.unwrap().as_ref(), payload.as_slice());
+
+    // Files outside the release set are not servable (allowlist, not a
+    // directory listing): unknown names, non-release files, traversal.
+    for bad in ["nope", "notes.txt", "relay-worker-0.0.1-linux-x86_64"] {
+        let response = client.get(format!("{base}/releases/{bad}")).send().await.unwrap();
+        assert_eq!(response.status(), 404, "{bad}");
+    }
+    let response = client.get(format!("{base}/releases/..%2Fnotes.txt")).send().await.unwrap();
+    assert_eq!(response.status(), 404);
+    let body = response.text().await.unwrap();
+    assert!(!body.contains("not a release"));
+
+    let _ = std::fs::remove_dir_all(&server.releases);
+    let _ = std::fs::remove_file(&server.path);
+}
+
+#[tokio::test]
+async fn worker_version_reported_in_status() {
+    let server = start_server("workerver", &[("alice", "alice-password-123")]).await;
+    let key = owner_api_key(server.port, "alice", "alice-password-123").await;
+    let (ready_tx, mut ready_rx) = mpsc::channel(1);
+    let url = format!("ws://127.0.0.1:{}/worker", server.port);
+    tokio::spawn(fake_worker(
+        url, key, "alice".to_string(), "alice-node".to_string(),
+        vec!["test-model".to_string()], HashMap::new(), "ok".to_string(), ready_tx,
+    ));
+    ready_rx.recv().await.unwrap();
+
+    let cookie = dashboard_cookie(server.port).await;
+    let client = reqwest::Client::new();
+    let status: Value = client
+        .get(format!("http://127.0.0.1:{}/api/status", server.port))
+        .header("Cookie", &cookie)
+        .send().await.unwrap().json().await.unwrap();
+    let worker = status["workers"].as_array().unwrap().iter()
+        .find(|w| w["name"] == "alice-node").expect("worker listed in status");
+    assert_eq!(worker["version"], "0.7.0-test");
+
+    let _ = std::fs::remove_file(&server.path);
+}
+
+// --- Earned-credit priority (design Dec 21 2026 §7) ----------------------
+
+#[tokio::test]
+async fn gate_passes_with_exchange_only_earned_credits() {
+    // alice has NO own worker and no availability history: her only positive
+    // store is the exchange balance. The unified gate (§5.4) passes via
+    // earned_credits > 0 and she is served on bob's node.
+    let server = start_server("gate-exchange", &[
+        ("alice", "alice-password-1"), ("bob", "bob-password-1"),
+    ]).await;
+    let alice_key = owner_api_key(server.port, "alice", "alice-password-1").await;
+    let bob_key = owner_api_key(server.port, "bob", "bob-password-1").await;
+    let (ready_tx, mut ready_rx) = mpsc::channel(1);
+    let worker = tokio::spawn(fake_worker(
+        format!("ws://127.0.0.1:{}/worker", server.port), bob_key.clone(),
+        "bob".to_string(), "bob-node".to_string(),
+        vec!["test-model".to_string()], HashMap::new(), "from bob".to_string(), ready_tx,
+    ));
+    ready_rx.recv().await.unwrap();
+
+    // Both stores zero, offline => 403 (the pinned rejection case).
+    let (status, body) = chat_status(server.port, &alice_key, "test-model").await;
+    assert_eq!(status, 403);
+    assert_eq!(body["error"]["code"], "no_contribution_access");
+
+    // Positive exchange balance alone satisfies the gate.
+    server.exchange.record_exchange("alice", "bob", 1_000.0, "seed-alice");
+    assert_eq!(server.ledger.owner("alice").map(|o| o.spendable()), None);
+    let (status, body) = chat_status(server.port, &alice_key, "test-model").await;
+    assert_eq!(status, 200, "exchange balance alone satisfies the gate");
+    assert_eq!(body["choices"][0]["message"]["content"], "from bob");
+
+    worker.abort();
+    let _ = std::fs::remove_file(&server.path);
+}
+
+#[tokio::test]
+async fn gate_passes_with_contribution_only_earned_credits() {
+    // alice's only positive store is contribution spendable (ledger); the
+    // exchange balance stays zero. The unified gate passes via earned_credits.
+    let server = start_server("gate-contribution", &[
+        ("alice", "alice-password-1"), ("bob", "bob-password-1"),
+    ]).await;
+    let alice_key = owner_api_key(server.port, "alice", "alice-password-1").await;
+    let bob_key = owner_api_key(server.port, "bob", "bob-password-1").await;
+    let (ready_tx, mut ready_rx) = mpsc::channel(1);
+    let worker = tokio::spawn(fake_worker(
+        format!("ws://127.0.0.1:{}/worker", server.port), bob_key.clone(),
+        "bob".to_string(), "bob-node".to_string(),
+        vec!["test-model".to_string()], HashMap::new(), "from bob".to_string(), ready_tx,
+    ));
+    ready_rx.recv().await.unwrap();
+    server.ledger.credit_owner_for_test("alice", 5_000.0);
+    assert!(server.exchange.balance("alice").abs() < 1e-9, "exchange store is zero");
+
+    let (status, body) = chat_status(server.port, &alice_key, "test-model").await;
+    assert_eq!(status, 200, "contribution spendable alone satisfies the gate");
+    assert_eq!(body["choices"][0]["message"]["content"], "from bob");
+
+    worker.abort();
+    let _ = std::fs::remove_file(&server.path);
+}
+
+#[tokio::test]
+async fn contribution_json_collapses_to_single_earned_credits_number() {
+    // Pinned §6.1 contract: owner_status.contribution = earned_credits +
+    // earned_breakdown{exchange,contribution} + availability_score + online
+    // (+ the Dec 20 uptime block); the old exchange{} object and
+    // legacy_spendable are gone from the owner view. Admin contribution rows
+    // carry ONE earned_credits field (+ breakdown) instead of the separate
+    // exchange_balance / legacy_spendable fields.
+    let server = start_server("earned-json", &[("alice", "alice-password-1")]).await;
+    server.exchange.record_exchange("alice", "bob", 300.0, "seed-x");
+    server.ledger.credit_owner_for_test("alice", 500.0);
+    let contribution = server.ledger.owner("alice").unwrap().spendable();
+    let client = reqwest::Client::new();
+    let base = format!("http://127.0.0.1:{}", server.port);
+
+    let cookie = owner_cookie(server.port, "alice", "alice-password-1").await;
+    let status: Value = client.get(format!("{base}/api/status"))
+        .header("Cookie", &cookie).send().await.unwrap().json().await.unwrap();
+    let card = status["contribution"].as_object().expect("owner contribution object");
+    assert!(card.contains_key("earned_credits"), "earned_credits present");
+    assert!(card.contains_key("earned_breakdown"), "earned_breakdown present");
+    assert!(card.contains_key("availability_score"), "availability_score present");
+    assert!(card.contains_key("online"), "online present");
+    assert!(!card.contains_key("exchange"), "old exchange object dropped from owner view");
+    assert!(!card.contains_key("legacy_spendable"), "legacy_spendable dropped from owner view");
+    let earned = card["earned_credits"].as_f64().expect("earned_credits numeric");
+    assert!((earned - (300.0 + contribution)).abs() < 1e-6, "earned={earned}");
+    assert!((card["earned_breakdown"]["exchange"].as_f64().unwrap() - 300.0).abs() < 1e-9);
+    assert!((card["earned_breakdown"]["contribution"].as_f64().unwrap() - contribution).abs() < 1e-9);
+    // Dec 20 uptime fields and capacity panel stay intact.
+    assert!(card["uptime"]["up_secs"].is_number());
+    assert!(card["uptime"]["possible_secs"].is_number());
+    assert!(card["uptime"]["pct"].is_number());
+    assert!(status["capacity"]["network"]["idle_slots_pct"].is_number());
+
+    // Admin view: contribution overview rows have ONE earned_credits column.
+    let master = dashboard_cookie(server.port).await;
+    let admin: Value = client.get(format!("{base}/api/status"))
+        .header("Cookie", &master).send().await.unwrap().json().await.unwrap();
+    let rows = admin["contribution"]["owners"].as_array().expect("admin contribution owners");
+    let row = rows.iter().find(|row| row["owner"] == "alice").expect("alice row");
+    assert!(row.get("exchange_balance").is_none(), "exchange_balance column dropped");
+    assert!(row.get("legacy_spendable").is_none(), "legacy_spendable column dropped");
+    let admin_earned = row["earned_credits"].as_f64().expect("earned_credits numeric");
+    assert!((admin_earned - (300.0 + contribution)).abs() < 1e-6);
+    assert!((row["earned_breakdown"]["exchange"].as_f64().unwrap() - 300.0).abs() < 1e-9);
+    assert!((row["earned_breakdown"]["contribution"].as_f64().unwrap() - contribution).abs() < 1e-9);
+    assert!(row["uptime_pct"].is_number(), "Dec 20 uptime column stays");
+    assert!(admin["capacity"]["available_slots"].is_u64(), "capacity panel stays");
+
+    let _ = std::fs::remove_file(&server.path);
+}
+
+#[tokio::test]
+async fn earned_credit_holder_bumps_general_job_end_to_end() {
+    // §5.2 over real HTTP + WS: bob's 1-slot node is busy with alice's
+    // in-flight general request; carol (earned credits) arrives, the general
+    // job is bumped (alice gets 503 "preempted"), and carol is served.
+    let server = start_server("priority-bump", &[
+        ("alice", "alice-password-1"),
+        ("bob", "bob-password-1"),
+        ("carol", "carol-password-1"),
+    ]).await;
+    let alice_key = owner_api_key(server.port, "alice", "alice-password-1").await;
+    let bob_key = owner_api_key(server.port, "bob", "bob-password-1").await;
+    let carol_key = owner_api_key(server.port, "carol", "carol-password-1").await;
+
+    // bob's network node (1 slot) serves test-model. alice has a connected
+    // node for a different model only: that exempts her from the access gate
+    // while leaving her request to route onto bob's node. carol holds earned
+    // credits (positive exchange balance).
+    let (ready_tx, mut ready_rx) = mpsc::channel(1);
+    let (seen_tx, mut seen_rx) = mpsc::unbounded_channel::<String>();
+    tokio::spawn(bumpable_worker(
+        format!("ws://127.0.0.1:{}/worker", server.port), bob_key.clone(),
+        "bob".to_string(), "bob-node".to_string(), 1, "test-model".to_string(),
+        ready_tx, seen_tx,
+    ));
+    ready_rx.recv().await.unwrap();
+    let (a_ready_tx, mut a_ready_rx) = mpsc::channel(1);
+    let alice_worker = tokio::spawn(fake_worker(
+        format!("ws://127.0.0.1:{}/worker", server.port), alice_key.clone(),
+        "alice".to_string(), "alice-other".to_string(),
+        vec!["other-model".to_string()], HashMap::new(), "ok".to_string(), a_ready_tx,
+    ));
+    a_ready_rx.recv().await.unwrap();
+    server.exchange.record_exchange("carol", "bob", 5_000.0, "seed-carol");
+    assert!(server.exchange.balance("carol") > 4_999.0);
+
+    // alice (general class) starts a request that stays in flight on bob's node.
+    let port = server.port;
+    let alice_key_task = alice_key.clone();
+    let held = tokio::spawn(async move {
+        chat_status_with_content(port, &alice_key_task, "test-model", "hold").await
+    });
+    let job_id = tokio::time::timeout(std::time::Duration::from_secs(2), seen_rx.recv())
+        .await.expect("job reaches worker").expect("job id");
+    assert!(!job_id.is_empty());
+
+    // carol (earned-credit holder) arrives: all slots busy with general work,
+    // so the in-flight general job is bumped and carol is served.
+    let (status, body) = chat_status_with_content(server.port, &carol_key, "test-model", "hi").await;
+    assert_eq!(status, 200, "credit holder's request is served");
+    assert_eq!(body["choices"][0]["message"]["content"], "served by bumpable");
+
+    let (alice_status, alice_body) = tokio::time::timeout(
+        std::time::Duration::from_secs(3), held,
+    ).await.expect("bumped request returns").expect("join");
+    assert_eq!(alice_status, 503, "the bumped general caller gets a retryable 503");
+    assert_eq!(alice_body["error"]["code"], "preempted");
+
+    alice_worker.abort();
+    let _ = std::fs::remove_file(&server.path);
+}
+
+// --- Failover / headers-hold / comms capture (Dec 22 2026) ---------------
+
+/// Fake worker whose REAL chat jobs always fail with WorkerFrame::Error
+/// {reason: "stall"} — either immediately, or after sending a 200 Headers
+/// frame but no chunk (`stall_after_headers`, the streaming prefill-death
+/// case). Synthetic traffic is answered normally so registration-time
+/// benchmarks and vision probes settle: probes get the text-only 400 (like
+/// fake_worker), benchmarks get a plain completion. Cancel frames are
+/// acknowledged with Cancelled so failover's slot release resolves.
+#[allow(clippy::too_many_arguments)]
+async fn stalling_worker(url: String, bearer: String, owner: String, name: String,
+                         model: String, stall_after_headers: bool,
+                         ready: mpsc::Sender<()>) {
+    let mut request = url.into_client_request().unwrap();
+    request.headers_mut().insert("Authorization",
+        HeaderValue::from_str(&format!("Bearer {bearer}")).unwrap());
+    let Ok((mut ws, _response)) = connect_async(request).await else { return };
+
+    let register = WorkerFrame::Register {
+        protocol: PROTOCOL, owner, name, slots: 2, models: vec![model],
+        contexts: HashMap::new(), vision: HashMap::new(),
+        version: Some("0.8.3-test".to_string()),
+    };
+    if ws.send(Message::text(serde_json::to_string(&register).unwrap())).await.is_err() {
+        return;
+    }
+    loop {
+        match ws.next().await {
+            Some(Ok(Message::Text(text))) => {
+                if let Ok(ServerFrame::Registered { .. }) = serde_json::from_str::<ServerFrame>(&text) {
+                    break;
+                }
+            }
+            Some(Ok(Message::Close(_))) | None => return,
+            _ => {}
+        }
+    }
+    let _ = ready.send(()).await;
+
+    loop {
+        match ws.next().await {
+            Some(Ok(Message::Text(text))) => {
+                let Ok(frame) = serde_json::from_str::<ServerFrame>(&text) else { continue };
+                match frame {
+                    ServerFrame::Job { id, body } => {
+                        // Vision probe: image part + max_tokens 8 => text-only
+                        // 400, same as the plain fake worker.
+                        let max_tokens = body.get("max_tokens").and_then(Value::as_u64);
+                        let is_probe = max_tokens == Some(8)
+                            && body.get("messages").and_then(Value::as_array)
+                                .is_some_and(|msgs| msgs.iter().any(|m| match m.get("content") {
+                                    Some(Value::Array(parts)) => parts.iter().any(|p| {
+                                        p.get("type").and_then(Value::as_str) == Some("image_url")
+                                    }),
+                                    _ => false,
+                                }));
+                        if is_probe {
+                            let payload = serde_json::json!({
+                                "error": { "message": "model does not support image inputs",
+                                           "type": "invalid_request_error" }
+                            });
+                            let frames = [
+                                WorkerFrame::Headers { id: id.clone(), status: 400,
+                                    content_type: "application/json".to_string() },
+                                WorkerFrame::Chunk { id: id.clone(),
+                                    data: STANDARD.encode(payload.to_string().as_bytes()) },
+                                WorkerFrame::End { id },
+                            ];
+                            for frame in frames {
+                                if ws.send(Message::text(serde_json::to_string(&frame).unwrap()))
+                                    .await.is_err() { return; }
+                            }
+                            continue;
+                        }
+                        // Benchmark probe (max_tokens: BENCHMARK_TOKENS): answer
+                        // normally so registration-time traffic settles.
+                        if max_tokens == Some(BENCHMARK_TOKENS as u64) {
+                            for frame in completion_frames(&id, "ok") {
+                                if ws.send(Message::text(serde_json::to_string(&frame).unwrap()))
+                                    .await.is_err() { return; }
+                            }
+                            continue;
+                        }
+                        // Real chat job: die before any content byte. With
+                        // headers-hold, even the Headers-sent variant leaves
+                        // response_started false, so the relay can fail over.
+                        if stall_after_headers {
+                            let headers = WorkerFrame::Headers { id: id.clone(), status: 200,
+                                content_type: "text/event-stream".to_string() };
+                            if ws.send(Message::text(
+                                serde_json::to_string(&headers).unwrap())).await.is_err() {
+                                return;
+                            }
+                        }
+                        let error = WorkerFrame::Error { id, reason: Some("stall".to_string()) };
+                        if ws.send(Message::text(serde_json::to_string(&error).unwrap()))
+                            .await.is_err() { return; }
+                    }
+                    ServerFrame::Cancel { id } => {
+                        let cancelled = WorkerFrame::Cancelled { id };
+                        if ws.send(Message::text(serde_json::to_string(&cancelled).unwrap()))
+                            .await.is_err() { return;
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            Some(Ok(Message::Ping(payload))) => {
+                if ws.send(Message::Pong(payload)).await.is_err() { return; }
+            }
+            Some(Ok(Message::Close(_))) | None | Some(Err(_)) => return,
+            Some(Ok(_)) => {}
+        }
+    }
+}
+
+/// (a) A stalled first worker + healthy second worker: the caller gets the
+/// full response (seamless failover), one failover consumed, both attempts
+/// in the comms log, a hang failure on the stalled worker only, and NO
+/// critical failure (the query recovered).
+#[tokio::test]
+async fn failover_seamless_when_first_worker_stalls() {
+    let server = start_server("failover-stall", &[("alice", "alice-password-1")]).await;
+    server.ledger.credit_owner_for_test("alice", 100_000.0);
+    let key = owner_api_key(server.port, "alice", "alice-password-1").await;
+    let (s_tx, mut s_rx) = mpsc::channel::<()>(1);
+    let (h_tx, mut h_rx) = mpsc::channel::<()>(1);
+    // "w1-stall" sorts before "w2-well" and both start with empty routing
+    // records, so the first request deterministically lands on the stalled
+    // worker; the healthy worker takes the reissue.
+    let w1 = tokio::spawn(stalling_worker(
+        format!("ws://127.0.0.1:{}/worker", server.port), key.clone(),
+        "alice".to_string(), "w1-stall".to_string(), "failover-model".to_string(),
+        false, s_tx));
+    let w2 = tokio::spawn(fake_worker(
+        format!("ws://127.0.0.1:{}/worker", server.port), key.clone(),
+        "alice".to_string(), "w2-well".to_string(),
+        vec!["failover-model".to_string()], HashMap::new(),
+        "healthy reply from w2".to_string(), h_tx));
+    s_rx.recv().await.unwrap();
+    h_rx.recv().await.unwrap();
+
+    let (status, body) = chat_status(server.port, &key, "failover-model").await;
+    assert_eq!(status, 200, "seamless failover: the caller sees a full response");
+    assert_eq!(body["choices"][0]["message"]["content"], "healthy reply from w2");
+
+    // Comms log: BOTH attempts, ordinals 1 and 2 — i.e. session.attempts
+    // reached exactly 1 — the first dying "stall", the second "ok".
+    let mut attempts: Vec<(u32, String)> = Vec::new();
+    for _ in 0..100 {
+        attempts = server.comms.snapshot(None).into_iter()
+            .map(|entry| (entry.attempt, entry.outcome)).collect();
+        if attempts.len() >= 2 { break; }
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+    }
+    attempts.sort_by_key(|(ordinal, _)| *ordinal);
+    assert_eq!(attempts.len(), 2, "one comms entry per lease attempt: {attempts:?}");
+    assert_eq!(attempts[0], (1, "stall".to_string()), "first attempt stalled: {attempts:?}");
+    assert_eq!(attempts[1], (2, "ok".to_string()), "second attempt succeeded: {attempts:?}");
+
+    // Hang failures: cumulative counter on the stalled worker only.
+    let workers = server.core.status()["workers"].as_array().unwrap().clone();
+    let hang = |name: &str| workers.iter().find(|w| w["name"] == name)
+        .map(|w| w["hang_failures"].as_u64().unwrap_or(0)).unwrap_or(u64::MAX);
+    assert_eq!(hang("w1-stall"), 1, "stalled worker carries one hang failure");
+    assert_eq!(hang("w2-well"), 0, "healthy worker carries none");
+
+    // The query recovered on attempt 2: no critical failure.
+    let criticals = server.core.critical_payload();
+    assert!(criticals.as_array().is_some_and(|list| list.is_empty()),
+        "recovered query must not be critical: {criticals}");
+
+    w1.abort();
+    w2.abort();
+    let _ = std::fs::remove_file(&server.path);
+}
+
+/// (b) Both workers error the SAME query: the caller gets the error (502,
+/// the last attempt's backend_error), every attempt is logged, and the
+/// query becomes a critical failure listing BOTH workers.
+#[tokio::test]
+async fn both_workers_erroring_same_query_fails_and_becomes_critical() {
+    let server = start_server("failover-critical", &[("alice", "alice-password-1")]).await;
+    server.ledger.credit_owner_for_test("alice", 100_000.0);
+    let key = owner_api_key(server.port, "alice", "alice-password-1").await;
+    let (t1, mut r1) = mpsc::channel::<()>(1);
+    let (t2, mut r2) = mpsc::channel::<()>(1);
+    let w1 = tokio::spawn(stalling_worker(
+        format!("ws://127.0.0.1:{}/worker", server.port), key.clone(),
+        "alice".to_string(), "w1-stall".to_string(), "failover-model".to_string(),
+        false, t1));
+    let w2 = tokio::spawn(stalling_worker(
+        format!("ws://127.0.0.1:{}/worker", server.port), key.clone(),
+        "alice".to_string(), "w2-stall".to_string(), "failover-model".to_string(),
+        false, t2));
+    r1.recv().await.unwrap();
+    r2.recv().await.unwrap();
+
+    // Default budget of 2 failovers on 2 workers => 3 attempts, then the
+    // final error stands (502 backend_error).
+    let (status, body) = chat_status(server.port, &key, "failover-model").await;
+    assert_eq!(status, 502, "the caller eventually gets the error, got {status}");
+    assert_eq!(body["error"]["code"], "backend_error");
+
+    // Every failed attempt is in the comms log, on both workers.
+    let mut entries = Vec::new();
+    for _ in 0..100 {
+        entries = server.comms.snapshot(None);
+        if entries.len() >= 3 { break; }
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+    }
+    assert!(entries.len() >= 3, "all attempts logged: {entries:?}");
+    let names: std::collections::HashSet<String> =
+        entries.iter().map(|entry| entry.worker.clone()).collect();
+    assert!(names.contains("w1-stall") && names.contains("w2-stall"),
+        "both workers appear in the attempt log: {entries:?}");
+
+    // The query signature became critical, with both workers in its
+    // attempt list.
+    let criticals = server.core.critical_payload().as_array().cloned().unwrap_or_default();
+    assert_eq!(criticals.len(), 1, "exactly one critical query: {criticals:?}");
+    let attempts = criticals[0]["attempts"].as_array().cloned().unwrap_or_default();
+    assert!(attempts.len() >= 2, "the query failed on 2+ attempts: {attempts:?}");
+    let attempt_workers: std::collections::HashSet<String> = attempts.iter()
+        .map(|a| a["worker"].as_str().unwrap_or("").to_string()).collect();
+    assert!(attempt_workers.contains("w1-stall") && attempt_workers.contains("w2-stall"),
+        "both workers listed in the critical failure: {attempts:?}");
+
+    // Both workers carry hang failures from this query.
+    let workers = server.core.status()["workers"].as_array().unwrap().clone();
+    let hang = |name: &str| workers.iter().find(|w| w["name"] == name)
+        .map(|w| w["hang_failures"].as_u64().unwrap_or(0)).unwrap_or(u64::MAX);
+    assert_eq!(hang("w1-stall"), 2, "w1 stalled on attempts 1 and 3");
+    assert_eq!(hang("w2-stall"), 1, "w2 stalled on attempt 2");
+
+    w1.abort();
+    w2.abort();
+    let _ = std::fs::remove_file(&server.path);
+}
+
+/// (c) Streaming job whose first worker sends Headers and then dies before
+/// any chunk: headers-hold kept the response un-started, so the failover
+/// still fires and the client gets a 200 with the full body from the second
+/// worker.
+#[tokio::test]
+async fn streaming_stall_before_first_chunk_fails_over() {
+    let server = start_server("failover-stream", &[("alice", "alice-password-1")]).await;
+    server.ledger.credit_owner_for_test("alice", 100_000.0);
+    let key = owner_api_key(server.port, "alice", "alice-password-1").await;
+    let (s_tx, mut s_rx) = mpsc::channel::<()>(1);
+    let (h_tx, mut h_rx) = mpsc::channel::<()>(1);
+    let w1 = tokio::spawn(stalling_worker(
+        format!("ws://127.0.0.1:{}/worker", server.port), key.clone(),
+        "alice".to_string(), "w1-stall".to_string(), "failover-model".to_string(),
+        true, s_tx));
+    let w2 = tokio::spawn(fake_worker(
+        format!("ws://127.0.0.1:{}/worker", server.port), key.clone(),
+        "alice".to_string(), "w2-well".to_string(),
+        vec!["failover-model".to_string()], HashMap::new(),
+        "streamed-ok".to_string(), h_tx));
+    s_rx.recv().await.unwrap();
+    h_rx.recv().await.unwrap();
+
+    let response = reqwest::Client::new()
+        .post(format!("http://127.0.0.1:{}/v1/chat/completions", server.port))
+        .bearer_auth(&key)
+        .json(&serde_json::json!({
+            "model": "failover-model",
+            "messages": [{ "role": "user", "content": "hi" }],
+            "stream": true,
+        }))
+        .send().await.unwrap();
+    assert_eq!(response.status(), 200, "client still gets 200 + full body");
+    let text = response.text().await.unwrap();
+    assert!(text.contains("streamed-ok"), "the body came from the second worker: {text}");
+    // Content-type from the replacement worker's headers.
+    // (The stalled worker's text/event-stream headers were never delivered:
+    // headers-hold discarded them with the dead lease.)
+
+    // Both attempts logged; the first stalled even though it had sent 200
+    // headers — stashed headers never counted as response-started.
+    let mut attempts: Vec<(u32, String)> = Vec::new();
+    for _ in 0..100 {
+        attempts = server.comms.snapshot(None).into_iter()
+            .map(|entry| (entry.attempt, entry.outcome)).collect();
+        if attempts.len() >= 2 { break; }
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+    }
+    attempts.sort_by_key(|(ordinal, _)| *ordinal);
+    assert_eq!(attempts.len(), 2, "both attempts logged: {attempts:?}");
+    assert_eq!(attempts[0], (1, "stall".to_string()));
+    assert_eq!(attempts[1], (2, "ok".to_string()));
+
+    w1.abort();
+    w2.abort();
+    let _ = std::fs::remove_file(&server.path);
+}
+
+/// (d) A pinned job (X-Relay-Worker) on a failing worker does NOT fail
+/// over: the error is delivered in place, exactly one attempt is logged.
+#[tokio::test]
+async fn pinned_job_on_failing_worker_errors_in_place() {
+    let server = start_server("failover-pinned", &[("alice", "alice-password-1")]).await;
+    server.ledger.credit_owner_for_test("alice", 100_000.0);
+    let key = owner_api_key(server.port, "alice", "alice-password-1").await;
+    let (s_tx, mut s_rx) = mpsc::channel::<()>(1);
+    let w1 = tokio::spawn(stalling_worker(
+        format!("ws://127.0.0.1:{}/worker", server.port), key.clone(),
+        "alice".to_string(), "w1-stall".to_string(), "failover-model".to_string(),
+        false, s_tx));
+    s_rx.recv().await.unwrap();
+
+    // Resolve the worker id through the status API, then pin to it.
+    let cookie = dashboard_cookie(server.port).await;
+    let status: serde_json::Value = reqwest::Client::new()
+        .get(format!("http://127.0.0.1:{}/api/status", server.port))
+        .header("Cookie", &cookie).send().await.unwrap().json().await.unwrap();
+    let worker_id = status["workers"].as_array().unwrap().iter()
+        .find(|w| w["name"] == "w1-stall").expect("stalling worker listed")["id"]
+        .as_str().unwrap().to_string();
+
+    let response = reqwest::Client::new()
+        .post(format!("http://127.0.0.1:{}/v1/chat/completions", server.port))
+        .bearer_auth(&key)
+        .header("X-Relay-Worker", &worker_id)
+        .json(&serde_json::json!({
+            "model": "failover-model",
+            "messages": [{ "role": "user", "content": "hi" }],
+            "stream": false,
+        }))
+        .send().await.unwrap();
+    assert_eq!(response.status(), 502, "pinned job fails in place, no failover");
+    let body: serde_json::Value = response.json().await.unwrap();
+    assert_eq!(body["error"]["code"], "backend_error");
+
+    // Exactly one attempt, one hang failure — no reissue was attempted.
+    let mut entries = Vec::new();
+    for _ in 0..50 {
+        entries = server.comms.snapshot(None);
+        if entries.len() >= 1 { break; }
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+    }
+    assert_eq!(entries.len(), 1, "one attempt only: {entries:?}");
+    assert_eq!(entries[0].attempt, 1);
+    assert_eq!(entries[0].outcome, "stall");
+    assert_eq!(entries[0].worker, "w1-stall");
+    let workers = server.core.status()["workers"].as_array().unwrap().clone();
+    let hang = workers.iter().find(|w| w["name"] == "w1-stall")
+        .map(|w| w["hang_failures"].as_u64().unwrap_or(0)).unwrap_or(u64::MAX);
+    assert_eq!(hang, 1, "the pinned failing attempt still counts as a hang");
+
+    w1.abort();
+    let _ = std::fs::remove_file(&server.path);
+}
+
+/// Unit: Headers-hold — a Headers frame alone never starts the response;
+/// the first valid Chunk releases the stashed Headers immediately before
+/// it, in order; the terminal comms entry is emitted exactly once.
+#[tokio::test]
+async fn headers_hold_stashes_headers_until_first_chunk() {
+    use relay::scheduling::{Downstream, JobKind, Session, WorkerState};
+    let (comms_tx, mut comms_rx) = mpsc::unbounded_channel::<relay::comms::CommsEntry>();
+    let core = RelayCore::new(
+        Arc::new(relay::usage::UsageStore::open(temp_path("hh-usage")).unwrap()),
+        Arc::new(relay::ledger::LedgerStore::open(temp_path("hh-ledger")).unwrap()),
+        Arc::new(relay::exchange::ExchangeStore::open(temp_path("hh-exchange")).unwrap()),
+        Arc::new(relay::availability::AvailabilityStore::open(temp_path("hh-avail")).unwrap()),
+        Arc::new(relay::abuse::AbuseMonitor::open(temp_path("hh-abuse")).unwrap()),
+        comms_tx, 2);
+    let (cmd_tx, _cmd_rx) = mpsc::unbounded_channel::<ServerFrame>();
+    let worker = core.attach(WorkerState::new(
+        "w1".to_string(), "alice".to_string(), 1,
+        vec!["m".to_string()], HashMap::new(), HashMap::new(), cmd_tx)).unwrap();
+    let (session, mut rx) = Session::new(
+        Some("alice".to_string()), None, 0, "fast".to_string(), None, false,
+        "m".to_string(),
+        serde_json::json!({"messages": [{"role": "user", "content": "hi"}]}),
+        JobKind::Chat);
+    let lease = core.reserve(session.clone(), false, std::time::Duration::from_millis(200), None)
+        .await.expect("lease granted");
+
+    // Headers alone: stashed, response NOT started, nothing downstream.
+    core.route(&worker.id, WorkerFrame::Headers { id: lease.id.clone(), status: 200,
+        content_type: "application/json".to_string() }).await;
+    assert!(!session.response_started.load(std::sync::atomic::Ordering::Relaxed),
+        "a Headers frame alone must not start the response");
+    assert!(rx.try_recv().is_err(), "nothing is forwarded while headers are held");
+    assert!(lease.has_headers.load(std::sync::atomic::Ordering::Relaxed),
+        "has_headers still marks a deliverable terminal End");
+
+    // First chunk: the stashed headers precede it, in order.
+    core.route(&worker.id, WorkerFrame::Chunk { id: lease.id.clone(),
+        data: STANDARD.encode(b"hello") }).await;
+    match rx.recv().await {
+        Some(Downstream::Headers { status, content_type }) => {
+            assert_eq!(status, 200);
+            assert_eq!(content_type, "application/json");
+        }
+        other => panic!("stashed headers must precede the first chunk, got {other:?}"),
+    }
+    match rx.recv().await {
+        Some(Downstream::Chunk(bytes)) => assert_eq!(bytes, b"hello".to_vec()),
+        other => panic!("the chunk must follow the headers, got {other:?}"),
+    }
+    assert!(session.response_started.load(std::sync::atomic::Ordering::Relaxed),
+        "the first content byte starts the response");
+
+    // End completes the lease; exactly one comms entry: attempt 1, "ok".
+    core.route(&worker.id, WorkerFrame::End { id: lease.id.clone() }).await;
+    assert!(matches!(rx.recv().await, Some(Downstream::End)));
+    let entry = tokio::time::timeout(std::time::Duration::from_secs(2), comms_rx.recv()).await
+        .expect("comms entry emitted").expect("entry");
+    assert_eq!(entry.outcome, "ok");
+    assert_eq!(entry.attempt, 1);
+    assert_eq!(entry.worker, "w1");
+    assert_eq!(entry.worker_id, worker.id);
+    assert_eq!(entry.caller.as_deref(), Some("alice"));
+    assert!(entry.request.contains("hi"), "request excerpt carries the query");
+    assert!(entry.reply.contains("hello"), "reply excerpt carries the response");
+    assert!(comms_rx.try_recv().is_err(), "exactly one entry per lease attempt");
+
+    for tag in ["hh-usage", "hh-ledger", "hh-exchange", "hh-avail", "hh-abuse"] {
+        let _ = std::fs::remove_file(temp_path(tag));
+    }
+}
+
+/// Unit: the session signature is stable for identical queries and
+/// discriminates on cache key, model, and content.
+#[test]
+fn session_sig_is_stable_and_discriminates() {
+    use relay::scheduling::{JobKind, Session};
+    let body = serde_json::json!({"model": "m",
+        "messages": [{"role": "user", "content": "same query"}]});
+    let make = |cache_key: Option<String>, body: serde_json::Value| {
+        let (session, _rx) = Session::new(
+            None, None, 0, "fast".to_string(), cache_key, false,
+            "m".to_string(), body, JobKind::Chat);
+        session
+    };
+    let make_model = |model: String, body: serde_json::Value| {
+        let (session, _rx) = Session::new(
+            None, None, 0, "fast".to_string(), None, false,
+            model, body, JobKind::Chat);
+        session
+    };
+    let a = make(Some("key1".into()), body.clone());
+    let b = make(Some("key1".into()), body.clone());
+    assert_eq!(a.sig, b.sig, "identical queries share a signature");
+    assert_eq!(a.request_text, b.request_text);
+    // A failover reissue carries the SAME session — same sig by construction.
+    assert_ne!(make(Some("key2".into()), body.clone()).sig, a.sig,
+        "cache key participates");
+    // With a cache key, the sig IS the cache key (the relay's stable
+    // "Client N" identity — the same conversation appends turns under one
+    // key, so the tracker groups them). Content only participates when
+    // there is no cache key to anchor on.
+    let other = serde_json::json!({"model": "m",
+        "messages": [{"role": "user", "content": "different query"}]});
+    assert_eq!(make(Some("key1".into()), other.clone()).sig, a.sig,
+        "same cache key groups the conversation");
+    assert_ne!(make(None, other).sig, make(None, body.clone()).sig,
+        "content participates when no cache key is present");
+    assert_ne!(make_model("m2".into(), serde_json::json!({
+        "messages": [{"role": "user", "content": "same query"}]})).sig,
+        make(None, body.clone()).sig, "model participates without a cache key");
+}
+// --- comms endpoint + critical-payload gating (worktree wip/api; single
+// appended block to minimize merge conflict) ---
+
+#[tokio::test]
+async fn comms_endpoint_admin_gate_and_no_critical_leakage() {
+    let server = start_server("comms-gate", &[("alice", "alice-password-1")]).await;
+    let client = reqwest::Client::new();
+    let base = format!("http://127.0.0.1:{}", server.port);
+
+    // Master (admin) session: 200 with the {entries, kept} shape.
+    let cookie = dashboard_cookie(server.port).await;
+    let response = client.get(format!("{base}/api/comms"))
+        .header("Cookie", &cookie).send().await.unwrap();
+    assert_eq!(response.status(), 200, "admin session reaches /api/comms");
+    let body: Value = response.json().await.unwrap();
+    assert!(body["entries"].is_array(), "response carries an entries array");
+    assert!(body["kept"].is_u64(), "response carries kept");
+
+    // Optional ?worker=<name> filter is accepted.
+    let response = client.get(format!("{base}/api/comms?worker=gpu-a"))
+        .header("Cookie", &cookie).send().await.unwrap();
+    assert_eq!(response.status(), 200);
+    let filtered: Value = response.json().await.unwrap();
+    assert!(filtered["entries"].is_array());
+
+    // The admin status payload DOES carry the critical field.
+    let status: Value = client.get(format!("{base}/api/status"))
+        .header("Cookie", &cookie).send().await.unwrap().json().await.unwrap();
+    assert!(status.get("critical").is_some(), "admin status carries critical");
+
+    // Non-admin owner session: the SAME admin-gate rejection the other
+    // admin endpoints return (401 unauthorized), not a new shape.
+    let alice_cookie = owner_cookie(server.port, "alice", "alice-password-1").await;
+    let response = client.get(format!("{base}/api/comms"))
+        .header("Cookie", &alice_cookie).send().await.unwrap();
+    assert_eq!(response.status(), 401, "scoped owner is rejected from /api/comms");
+    let rejected: Value = response.json().await.unwrap();
+    assert_eq!(rejected["error"]["code"], "unauthorized");
+
+    // Their scoped status payload leaks nothing new: no "critical" key and
+    // no comms data anywhere in the serialized payload.
+    let response = client.get(format!("{base}/api/status"))
+        .header("Cookie", &alice_cookie).send().await.unwrap();
+    assert_eq!(response.status(), 200);
+    let text = response.text().await.unwrap();
+    assert!(!text.contains("\"critical\""), "owner status has no critical field");
+    assert!(!text.contains("comms"), "owner status has no comms data");
+
+    let _ = std::fs::remove_file(&server.path);
+}
+
+// --- close_worker must terminate the worker's socket (Dec 22 2026) ------
+
+/// Fake worker that registers, then goes link-alive-but-unresponsive: it
+/// keeps reading (protocol pings are auto-answered by tungstenite) but never
+/// answers Jobs and never acks Cancels — the field shape of the wedged
+/// DougieProArt worker that became a connected-but-ignored zombie.
+async fn zombie_worker(url: String, bearer: String, owner: String, name: String,
+                       ready: mpsc::Sender<()>, closed: mpsc::Sender<()>) {
+    let mut request = url.into_client_request().unwrap();
+    request.headers_mut().insert("Authorization",
+        HeaderValue::from_str(&format!("Bearer {bearer}")).unwrap());
+    let Ok((mut ws, _response)) = connect_async(request).await else { return };
+    let register = WorkerFrame::Register { protocol: PROTOCOL, owner, name, slots: 1,
+        models: vec!["zombie-model".to_string()], contexts: HashMap::new(),
+        vision: HashMap::new(), version: Some("0.8.5-test".to_string()) };
+    if ws.send(Message::text(serde_json::to_string(&register).unwrap())).await.is_err() {
+        return;
+    }
+    loop {
+        match ws.next().await {
+            Some(Ok(Message::Text(text))) => {
+                if let Ok(ServerFrame::Registered { .. }) = serde_json::from_str::<ServerFrame>(&text) {
+                    break;
+                }
+            }
+            Some(Ok(Message::Close(_))) | None => return,
+            _ => {}
+        }
+    }
+    let _ = ready.send(()).await;
+    // Link-alive but unresponsive: read everything, answer nothing.
+    loop {
+        match ws.next().await {
+            Some(Ok(Message::Text(_))) => {}
+            Some(Ok(Message::Close(_))) | None | Some(Err(_)) => break,
+            Some(Ok(_)) => {}
+        }
+    }
+    let _ = closed.send(()).await;
+}
+
+/// Regression (field incident: DougieProArt-Strata, Dec 22 2026):
+/// `close_worker` must TERMINATE the worker's WebSocket, not merely drop
+/// it from routing. Before the fix the relay's connection loop kept
+/// answering the closed worker's pings forever, so the link never died and
+/// the worker never re-registered — a connected-but-ignored zombie for
+/// 45+ minutes. The socket must close within the relay's own 25s ping
+/// cadence (well under the 75s ping-stall that would mask the bug).
+#[tokio::test]
+async fn closing_a_worker_terminates_its_socket() {
+    let server = start_server("close-zombie", &[("alice", "alice-password-1")]).await;
+    server.ledger.credit_owner_for_test("alice", 100_000.0);
+    let key = owner_api_key(server.port, "alice", "alice-password-1").await;
+    let (ready_tx, mut ready_rx) = mpsc::channel::<()>(1);
+    let (closed_tx, mut closed_rx) = mpsc::channel::<()>(1);
+    let w = tokio::spawn(zombie_worker(
+        format!("ws://127.0.0.1:{}/worker", server.port), key.clone(),
+        "alice".to_string(), "zombie-worker".to_string(), ready_tx, closed_tx));
+    ready_rx.recv().await.unwrap();
+
+    let workers = server.core.status()["workers"].as_array().unwrap().clone();
+    let id = workers.iter().find(|w| w["name"] == "zombie-worker")
+        .map(|w| w["id"].as_str().unwrap().to_string())
+        .expect("worker registered");
+    assert!(server.core.close_worker_by_id(&id), "worker id found and closed");
+
+    tokio::time::timeout(std::time::Duration::from_secs(35), closed_rx.recv()).await
+        .expect("worker socket terminated after close_worker")
+        .unwrap();
+
+    let workers = server.core.status()["workers"].as_array().unwrap().clone();
+    assert!(workers.iter().all(|w| w["name"] != "zombie-worker"),
+        "worker is out of routing after close");
+    w.abort();
+    let _ = std::fs::remove_file(&server.path);
 }

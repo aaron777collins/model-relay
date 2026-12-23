@@ -6,16 +6,16 @@
   <title>OpenMyToken — an open network for sharing AI compute</title>
   <meta name="description" content="OpenMyToken is an open network for sharing AI compute. Machines join the pool with a local model backend; you swap your tokens to match the speed and parallelism you need.">
   <link rel="canonical" href="https://openmytoken.com/">
+  <link rel="icon" type="image/x-icon" href="/favicon.ico">
   <link rel="stylesheet" href="/static/relay.css">
   <script defer src="/static/relay.js"></script>
 </head>
 <body>
   <div id="landing" class="landing">
     <header class="landing-nav">
-      <a class="brand" href="#top"><span class="mark" aria-hidden="true"><i></i><i></i><i></i></span>OpenMyToken</a>
+      <a class="brand" href="#top"><img class="mark mark-light" src="/static/img/logo-light.png" alt="" aria-hidden="true"><img class="mark mark-dark" src="/static/img/logo-dark.png" alt="" aria-hidden="true">OpenMyToken</a>
       <nav aria-label="Landing">
-        <a href="#how">How it works</a>
-        <a href="#tokens">Swap tokens</a>
+        <a href="#how">Get started</a>
         <a href="#api">API</a>
         <button id="landing-login" class="primary" type="button">Log in</button>
       </nav>
@@ -23,30 +23,27 @@
     <main id="top">
       <section class="hero">
         <h1>Open compute.<br>Swap your tokens.</h1>
-        <p class="hero-sub">OpenMyToken is an open network for sharing AI compute. Machines join the pool with their own model backends, and every request you send is matched to a machine that can serve it. Your tokens flex three ways: <strong>trade out</strong> to run several agents in parallel on one machine, <strong>trade up</strong> from slow tokens to faster-but-fewer, or <strong>trade down</strong> from fast tokens to more slower tokens. Or just use them at the same speed you contributed.</p>
+        <p class="hero-sub">OpenMyToken is an open network for sharing AI compute. Machines join the pool with their own model backends, and every request you send is matched to a machine that can serve it. Swap your tokens: <strong>trade out</strong> to run multiple agents at once, <strong>trade up</strong> to swap your slow tokens for faster but fewer, or <strong>trade down</strong> to swap your fast tokens for more tokens at a slower speed. Or just use them at the same speed you contributed.</p>
         <div class="hero-actions">
           <button id="hero-login" class="primary big" type="button">Log in to the dashboard</button>
-          <a class="secondary big" href="/docs/HOW-TO-ADD-A-WORKER.md">Add a worker</a>
+          <a class="secondary big" href="/docs/HOW-TO-ADD-A-WORKER.md">Share a machine</a>
+        </div>
+      </section>
+      <section id="video" class="landing-panel">
+        <header class="section-header"><h2>See it in action</h2><span>30-second explainer</span></header>
+        <div class="video-container" style="text-align: center; margin: 2rem 0;">
+          <video controls preload="metadata" poster="/static/img/swap-your-tokens.webp?v=2" style="max-width: 100%; height: auto; border-radius: 8px; box-shadow: 0 4px 12px rgba(0,0,0,0.15);">
+            <source src="/static/img/token-swap-explainer.mp4?v=19h" type="video/mp4">
+            Your browser does not support the video tag.
+          </video>
         </div>
       </section>
       <section id="how" class="landing-panel">
-        <header class="section-header"><h2>How it works</h2><span>OpenAI-compatible, zero lock-in</span></header>
-        <figure class="landing-figure">
-          <img src="/static/img/swap-your-tokens.webp" alt="Swap your tokens: trade out to run agents in parallel, trade up from slow tokens to faster but fewer, or trade down from fast tokens to more slow tokens. You can also use tokens at the same speed you contributed." loading="lazy" width="1280" height="640">
-        </figure>
+        <header class="section-header"><h2>Get started</h2><span>It&rsquo;s easy</span></header>
         <div class="landing-cols">
-          <article><h3>1 · Contribute</h3><p>Run a small worker on any machine with a local model backend. Idle capacity joins the shared pool automatically.</p></article>
-          <article><h3>2 · Route</h3><p>Send standard OpenAI requests to <code>/v1/chat/completions</code>. Prefix-match routing keeps conversations on warm, cached machines for maximum speed.</p></article>
-          <article><h3>3 · Swap</h3><p><strong>Trade out</strong> &mdash; run several agents in parallel. <strong>Trade up</strong> &mdash; slow tokens become faster, but fewer. <strong>Trade down</strong> &mdash; fast tokens become more, but slower. Or use tokens at the same speed you contributed.</p></article>
-        </div>
-      </section>
-      <section id="tokens" class="landing-panel">
-        <header class="section-header"><h2>Swap your tokens</h2><span>Your tokens, your terms</span></header>
-        <div class="landing-copy">
-          <p><strong>Trade out.</strong> One token stream becomes several agents working in parallel on the same machine &mdash; running more agents than one GPU could serve on its own.</p>
-          <p><strong>Trade up.</strong> Exchange slow tokens for faster ones &mdash; fewer tokens, quicker responses.</p>
-          <p><strong>Trade down.</strong> Exchange fast tokens for more slower tokens &mdash; when speed matters less than volume.</p>
-          <p>Or use your tokens at the same speed you contributed.</p>
+          <article><h3>1 · Share a machine</h3><p>Plug any spare computer into the pool. Install a small worker and your machine&rsquo;s idle capacity earns tokens for you, automatically.</p></article>
+          <article><h3>2 · Join the network</h3><p>Create an account and add yourself to the network. The tokens your machine generates become yours to spend.</p></article>
+          <article><h3>3 · Put your tokens to work</h3><p>Run agents in parallel, swap slow tokens for faster but fewer, or fast tokens for more at a slower speed &mdash; whatever your work needs.</p></article>
         </div>
       </section>
       <section id="api" class="landing-panel">
@@ -64,6 +61,7 @@
             <a href="/docs/HOW-TO-ADD-A-WORKER.md">Add a worker</a> ·
             <a href="/docs/HOW-TO-SETUP-A-SERVER.md">Set up a server</a> ·
             <a href="/docs/STRATA-NODE-SETUP-GUIDE.md">Set up a Strata node</a> ·
+            <a href="/docs/HOW-TOKENS-ARE-EARNED-AND-EXCHANGED.md">How tokens are earned &amp; exchanged</a> ·
             <a href="https://github.com/Dougie777/model-relay" target="_blank" rel="noopener">Source on GitHub</a>
           </p>
         </div>
@@ -76,32 +74,58 @@
   </div>
   <section id="signin" class="signin" hidden>
     <div class="signin-card">
-      <span class="mark" aria-hidden="true"><i></i><i></i><i></i></span>
+      <img class="mark mark-light" src="/static/img/logo-light.png" alt="" aria-hidden="true">
       <h1>OpenMyToken</h1>
       <form id="login">
-        <label for="password">Dashboard password</label>
-        <input id="password" type="password" autocomplete="current-password" required>
-        <button class="primary" type="submit">Sign in</button>
+        <div class="login-modes" role="tablist" aria-label="Sign-in mode">
+          <button type="button" id="mode-owner" class="mode active">Sign in</button>
+          <button type="button" id="mode-signup" class="mode">Create account</button>
+        </div>
+        <div id="login-email-row">
+          <label for="login-email" id="login-email-label">Email</label>
+          <input id="login-email" type="email" autocomplete="email" placeholder="you@example.com" required>
+        </div>
+        <label for="password" id="password-label">Password</label>
+        <div class="pw-wrap">
+          <input id="password" type="password" autocomplete="current-password" required>
+          <button type="button" class="pw-toggle" aria-label="Show password" aria-pressed="false"><svg class="pw-icon-on" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M1 12s4-8 11-8 11 8 11 8-4 8-11 8-11-8-11-8z"/><circle cx="12" cy="12" r="3"/></svg><svg class="pw-icon-off" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M17.94 17.94A10.07 10.07 0 0 1 12 20c-7 0-11-8-11-8a18.45 18.45 0 0 1 5.06-5.94M9.9 4.24A9.12 9.12 0 0 1 12 4c7 0 11 8 11 8a18.5 18.5 0 0 1-2.16 3.19m-6.72-1.07a3 3 0 1 1-4.24-4.24"/><line x1="1" y1="1" x2="23" y2="23"/></svg></button>
+        </div>
+        <div id="signup-confirm-row" hidden>
+          <label for="signup-confirm">Confirm password</label>
+          <div class="pw-wrap">
+            <input id="signup-confirm" type="password" autocomplete="new-password">
+            <button type="button" class="pw-toggle" aria-label="Show password" aria-pressed="false"><svg class="pw-icon-on" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M1 12s4-8 11-8 11 8 11 8-4 8-11 8-11-8-11-8z"/><circle cx="12" cy="12" r="3"/></svg><svg class="pw-icon-off" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M17.94 17.94A10.07 10.07 0 0 1 12 20c-7 0-11-8-11-8a18.45 18.45 0 0 1 5.06-5.94M9.9 4.24A9.12 9.12 0 0 1 12 4c7 0 11 8 11 8a18.5 18.5 0 0 1-2.16 3.19m-6.72-1.07a3 3 0 1 1-4.24-4.24"/><line x1="1" y1="1" x2="23" y2="23"/></svg></button>
+          </div>
+        </div>
+        <button class="primary" type="submit" id="login-submit">Sign in</button>
         <p class="feedback" id="login-error" role="status"></p>
+        <p class="signin-docs" id="forgot-row">
+          <a href="#" id="forgot-link">Forgot password?</a>
+        </p>
       </form>
       <p class="signin-docs">
         <a href="https://github.com/Dougie777/model-relay" target="_blank" rel="noopener">Source &amp; docs on GitHub (fork)</a> ·
         <a href="/docs/HOW-TO-ADD-A-WORKER.md">Add a worker</a> ·
         <a href="/docs/HOW-TO-SETUP-A-SERVER.md">Set up a server</a> ·
-        <a href="/docs/STRATA-NODE-SETUP-GUIDE.md">Set up a Strata node</a>
+        <a href="/docs/STRATA-NODE-SETUP-GUIDE.md">Set up a Strata node</a> ·
+        <a href="/docs/HOW-TOKENS-ARE-EARNED-AND-EXCHANGED.md">How tokens are earned &amp; exchanged</a>
       </p>
     </div>
   </section>
   <div id="console" class="layout" hidden>
     <aside class="sidebar">
-      <a class="brand" href="#overview"><span class="mark" aria-hidden="true"><i></i><i></i><i></i></span>OpenMyToken</a>
+      <a class="brand" href="#overview"><img class="mark mark-light" src="/static/img/logo-light.png" alt="" aria-hidden="true"><img class="mark mark-dark" src="/static/img/logo-dark.png" alt="" aria-hidden="true">OpenMyToken</a>
       <nav aria-label="Dashboard">
         <a href="#overview">Overview</a>
+        <a href="#capacity" id="nav-capacity" hidden>Capacity</a>
+        <a href="#mystats" id="nav-mystats" hidden>My stats</a>
         <a href="#cache">Prompt cache</a>
         <a href="#workers">Workers</a>
-        <a href="#owners">Owners</a>
+        <a href="#comms" id="nav-comms" hidden>Comm logs</a>
+        <a href="#owners" id="nav-owners">Owners</a>
         <a href="#keys">Keys &amp; usage</a>
-        <a href="#ledger">Contributions</a>
+        <a href="#ledger" id="nav-ledger">Contributions</a>
+        <a href="#contribution" id="nav-contribution" hidden>Exchange</a>
         <a href="#playground">Playground</a>
         <a href="#activity">Activity</a>
         <a href="/README.md" target="_blank" rel="noopener">Docs (GitHub)</a>
@@ -109,22 +133,132 @@
       <button id="logout" class="ghost" type="button">Sign out</button>
     </aside>
     <main id="overview">
+      <div id="critical-banner" hidden></div>
       <header class="page-header">
-        <div><h1>Overview</h1><p>Owner-prioritized capacity and request activity</p></div>
+        <div><h1>Overview</h1><p id="identity-line">Owner-prioritized capacity and request activity</p></div>
         <span class="connection" id="connection" role="status">Connecting</span>
       </header>
       <div class="metrics">
-        <article><p>Workers online</p><strong id="worker-count">0</strong></article>
-        <article><p>Requests queued</p><strong id="waiting">0</strong></article>
-        <article><p>Requests served</p><strong id="succeeded">0</strong></article>
-        <article><p>Preemptions</p><strong id="preempts">0</strong></article>
+        <article title="Machines connected to the relay right now, across every owner — the whole network, not just your own machines (yours are flagged 'yours' in the Workers table)."><p>Workers online (network)</p><strong id="worker-count">0</strong></article>
+        <article title="Requests currently waiting for a slot, network-wide."><p>Requests queued</p><strong id="waiting">0</strong></article>
+        <article title="Requests completed network-wide since the relay last restarted (the counter resets on restart)."><p>Requests served</p><strong id="succeeded">0</strong></article>
+        <article title="Running general jobs bumped for arriving credit holders, network-wide, since the last restart."><p>Preemptions</p><strong id="preempts">0</strong></article>
       </div>
+      <section id="capacity" class="panel" hidden>
+        <header class="section-header"><h2>Network capacity right now</h2><span>Live pool throughput and idle capacity</span></header>
+        <div class="capacity-row" id="capacity-row"></div>
+      </section>
+      <section id="mystats" class="panel" hidden>
+        <header class="section-header"><h2>My stats</h2><span>Your contribution and usage — only your data</span></header>
+        <div class="stats-body">
+          <div class="stat-group" id="owner-contribution" hidden>
+            <h3>Earned Credits &amp; contribution</h3>
+            <div class="stat-row">
+              <article><p>Availability score</p><strong id="oc-score">—</strong></article>
+              <article title="Your time-normalized availability score ÷ every member's scores — your standing share of contribution potential, before any current demand. The score is normalized for the time since you joined (capped at 7 days), so new members are not penalized for the time before they joined."><p>Availability share</p><strong id="oc-share">—</strong></article>
+              <article title="Credits earned by contributing your machine to the network. They never expire. Spend them to use the network with priority."><p>Earned Credits</p><strong id="oc-earned">—</strong></article>
+              <article><p>Status</p><strong id="oc-status">—</strong></article>
+            </div>
+            <h3 style="margin:18px 0 12px">Uptime</h3>
+            <div class="stat-row">
+              <article title="Total wall-clock time at least one of your machines was online and eligible inside the rolling 7-day window."><p>Total uptime</p><strong id="oc-uptime-up">—</strong></article>
+              <article title="The time you could have been up: time since you joined the network, capped at the 7-day window. Time before you joined is not counted against you."><p>Possible uptime</p><strong id="oc-uptime-possible">—</strong></article>
+              <article title="Total uptime ÷ possible uptime — the share of the possible time your nodes were up and eligible."><p>Uptime %</p><strong id="oc-uptime-pct">—</strong></article>
+            </div>
+            <p class="my-stats-note">Prorated over the time since you joined (capped at 7 days): time before you joined is never counted against you. Offline, paused, and suspended time counts as down.</p>
+            <div id="oc-capacity-estimate" hidden>
+              <h3 style="margin:18px 0 12px">Open Network Capacity</h3>
+              <div class="stat-row">
+                <article title="Your share of the network's idle capacity RIGHT NOW: with nobody else requesting, all of it is yours (100%); when other members request, idle capacity is split by contribution potential (uptime × measured speed). Credit holders keep their separate guaranteed priority either way."><p>Your share right now</p><strong id="oc-share-now">—</strong></article>
+                <article title="Share of the network's throughput that is free right now: available tok/s ÷ total tok/s (measured from real chat jobs, weighted by slots). Shows — until a chat job has been measured since the relay last restarted. When nobody else is requesting you can use all of the free capacity."><p>Network available</p><strong id="oc-net-idle">—</strong></article>
+                <article title="Machines with at least one free slot right now ÷ machines online. Your own machines are always available to you in addition to these."><p>Nodes available</p><strong id="oc-net-nodes">—</strong></article>
+              </div>
+              <h3 style="margin:18px 0 12px">Your capacity right now (estimate)</h3>
+              <div class="stat-row">
+                <article title="Your share right now × the network's currently-idle throughput (free slots × measured speeds from real chat jobs). Estimate only — actual access is governed by the contribution gate and scheduler."><p>Estimated capacity</p><strong id="oc-est-tok">—</strong></article>
+                <article title="Your share right now × the workers with a free slot right now. Estimate only."><p>Estimated workers</p><strong id="oc-est-workers">—</strong></article>
+                <article title="Your share right now × the free slots across the network right now. Estimate only."><p>Estimated slots</p><strong id="oc-est-slots">—</strong></article>
+              </div>
+              <p class="my-stats-note">Right now: if nobody else is requesting, all idle capacity is available to you; when others request, it is shared by contribution potential (uptime × measured speed). Estimate, not a reservation — earned credits buy guaranteed priority when the network is busy, and your own machines are always yours to use.</p>
+            </div>
+            <p class="explainer" style="padding-left:0;padding-right:0">Earned Credits are permanent and never expire. Holding earned credits is guaranteed priority — you are never queued behind members without credits, and when multiple credit holders compete, access scales with your balance: a place in line, not a fixed quota. Anyone may also use Open Network Capacity (capacity idle right now) in proportion to their availability score, which is normalized for the time since they joined (capped at 7 days). <a href="/docs/HOW-TOKENS-ARE-EARNED-AND-EXCHANGED.md">How tokens are earned &amp; exchanged</a></p>
+          </div>
+          <div class="stat-group">
+            <h3>Contribution credits</h3>
+            <div class="stat-row">
+              <article title="Speed-weighted credits earned from your machines' contribution — not a raw token count."><p>Credits from contributions</p><strong id="ms-credits">0</strong></article>
+              <article><p>Surplus allowance</p><strong id="ms-allowance">0</strong></article>
+              <article><p>Surplus drawn today</p><strong id="ms-drawn-today">0</strong></article>
+            </div>
+          </div>
+          <div class="stat-group">
+            <h3>What your servers earned</h3>
+            <div class="stat-row">
+              <article><p>Tokens contributed (all-time)</p><strong id="ms-generated">0</strong></article>
+              <article><p>Contributed (30d)</p><strong id="ms-contributed">0</strong></article>
+              <article><p>Jobs served</p><strong id="ms-jobs">0</strong></article>
+            </div>
+            <div class="stat-row" style="margin-top:12px">
+              <article><p>Avg speed</p><strong id="ms-avg-speed">—</strong></article>
+              <article><p>Network bar (30d)</p><strong id="ms-bar">—</strong></article>
+              <article><p>Contribution status</p><strong id="ms-fresh">—</strong></article>
+            </div>
+          </div>
+          <div class="stat-group">
+            <h3>Where your tokens went (30d)</h3>
+            <div class="stat-row">
+              <article><p>Used on my servers</p><strong id="ms-own">0</strong></article>
+              <article><p>Used on others&#39; servers</p><strong id="ms-other">0</strong></article>
+            </div>
+          </div>
+          <div class="stat-group" id="server-time" hidden>
+            <h3>Where your servers spend their time</h3>
+            <div class="alloc-bar" id="alloc-bar" hidden aria-hidden="true">
+              <span class="alloc-seg alloc-prefill" id="alloc-prefill-seg" title="Prefill: time-to-first-token"></span>
+              <span class="alloc-seg alloc-gen" id="alloc-gen-seg" title="Generation: tokens after the first"></span>
+            </div>
+            <p class="alloc-legend">
+              <span><i class="alloc-swatch alloc-prefill"></i>Prefill (time-to-first-token)</span>
+              <span><i class="alloc-swatch alloc-gen"></i>Generation</span>
+            </p>
+            <div class="stat-row">
+              <article title="Share of measured job time spent in prefill (time-to-first-token), totaled across your servers. Measured on jobs where TTFT was captured; jobs without a TTFT measurement are left out, not guessed."><p>Prefill time</p><strong id="st-prefill-pct">—</strong></article>
+              <article title="Share of measured job time spent generating tokens (total time − time-to-first-token), totaled across your servers."><p>Generation time</p><strong id="st-gen-pct">—</strong></article>
+              <article title="Cached tokens ÷ prompt tokens across your servers. Cache-read time is NOT measured separately — the backend reports cached-token counts but no cache timing, so cached prefill happens inside time-to-first-token. This hit rate is shown instead of a fabricated cache-time slice."><p>Cache hit rate</p><strong id="st-cache-pct">—</strong></article>
+              <article title="Prompt tokens ÷ prefill seconds across measured jobs (includes cached tokens — cached prefill is part of TTFT)."><p>Avg prefill speed</p><strong id="st-prefill-tok">—</strong></article>
+              <article title="Completion tokens ÷ generation seconds (total − TTFT) across measured jobs."><p>Avg generation speed</p><strong id="st-gen-tok">—</strong></article>
+            </div>
+            <h3 id="recon-head" hidden>Request time: work vs overhead</h3>
+            <div class="alloc-bar" id="recon-bar" hidden aria-hidden="true">
+              <span class="alloc-seg alloc-work" id="recon-work-seg" title="Work: prefill + generation measured on the backend"></span>
+              <span class="alloc-seg alloc-overhead" id="recon-overhead-seg" title="Overhead: queueing, server allocation, connection setup, and response transfer — everything outside the backend job"></span>
+            </div>
+            <p class="alloc-legend" id="recon-legend" hidden>
+              <span><i class="alloc-swatch alloc-work"></i>Work (prefill + generation)</span>
+              <span><i class="alloc-swatch alloc-overhead"></i>Overhead (allocation + connection)</span>
+            </p>
+            <div class="stat-row" id="recon-stats" hidden>
+              <article title="Backend work (prefill + generation) as a share of the full relay-side request time. The relay times each completed request end-to-end — from when it begins routing it until the response has been fully relayed back — and subtracts the backend&#39;s own measured job time."><p>Work share</p><strong id="st-work-pct">—</strong></article>
+              <article title="Non-GPU overhead as a share of the full request time: queueing, server allocation, connection setup, and response transfer. Measured as (full request time − backend job time) on completed jobs; nothing is estimated."><p>Overhead share</p><strong id="st-overhead-pct">—</strong></article>
+              <article title="Average (full request time − backend job time) per completed request, in seconds: the time your requests spend outside the model — allocation, connection, queue, and transfer."><p>Avg overhead / request</p><strong id="st-overhead-avg">—</strong></article>
+            </div>
+            <div class="table-wrap" id="alloc-table-wrap" hidden>
+              <table>
+                <thead><tr><th>Server</th><th>Jobs</th><th>Prefill</th><th>Generation</th><th>Prefill tok/s</th><th>Generation tok/s</th><th>Cache hit</th><th>Overhead</th><th>Avg overhead</th></tr></thead>
+                <tbody id="alloc-rows"></tbody>
+              </table>
+            </div>
+            <p class="my-stats-note">Measured on jobs where time-to-first-token was captured (streaming requests); totals cover your own servers only. Cache-read time isn&#39;t measured separately — cached tokens are served from the backend&#39;s prefix cache inside time-to-first-token, so the cache is shown as a hit rate, not a time slice. The work/overhead reconciliation times each completed request end-to-end at the relay (routing start → response fully relayed back) and subtracts the backend&#39;s own measured job time; the remainder is allocation, connection, queue, and transfer overhead.</p>
+          </div>
+          <p class="my-stats-note">Your own servers are always available to you — no credits needed.
+          Earned credits priority applies only when drawing on other members&#39; capacity.</p>
+        </div>
+      </section>
       <section id="mission" class="panel">
         <header class="section-header"><h2>What is OpenMyToken?</h2><span>Democratizing access to AI compute</span></header>
         <div class="mission-copy">
           <p>OpenMyToken is an open network for sharing AI compute. Machines join the pool running a shared model backend &mdash; today that is Qwen 35B &mdash; and every request you send is matched to a machine that can serve it.</p>
           <p><strong>Swap your tokens.</strong> Use them at the same speed you contributed, trade down for more tokens at a slower speed, trade up for faster but fewer, or trade out to run several agents in parallel.</p>
-          <p><em>Note to self: design the token-value equation &mdash; token value scales with withdrawal speed tier. Contribute slow = cheap tokens; withdraw fast = fewer, premium tokens.</em></p>
         </div>
       </section>
       <section id="cache" class="panel">
@@ -137,9 +271,25 @@
       <section id="workers" class="panel">
         <header class="section-header"><h2>Connected workers</h2><span>Measured tok/s from recent queries</span><button id="rediscover-vision" type="button" class="secondary" title="Re-probe every worker backend for vision support">Rediscover vision</button></header>
         <div class="table-wrap"><table>
-          <thead><tr><th>Worker</th><th>Owner</th><th>Models</th><th>Busy / slots</th><th>Last request</th><th>Benchmark</th><th>Avg tok/s</th><th>Status</th></tr></thead>
+          <thead><tr><th>Worker</th><th>Owner</th><th>Models</th><th>Busy / slots</th><th>Last request</th><th title="Prompt tokens ÷ time-to-first-token, last 10 chat jobs">Prefill tok/s</th><th title="Completion tokens ÷ generation time (prompt processing excluded) — the machine's raw decode speed">Raw tok/s</th><th class="effective" title="Full-cost speed clamped to [10 tok/s, 3× the 30-day bar] — the speed credits are paid on">Effective tok/s</th><th title="Cumulative failed attempts routed to this backend (hung/stalled/disconnected jobs)">Failed</th><th>Status</th></tr></thead>
           <tbody id="worker-rows"></tbody>
         </table></div>
+      </section>
+      <section id="comms" class="panel" hidden>
+        <header class="section-header"><h2>Communication logs</h2><span>Per-backend request and reply contents</span></header>
+        <div class="comms-controls">
+          <button id="comms-toggle" type="button" class="secondary" aria-expanded="false" aria-controls="comms-content">Show logs</button>
+          <select id="comms-worker" aria-label="Filter communication logs by backend"><option value="">All backends</option></select>
+          <button id="comms-refresh" type="button" class="secondary" hidden title="Fetch the log again for the selected backend">Refresh</button>
+        </div>
+        <p class="feedback" id="comms-error" role="status"></p>
+        <div id="comms-content" hidden>
+          <div class="table-wrap"><table>
+            <thead><tr><th>Time</th><th>Client</th><th>Model</th><th>Attempt</th><th>Outcome</th><th>ms</th><th>Worker</th></tr></thead>
+            <tbody id="comms-rows"></tbody>
+          </table></div>
+          <p class="comms-note" id="comms-note"></p>
+        </div>
       </section>
       <section id="owners" class="panel">
         <header class="section-header"><h2>Owners</h2><span>Each owner routes to their own machines first</span></header>
@@ -168,19 +318,59 @@
         <div class="key-secret" id="key-secret" hidden>
           <div class="endpoint"><span>New API key — copy it now; it is never shown again</span><code id="key-secret-value"></code><button class="secondary copy" type="button" data-target="key-secret-value" aria-label="Copy">Copy</button></div>
         </div>
+        <div id="key-getstarted" hidden>
+          <p class="key-gs-title">Get started with this key</p>
+          <div class="key-gs-tabs" role="tablist" aria-label="Client configuration">
+            <button type="button" class="key-gs-tab" id="key-tab-pi" role="tab" aria-selected="true" aria-controls="key-panel-pi" data-tab="pi">Pi</button>
+            <button type="button" class="key-gs-tab" id="key-tab-hermes" role="tab" aria-selected="false" aria-controls="key-panel-hermes" data-tab="hermes">Hermes</button>
+            <button type="button" class="key-gs-tab" id="key-tab-generic" role="tab" aria-selected="false" aria-controls="key-panel-generic" data-tab="generic">Generic</button>
+          </div>
+          <div class="key-gs-panel" id="key-panel-pi" role="tabpanel" aria-labelledby="key-tab-pi" data-tab="pi">
+            <p class="key-gs-hint">Save this file as ~/.pi/agent/models.json on the machine where you'll use pi (pi.dev for install instructions).</p>
+            <div class="key-gs-code">
+              <pre><code id="key-snippet-pi"></code></pre>
+              <button type="button" class="secondary copy-dyn" data-target="key-snippet-pi" aria-label="Copy Pi config">Copy</button>
+            </div>
+          </div>
+          <div class="key-gs-panel" id="key-panel-hermes" role="tabpanel" aria-labelledby="key-tab-hermes" data-tab="hermes" hidden>
+            <p class="key-gs-hint">Add this to your Hermes agent config (~/.hermes/config.yaml) — merge the custom_providers entry, and set model.default to your pool model.</p>
+            <div class="key-gs-code">
+              <pre><code id="key-snippet-hermes"></code></pre>
+              <button type="button" class="secondary copy-dyn" data-target="key-snippet-hermes" aria-label="Copy Hermes config">Copy</button>
+            </div>
+          </div>
+          <div class="key-gs-panel" id="key-panel-generic" role="tabpanel" aria-labelledby="key-tab-generic" data-tab="generic" hidden>
+            <p class="key-gs-hint">Any OpenAI-compatible client: base URL + Bearer key.</p>
+            <div class="key-gs-code">
+              <pre><code id="key-snippet-generic"></code></pre>
+              <button type="button" class="secondary copy-dyn" data-target="key-snippet-generic" aria-label="Copy curl example">Copy</button>
+            </div>
+          </div>
+        </div>
         <p class="feedback" id="key-feedback" role="status"></p>
       </section>
       <section id="ledger" class="panel">
         <header class="section-header"><h2>Token contributions</h2><span>Speed-weighted credits: machines at the network average earn 1 credit per token generated; faster machines earn more</span></header>
         <div class="stat-row">
           <article><p>Network speed bar (30-day avg)</p><strong id="ledger-bar">—</strong></article>
-          <article><p>Total credits banked</p><strong id="ledger-total">0</strong></article>
+          <article title="Speed-weighted credits earned across the whole network — not a raw token count."><p>Total contribution credits</p><strong id="ledger-total">0</strong></article>
           <article><p>Surplus drawn / generated</p><strong id="ledger-surplus">—</strong></article>
           <article><p>Trial pool</p><strong id="ledger-trial">—</strong></article>
         </div>
         <div class="table-wrap"><table>
           <thead><tr><th>Owner</th><th>Credits</th><th>Share</th><th>Jobs</th><th>Tokens generated</th><th>Avg speed</th><th>vs bar</th><th>Last job</th></tr></thead>
           <tbody id="ledger-rows"></tbody>
+        </table></div>
+      </section>
+      <section id="contribution" class="panel" hidden>
+        <header class="section-header"><h2>Contribution &amp; exchange</h2><span>Permanent earned credits · rolling availability scores</span></header>
+        <div class="contribution-head">
+          <p class="explainer" id="contribution-explainer">Earned Credits = exchange balance + contribution credits — one number per member, permanent and never expiring. The availability score is the 7-day rolling contribution measure used for Open Network Capacity sharing; it is normalized for the time since the member joined (capped at 7 days) so new members are not penalized for the time before they joined.</p>
+          <div class="abuse-row" id="abuse-row" hidden></div>
+        </div>
+        <div class="table-wrap"><table>
+          <thead><tr><th>Owner</th><th>Availability</th><th>Uptime</th><th>Earned Credits</th><th>Supplied (total)</th><th>Consumed (total)</th><th>Reserved</th></tr></thead>
+          <tbody id="contribution-rows"></tbody>
         </table></div>
       </section>
       <div class="details">
@@ -192,8 +382,8 @@
                 <label>Speed<select id="preference"><option value="fastest">Fastest</option><option value="slowest">Slowest</option></select></label>
                 <label>Model<select id="model" required></select></label>
               </div>
-              <label for="bearer">Owner password or API key (Bearer)</label>
-              <input id="bearer" type="password" autocomplete="off" placeholder="owner password or relay- key to route with priority">
+              <label for="bearer">API key (Bearer)</label>
+              <input id="bearer" type="password" autocomplete="off" placeholder="relay-... key from Keys & usage">
               <label for="cache-key">Cache key (optional, sticky routing)</label>
               <input id="cache-key" type="text" autocomplete="off" placeholder="e.g. conversation id">
               <label for="prompt">Prompt</label>
@@ -208,7 +398,7 @@
           <div class="api-body">
             <div class="endpoint"><span>Fastest base URL</span><code id="fast-url"></code><button class="secondary copy" type="button" data-target="fast-url" aria-label="Copy">Copy</button></div>
             <div class="endpoint"><span>Slowest base URL</span><code id="slow-url"></code><button class="secondary copy" type="button" data-target="slow-url" aria-label="Copy">Copy</button></div>
-            <p>Use an owner password or an API key (<code>relay-…</code>, created under Keys &amp; usage) as the Bearer credential for <code>GET /v1/models</code> and <code>POST /v1/chat/completions</code>. Owners reach their own machines first; idle machines lend to others.</p>
+            <p>Use an API key (<code>relay-…</code>, created under Keys &amp; usage) as the Bearer credential for <code>GET /v1/models</code> and <code>POST /v1/chat/completions</code>. Owners reach their own machines first; idle machines lend to others.</p>
             <p>Route tokens: <code>/fast/</code>, <code>/slow/</code>, or context floors like <code>/256k/v1/chat/completions</code> — up to two tokens, any order. <code>GET /256k/v1/models</code> lists models meeting the floor.</p>
             <p>Run a worker: <code>relay-worker --server wss://HOST/ --owner NAME --backend http://127.0.0.1:11434/v1</code></p>
           </div>

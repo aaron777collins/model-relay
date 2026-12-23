@@ -12,6 +12,7 @@ use axum::routing::{delete, get, post};
 use axum::Router;
 
 use crate::keys::{KeyRegistry, KeysError};
+use crate::mail::Mailer;
 use crate::owners::{Owner, Registry, RegistryError};
 use crate::protocol::{constant_time_eq, RelayError};
 use crate::scheduling::RelayCore;
@@ -19,12 +20,17 @@ use crate::usage::UsageStore;
 
 mod api;
 mod dashboard;
+mod release;
 mod worker;
 
 pub use api::{chat_completions, list_models, healthz};
 pub use dashboard::{dashboard_status, dashboard_logout, create_owner, delete_owner,
-                    reset_owner_password, dashboard_login, create_key, revoke_key,
-                    toggle_worker_pause, set_cooldown, rediscover_vision, reprobe_worker_vision};
+                    reset_owner_password, dashboard_login, dashboard_owner_login,
+                    signup_owner, dashboard_me, create_key, revoke_key,
+                    verify_email, resend_verification, forgot_password, reset_password,
+                    toggle_worker_pause, set_cooldown, rediscover_vision, reprobe_worker_vision,
+                    signup_agent, verify_email_code, get_agent_key, comms_log};
+pub use release::{worker_release_manifest, release_binary};
 pub use worker::worker_upgrade;
 
 pub fn epoch_secs() -> f64 {
@@ -36,6 +42,11 @@ pub fn epoch_secs() -> f64 {
 pub struct Config {
     pub dashboard_password: String,
     pub api_token: Option<String>,
+    /// Owner names with full admin visibility (RELAY_ADMIN_OWNERS,
+    /// comma-separated). Everyone else logs into a scoped per-user view.
+    pub admin_owners: Vec<String>,
+    /// Public base URL used in emailed links (RELAY_PUBLIC_URL).
+    pub public_url: String,
 }
 
 #[derive(Clone)]
@@ -45,18 +56,34 @@ pub struct AppState {
     pub keys: Arc<KeyRegistry>,
     pub usage: Arc<UsageStore>,
     pub ledger: Arc<crate::ledger::LedgerStore>,
+    /// Worker release directory scanner (manifest + binary downloads).
+    pub releases: Arc<crate::releases::ReleaseStore>,
+    /// Comms log (request/reply capture for the admin dashboard). The
+    /// construction lives in relayd; this declaration is the HTTP layer's.
+    pub comms: Arc<crate::comms::CommsStore>,
     pub config: Arc<Config>,
+    /// Transactional mailer (verification + reset emails). None when SMTP
+    /// credentials are not configured; handlers degrade gracefully.
+    pub mail: Option<Arc<Mailer>>,
 }
 
 impl AppState {
+    #[allow(clippy::too_many_arguments)]
     pub fn new(core: Arc<RelayCore>, registry: Arc<Registry>, keys: Arc<KeyRegistry>,
                usage: Arc<UsageStore>, ledger: Arc<crate::ledger::LedgerStore>,
-               config: Config) -> Self {
-        Self { core, registry, keys, usage, ledger, config: Arc::new(config) }
+               releases: Arc<crate::releases::ReleaseStore>,
+               comms: Arc<crate::comms::CommsStore>,
+               config: Config, mail: Option<Mailer>) -> Self {
+        Self { core, registry, keys, usage, ledger, releases, config: Arc::new(config),
+               mail: mail.map(Arc::new), comms }
     }
 }
 
 pub enum Auth {
+    /// Admin dashboard session (master password). Sees the whole network.
+    Admin(Owner),
+    /// Owner dashboard session (cookie-based). Sees only their own data
+    /// (keys, usage, contribution stats) unless they are an admin owner.
     Owner(Owner),
     ApiKey(Owner, String),
     Guest,
@@ -86,22 +113,39 @@ fn dashboard_session(headers: &HeaderMap) -> Option<String> {
     })
 }
 
-/// True when the request carries a valid dashboard session cookie. The chat
-/// popup windows are served behind this cookie, so they may use the OpenAI
-/// endpoints without entering a bearer token (the dashboard owner IS the
-/// authenticated user there). Usage is not attributed to any API key.
+/// Resolve the dashboard session cookie to its owner, if valid. Owner
+/// sessions are per-user (issued by /api/login-owner); the shared master
+/// password remains the admin fallback (full network visibility).
+fn resolve_dashboard_session(state: &AppState, headers: &HeaderMap) -> Option<Owner> {
+    let token = dashboard_session(headers)?;
+    state.registry.resolve_session(&token)
+}
+
+/// True when the request carries a valid dashboard session cookie (master
+/// password OR any owner session). The chat popup windows are served behind
+/// this cookie, so they may use the OpenAI endpoints without entering a
+/// bearer token (the signed-in user IS the authenticated caller there).
+/// Usage is not attributed to any API key.
 pub fn has_dashboard_session(state: &AppState, headers: &HeaderMap) -> bool {
     use sha2::{Digest, Sha256};
     let expected = hex::encode(Sha256::digest(state.config.dashboard_password.as_bytes()));
-    dashboard_session(headers).is_some_and(|token| {
+    if dashboard_session(headers).is_some_and(|token| {
         constant_time_eq(token.as_bytes(), expected.as_bytes())
-    })
+    }) {
+        return true;
+    }
+    resolve_dashboard_session(state, headers).is_some()
 }
 
 pub fn authenticate(state: &AppState, headers: &HeaderMap) -> Result<Auth, RelayError> {
     let Some(token) = bearer(headers) else {
-        // No bearer token: fall back to a valid dashboard session cookie
-        // (owner-identity chat windows). Anything else is unauthenticated.
+        // No bearer token: fall back to a valid dashboard session cookie.
+        // A signed-in owner's chat window carries their identity (usage is
+        // attributed to them); the master-password session stays guest-
+        // attributed for legacy compatibility.
+        if let Some(owner) = resolve_dashboard_session(state, headers) {
+            return Ok(Auth::Owner(owner));
+        }
         if has_dashboard_session(state, headers) {
             return Ok(Auth::Guest);
         }
@@ -113,15 +157,17 @@ pub fn authenticate(state: &AppState, headers: &HeaderMap) -> Result<Auth, Relay
             return Ok(Auth::ApiKey(owner, key_id));
         }
     }
-    if let Some(owner) = state.registry.resolve(token) {
-        return Ok(Auth::Owner(owner));
-    }
+    // Owner passwords are NO LONGER accepted as bearer credentials (Doug,
+    // Dec 16: "the login token thing is a disaster. Just remove it").
+    // Machine access is API keys only (relay-...); humans sign in with
+    // name + password via /api/login-owner.
     if let Some(api) = state.config.api_token.as_deref() {
         if constant_time_eq(token.as_bytes(), api.as_bytes()) {
             return Ok(Auth::Guest);
         }
     }
-    Err(RelayError::new(401, "unauthorized", "The provided credentials are not valid."))
+    Err(RelayError::new(401, "unauthorized",
+        "The provided credentials are not valid. Use an API key (relay-...) for machine access."))
 }
 
 pub fn error_response(err: RelayError) -> Response {
@@ -149,14 +195,22 @@ pub fn build_router(state: AppState) -> Router {
     Router::new()
         .route("/worker", get(worker_upgrade))
         .route("/healthz", get(healthz))
+        .route("/api/worker-release", get(worker_release_manifest))
+        .route("/releases/{name}", get(release_binary))
         .route("/", get(index_page))
         .route("/static/relay.css", get(relay_css))
         .route("/static/relay.js", get(relay_js))
         .route("/static/img/swap-your-tokens.webp", get(swap_your_tokens_img))
+        .route("/static/img/token-swap-explainer.mp4", get(token_swap_explainer_video))
+        .route("/static/img/logo-light.png", get(logo_light_img))
+        .route("/static/img/logo-dark.png", get(logo_dark_img))
+        .route("/favicon.ico", get(favicon_ico))
         .route("/README.md", get(readme_doc))
         .route("/docs/HOW-TO-ADD-A-WORKER.md", get(worker_guide_doc))
         .route("/docs/HOW-TO-SETUP-A-SERVER.md", get(server_guide_doc))
         .route("/docs/STRATA-NODE-SETUP-GUIDE.md", get(strata_guide_doc))
+        .route("/docs/AGENT-ONBOARDING.md", get(agent_onboarding_doc))
+        .route("/docs/HOW-TOKENS-ARE-EARNED-AND-EXCHANGED.md", get(tokens_guide_doc))
         .route("/chat.html", get(chat_window))
         .route("/v1/chat/completions", post(chat_completions))
         .route("/fast/v1/chat/completions", post(chat_completions))
@@ -167,12 +221,24 @@ pub fn build_router(state: AppState) -> Router {
         .route("/{p1}/v1/models", get(list_models))
         .route("/{p1}/{p2}/v1/models", get(list_models))
         .route("/api/status", get(dashboard_status))
+        .route("/api/comms", get(comms_log))
         .route("/api/login", post(dashboard_login))
+        .route("/api/login-owner", post(dashboard_owner_login))
         .route("/api/logout", post(dashboard_logout))
+        .route("/api/me", get(dashboard_me))
         .route("/api/owners", post(create_owner))
+        .route("/api/signup", post(signup_owner))
+        .route("/api/signup-agent", post(signup_agent))
+        .route("/verify-email", get(verify_email))
+        .route("/api/verify-email-code", post(verify_email_code))
+        .route("/reset-password", get(reset_password_page))
+        .route("/api/resend-verification", post(resend_verification))
+        .route("/api/forgot-password", post(forgot_password))
+        .route("/api/reset-password", post(reset_password))
         .route("/api/owners/{name}", delete(delete_owner))
         .route("/api/owners/{name}/password", post(reset_owner_password))
         .route("/api/keys", post(create_key))
+        .route("/api/agent-key", post(get_agent_key))
         .route("/api/keys/{key_id}", delete(revoke_key))
         .route("/api/workers/{worker_id}/toggle", post(toggle_worker_pause))
         .route("/api/settings/cooldown", post(set_cooldown))
@@ -183,10 +249,15 @@ pub fn build_router(state: AppState) -> Router {
 
 const INDEX_HTML: &str = include_str!("../static/index.html");
 const CHAT_HTML: &str = include_str!("../static/chat.html");
+const RESET_HTML: &str = include_str!("../static/reset.html");
 const RELAY_CSS: &str = include_str!("../static/relay.css");
 const RELAY_JS: &str = include_str!("../static/relay.js");
 
 const SWAP_YOUR_TOKENS_WEBP: &[u8] = include_bytes!("../static/img/swap-your-tokens.webp");
+const TOKEN_SWAP_EXPLAINER_MP4: &[u8] = include_bytes!("../static/img/token-swap-explainer.mp4");
+const LOGO_LIGHT_PNG: &[u8] = include_bytes!("../static/img/logo-light.png");
+const LOGO_DARK_PNG: &[u8] = include_bytes!("../static/img/logo-dark.png");
+const FAVICON_ICO: &[u8] = include_bytes!("../static/favicon.ico");
 
 fn asset(body: &'static str, content_type: &'static str) -> Response {
     ([(axum::http::header::CONTENT_TYPE, content_type)], body).into_response()
@@ -194,6 +265,12 @@ fn asset(body: &'static str, content_type: &'static str) -> Response {
 
 async fn index_page() -> Response {
     asset(INDEX_HTML, "text/html; charset=utf-8")
+}
+
+/// The password-reset page: opened from the reset link in the email
+/// (POST /api/reset-password does the actual work).
+async fn reset_password_page() -> Response {
+    asset(RESET_HTML, "text/html; charset=utf-8")
 }
 
 /// Standalone chat window (one per worker, opened from the dashboard via
@@ -221,12 +298,30 @@ async fn swap_your_tokens_img() -> Response {
     ([(axum::http::header::CONTENT_TYPE, "image/webp")], SWAP_YOUR_TOKENS_WEBP.to_vec()).into_response()
 }
 
+async fn token_swap_explainer_video() -> Response {
+    ([(axum::http::header::CONTENT_TYPE, "video/mp4")], TOKEN_SWAP_EXPLAINER_MP4.to_vec()).into_response()
+}
+
+async fn logo_light_img() -> Response {
+    ([(axum::http::header::CONTENT_TYPE, "image/png")], LOGO_LIGHT_PNG.to_vec()).into_response()
+}
+
+async fn logo_dark_img() -> Response {
+    ([(axum::http::header::CONTENT_TYPE, "image/png")], LOGO_DARK_PNG.to_vec()).into_response()
+}
+
+async fn favicon_ico() -> Response {
+    ([(axum::http::header::CONTENT_TYPE, "image/x-icon")], FAVICON_ICO.to_vec()).into_response()
+}
+
 // Documentation is embedded from the repo so the live server always serves
 // the same single source of truth as GitHub -- no duplicated docs to drift.
 const README_MD: &str = include_str!("../README.md");
 const WORKER_GUIDE_MD: &str = include_str!("../docs/HOW-TO-ADD-A-WORKER.md");
 const SERVER_GUIDE_MD: &str = include_str!("../docs/HOW-TO-SETUP-A-SERVER.md");
 const STRATA_GUIDE_MD: &str = include_str!("../docs/STRATA-NODE-SETUP-GUIDE.md");
+const AGENT_ONBOARDING_MD: &str = include_str!("../docs/AGENT-ONBOARDING.md");
+const TOKENS_GUIDE_MD: &str = include_str!("../docs/HOW-TOKENS-ARE-EARNED-AND-EXCHANGED.md");
 
 async fn readme_doc() -> Response {
     asset(README_MD, "text/markdown; charset=utf-8")
@@ -242,4 +337,12 @@ async fn server_guide_doc() -> Response {
 
 async fn strata_guide_doc() -> Response {
     asset(STRATA_GUIDE_MD, "text/markdown; charset=utf-8")
+}
+
+async fn agent_onboarding_doc() -> Response {
+    asset(AGENT_ONBOARDING_MD, "text/markdown; charset=utf-8")
+}
+
+async fn tokens_guide_doc() -> Response {
+    asset(TOKENS_GUIDE_MD, "text/markdown; charset=utf-8")
 }

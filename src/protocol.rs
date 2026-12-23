@@ -23,6 +23,13 @@ pub const MAX_PASSWORD: usize = 256;
 pub const MAX_KEYS: usize = 256;
 pub const MAX_KEYS_PER_OWNER: usize = 8;
 pub const MAX_KEY_LABEL: usize = 64;
+/// Distinct dashboard sessions (owner login tokens) kept per owner.
+pub const MAX_SESSIONS_PER_OWNER: usize = 8;
+/// Dashboard session lifetime in seconds (idle timeout). Sessions refresh
+/// on every authenticated request.
+pub const SESSION_TTL_SECS: f64 = 86_400.0;
+/// A session older than this without a request is swept on login.
+pub const SESSION_SWEEP_SECS: f64 = 7.0 * 86_400.0;
 pub const OWNER_SAMPLES: usize = 10;
 pub const BENCHMARK_TOKENS: u32 = 32;
 /// Default minutes a worker slot stays held after its last routed request,
@@ -122,6 +129,10 @@ pub enum WorkerFrame {
         /// Workers that don't send this field are assumed text-only.
         #[serde(default)]
         vision: HashMap<String, bool>,
+        /// Worker binary version (semver, `CARGO_PKG_VERSION`). Optional and
+        /// additive: older workers omit it, older relays ignore it.
+        #[serde(default)]
+        version: Option<String>,
     },
     Stats {
         id: String,
@@ -131,10 +142,26 @@ pub enum WorkerFrame {
         prompt_tokens: Option<u64>,
         #[serde(default)]
         cached_tokens: Option<u64>,
+        /// Seconds from request start to the first content token (streaming
+        /// jobs only). Lets the relay measure prefill speed separately from
+        /// raw completion speed. Old workers don't send it: absent = None.
+        #[serde(default)]
+        ttft_secs: Option<f64>,
     },
     Headers { id: String, status: u16, content_type: String },
     Chunk { id: String, data: String },
     End { id: String },
-    Error { id: String },
+    /// Job failure. `reason` says *how* it failed so the relay can stop
+    /// striking healthy workers that merely hit the overall time budget on
+    /// a long query (large fresh prefill):
+    /// - "timeout" — job ran out of time while the backend stayed responsive
+    /// - "connect" — backend unreachable / request could not be sent
+    /// - "stall"  — response stream broke mid-body
+    /// Old workers omit the field: absent = unknown, strikes as before.
+    Error {
+        id: String,
+        #[serde(default)]
+        reason: Option<String>,
+    },
     Cancelled { id: String },
 }

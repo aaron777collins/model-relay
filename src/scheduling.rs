@@ -11,9 +11,13 @@ use crate::protocol::{
     BENCHMARK_TOKENS, CHUNK_SIZE, OWNER_SAMPLES, RelayError, SPEED_FASTEST, ServerFrame,
     WorkerFrame,
 };
+use crate::comms;
 use crate::routing::{matching_prefix, same_scope, WorkerRecord};
-use crate::ledger::LedgerStore;
+use crate::ledger::{effective_speed, LedgerStore, MIN_CREDIT_TPS, SPEED_CAP_MULT};
 use crate::usage::UsageStore;
+use crate::abuse::AbuseMonitor;
+use crate::availability::AvailabilityStore;
+use crate::exchange::ExchangeStore;
 
 pub const WAIT: Duration = Duration::from_secs(20);
 pub const REISSUE_WAIT: Duration = Duration::from_secs(8);
@@ -44,16 +48,156 @@ pub const RECORD_TTL: f64 = 30.0 * 60.0;
 /// Cap on response bytes accumulated per lease for reply assembly.
 pub const REPLY_CAP: usize = 1024 * 1024;
 
+// --- Contribution / exchange system (design Dec 21 2026, earned-credit priority) --
+// Earned Credits are a PERMANENT owned balance (they never expire) and a
+// currency: using the network spends them (reserve/settle as today). The
+// single canonical number is `earned_credits()` = exchange balance +
+// contribution spendable (design D5). Under contention, credit holders are
+// never queued behind members without credits: credit holders claim capacity
+// first (proportional to earned balance — equal balances share 50/50), and
+// the general class splits the remaining capacity by contribution weight
+// (availability score) with unused shares redistributed. When all slots are
+// busy with general work and a credit holder arrives, the most recently
+// started general job is bumped (503 preempted). See crate::availability,
+// crate::exchange, crate::abuse.
+
+/// How often the availability ticker folds worker eligibility + verified
+/// throughput into the rolling availability score. A worker's score accrues
+/// while it is eligible (connected, unpaused, not suspended); offline and
+/// paused time earns nothing.
+pub const AVAIL_TICK: Duration = Duration::from_secs(15);
+/// Credit estimate used to reserve before a credit-based request starts, when
+/// the caller did not send max_tokens. Reconciled against actual usage on
+/// completion (spec: reserve estimated credit, then reconcile).
+pub const CREDIT_ESTIMATE_DEFAULT: f64 = 512.0;
+/// Upper bound on the max_tokens used for a credit reservation estimate, so a
+/// request cannot reserve an absurd hold.
+pub const CREDIT_ESTIMATE_MAX_TOKENS: u64 = 4096;
+
+/// Per-worker earned-credit bump cooldown (seconds): at most one bump
+/// preemption per worker per window, so a saturated network cannot thrash.
+/// Overridable via the `PREEMPT_COOLDOWN_SECS` env var.
+pub const PREEMPT_COOLDOWN_SECS: f64 = 30.0;
+
+/// The configured bump-preemption cooldown in milliseconds, read from
+/// `PREEMPT_COOLDOWN_SECS` when set (invalid values fall back to the default).
+fn preempt_cooldown_ms() -> u64 {
+    std::env::var("PREEMPT_COOLDOWN_SECS")
+        .ok()
+        .and_then(|value| value.trim().parse::<f64>().ok())
+        .filter(|value| value.is_finite() && *value >= 0.0)
+        .map(|value| (value * 1000.0) as u64)
+        .unwrap_or((PREEMPT_COOLDOWN_SECS * 1000.0) as u64)
+}
+
+/// Suspension rounds without recovery before a worker is auto-paused
+/// (quarantined out of routing until a human un-pauses it). 0 disables.
+/// Set via RELAY_AUTO_PAUSE_SUSPENSIONS.
+fn auto_pause_suspensions() -> u32 {
+    std::env::var("RELAY_AUTO_PAUSE_SUSPENSIONS")
+        .ok()
+        .and_then(|value| value.trim().parse::<u32>().ok())
+        .filter(|value| *value <= 50)
+        .unwrap_or(3)
+}
+
+/// Which allocation admitted a lease (drives caller bookkeeping and which
+/// balance a completed request is metered against).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum Allocation {
+    /// Not a contributing-member request (guest, probe, benchmark, or the
+    /// caller's own machine): no contribution bookkeeping.
+    #[default]
+    None,
+    /// Availability-based basic share during competition.
+    Avail,
+    /// Earned-credit share (positive earned credits, reservation held).
+    /// Under contention this is the normal admission path for credit
+    /// holders: they claim capacity before the general class.
+    Credit,
+}
+
+/// Per-caller live bookkeeping for allocation control (spec: aggregate all of
+/// a member's connections — additional connections must not raise entitlement).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct CallerLoad {
+    /// Active (running or queued) leases attributable to this caller.
+    pub active: usize,
+    /// Of those, how many are running/queued on the availability share.
+    pub avail: usize,
+    /// Of those, how many are credit-based (holding a reservation).
+    pub credit: usize,
+}
+
+/// Live network-capacity snapshot for the dashboard (contribution system).
+/// `available_tok_s` weights each unpaused worker's measured throughput by its
+/// free slots, so it reflects capacity actually usable right now.
+#[derive(Debug, Clone, Copy, Default, serde::Serialize)]
+pub struct CapacityInfo {
+    pub workers_online: usize,
+    pub workers_available: usize,
+    pub total_slots: usize,
+    pub busy_slots: usize,
+    pub available_slots: usize,
+    pub total_tok_s: f64,
+    pub available_tok_s: f64,
+    /// Idle share of network throughput right now: slot-weighted available
+    /// tok/s ÷ slot-weighted total tok/s × 100 (0 when no measured speed).
+    pub idle_tok_s_pct: f64,
+    /// Idle share of network slots right now: available_slots ÷ total_slots × 100.
+    pub idle_slots_pct: f64,
+}
+
+/// Availability-ticker action for one worker this tick.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum AvailTick {
+    /// Worker became eligible: open a segment at its current throughput.
+    Begin,
+    /// Worker stopped being eligible (offline/paused/suspended): close it.
+    End,
+    /// Still eligible: rebase the open segment to current throughput.
+    Rebase,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
 enum TerminalKind {
     End,
-    Error,
+    /// `budget: true` = the worker reported this failure as a time-budget
+    /// expiry on an otherwise-healthy job (reason "timeout": a long query,
+    /// typically a large fresh prefill). Not a broken-backend failure, so
+    /// it must not count toward suspension. `reason` is the worker's raw
+    /// reason string (None for old workers): it feeds the comms outcome
+    /// and the hang-failure tracker verbatim.
+    Error { budget: bool, reason: Option<String> },
     Cancelled,
 }
 
 enum Choice {
     Lease(Arc<Lease>),
+    /// Owner-recall preemption: cancel the victim and reissue its request on
+    /// another worker (existing machinery).
     Preempt(Arc<Lease>),
+    /// Earned-credit bump (§5.2): cancel an in-flight general job to make
+    /// room for a credit holder; the bumped caller gets 503 preempted.
+    Bump(Arc<Lease>),
+    Wait,
+}
+
+/// Admission decision for a member drawing on NETWORK capacity (contribution
+/// system, spec §8-§13). Returned by RelayCore::admit while the core lock is
+/// held.
+#[derive(Debug)]
+enum Admit {
+    /// General-class admission: the availability-entitlement share
+    /// (contribution-weighted, with unused-share redistribution; negative
+    /// balance never reduces it) over the capacity left after the
+    /// credit-class claim.
+    Avail,
+    /// Credit-paid admission (credit holder within its balance-weighted
+    /// credit-class entitlement) with a held reservation id (double-spend
+    /// safe).
+    Credit(String),
+    /// Capped for now: queue instead of taking a slot.
     Wait,
 }
 
@@ -86,12 +230,40 @@ pub struct Session {
     pub model: String,
     pub body: serde_json::Value,
     pub kind: JobKind,
+    /// When the relay finished reading this request and began routing it
+    /// (set at session creation, right before allocation). Anchor for the
+    /// relay-side lifecycle timing: full request time runs from this
+    /// instant until the response has been fully relayed back (see
+    /// Timing::record_lifecycle). Queueing/allocation waits happen after
+    /// this point, so they are included in the measured request time.
+    pub request_started: Instant,
     pub tx: mpsc::Sender<Downstream>,
     pub response_started: AtomicBool,
     /// When set, routing targets this exact worker and no other (dashboard
     /// "Chat" popup). A disconnected or non-serving worker fails the request
     /// rather than silently spilling to another backend.
     pub pinned: Option<String>,
+    /// Per-request preempt-once flag (bump guard §5.2 #3): set when this
+    /// request is preempted as a victim, so its job — including a reissued
+    /// lease carrying the same session — can never be preempted again.
+    pub preempted: AtomicBool,
+    /// Failover attempts already consumed by this session (Dec 22 2026).
+    /// Headers-hold keeps the entire prefill window — up to the first
+    /// content byte — failover-eligible, so a backend that dies before
+    /// producing tokens costs the caller nothing but latency; this counter
+    /// bounds how many reissues a single request may burn
+    /// (RELAY_FAILOVER_ATTEMPTS, default 2).
+    pub attempts: AtomicU32,
+    /// Stable signature of this query (comms::query_signature over cache
+    /// key + model + body), computed once here. Identical retries and
+    /// failover reissues of the same query share it, powering cross-worker
+    /// hang-failure correlation (comms::FailureTracker).
+    pub sig: String,
+    /// Precomputed request excerpt (comms::extract_request_text, 8 KiB
+    /// cap). The comms log entry (drop_lease) and the failure tracker's
+    /// excerpt read this instead of walking the body under the core lock
+    /// at drop time — the walk happens once, here, before any lock.
+    pub request_text: String,
 }
 
 impl Session {
@@ -126,6 +298,11 @@ impl Session {
         kind: JobKind,
     ) -> (Arc<Self>, mpsc::Receiver<Downstream>) {
         let (tx, rx) = mpsc::channel(CHANNEL_CAPACITY);
+        // Signature + request excerpt are computed once, before the session
+        // is shared: every later lease attempt reads the same values without
+        // re-walking the body under the core lock (see drop_lease).
+        let sig = comms::query_signature(cache_key.as_deref(), &model, &body);
+        let request_text = comms::extract_request_text(&body, 8192);
         let session = Arc::new(Self {
             caller,
             key_id,
@@ -136,9 +313,14 @@ impl Session {
             model,
             body,
             kind,
+            request_started: Instant::now(),
             tx,
             response_started: AtomicBool::new(false),
             pinned,
+            preempted: AtomicBool::new(false),
+            attempts: AtomicU32::new(0),
+            sig,
+            request_text,
         });
         (session, rx)
     }
@@ -162,6 +344,40 @@ pub struct Lease {
     /// the router computed for this request against this worker's record.
     /// >= 1 means the request arrived warm for this backend's KV cache.
     pub warm_score: AtomicUsize,
+    /// Which allocation admitted this lease (contribution system). Drives
+    /// caller bookkeeping on drop and which balance completion is metered
+    /// against.
+    pub allocation: Allocation,
+    /// Credit reservation held for Credit-allocated work. Settled when the
+    /// completion Stats frame arrives (record_stats) and released here if the
+    /// lease ends without stats (failure/abandon), so a hold can never leak.
+    pub reservation: Mutex<Option<String>>,
+    /// Backend job seconds reported by the worker's Stats frame, stashed for
+    /// relay-side lifecycle reconciliation when the lease completes cleanly
+    /// (see RelayCore::record_lifecycle). None until the Stats frame arrives.
+    backend_secs: Mutex<Option<f64>>,
+    /// Headers-hold (Dec 22 2026): the worker's Headers frame is stashed
+    /// here instead of being forwarded immediately. It is delivered right
+    /// before the first valid Chunk (or before the terminal item when the
+    /// lease ends with an empty body), so `session.response_started` — the
+    /// failover/preemptability line — only flips at the first content byte.
+    /// The whole prefill window stays failover-eligible.
+    stashed_headers: Mutex<Option<(u16, String)>>,
+    /// Comms capture: how this lease attempt ended ("ok", "timeout",
+    /// "stall", "worker_disconnected", "backend_error", "preempted",
+    /// "reaped", "bad_chunk", "abandoned"). First terminal path to write
+    /// wins; read once in drop_lease when the comms entry is emitted.
+    outcome: Mutex<Option<String>>,
+    /// 1-based attempt ordinal of this session this lease is (set in
+    /// lease_locked from session.attempts before any failover increment).
+    pub attempt: u32,
+    /// Worker display name captured at lease time. The worker may already
+    /// be gone when the lease drops (close_worker removes it first), so the
+    /// comms entry cannot look the name up then.
+    pub worker_name: String,
+    /// One-shot guard: exactly one failover per lease, even when two
+    /// terminal paths (reaper + worker frame) race on the same lease.
+    failovering: AtomicBool,
 }
 
 impl Lease {
@@ -178,6 +394,14 @@ impl Lease {
             accumulated: Mutex::new(Vec::new()),
             accumulated_too_big: AtomicBool::new(false),
             warm_score: AtomicUsize::new(0),
+            allocation: Allocation::default(),
+            reservation: Mutex::new(None),
+            backend_secs: Mutex::new(None),
+            stashed_headers: Mutex::new(None),
+            outcome: Mutex::new(None),
+            attempt: 1,
+            worker_name: String::new(),
+            failovering: AtomicBool::new(false),
         }
     }
 }
@@ -186,6 +410,10 @@ impl Lease {
 pub struct Speed {
     pub benchmark: Option<f64>,
     pub samples: VecDeque<f64>,
+    /// Prefill-speed samples (prompt_tokens / time-to-first-token), chat
+    /// jobs only, last OWNER_SAMPLES kept. Empty for old workers that never
+    /// report ttft.
+    pub prefill: VecDeque<f64>,
 }
 
 impl Speed {
@@ -204,12 +432,25 @@ impl Speed {
             }
         }
     }
+
+    fn record_prefill(&mut self, value: f64) {
+        if !value.is_finite() || value <= 0.0 || value > MAX_SPEED {
+            return;
+        }
+        self.prefill.push_back(value);
+        while self.prefill.len() > OWNER_SAMPLES {
+            self.prefill.pop_front();
+        }
+    }
 }
 
 pub struct WorkerState {
     pub id: String,
     pub name: String,
     pub owner: String,
+    /// Worker binary version reported in the Register frame (None for old
+    /// workers that don't send it). Set before `attach`, read-only after.
+    pub version: Option<String>,
     pub slots: u32,
     pub models: Vec<String>,
     pub contexts: HashMap<String, u64>,
@@ -243,12 +484,25 @@ pub struct WorkerState {
     /// Generation counter: bumps on reconnect so a frame from a stale
     /// generation cannot clear the current bad state.
     pub generation: AtomicU64,
+    /// Cumulative hang failures (Dec 22 2026): every chat attempt that died
+    /// on this worker before delivering a completed response — worker Error
+    /// frames, reaps, disconnects mid-flight, bad chunks. Distinct from the
+    /// consecutive `failures` strikes: this counter NEVER resets on success
+    /// (it is a lifetime total for the dashboard), while strikes do.
+    pub hang_failures: AtomicU32,
     /// Bounded prefix-match record: the last successful request's messages
     /// plus its assistant reply (see crate::routing). One record per backend.
     record: Mutex<Option<WorkerRecord>>,
     speed: Mutex<Speed>,
     /// Prompt-cache statistics for the dashboard (see CacheStats).
     cache_stats: Mutex<CacheStats>,
+    /// Time-allocation totals (see Timing): prefill vs generation seconds
+    /// across measured jobs. Powers the owner dashboard's "where does my
+    /// compute time go" view.
+    timing: Mutex<Timing>,
+    /// Epoch-milliseconds of the last earned-credit bump preemption off this
+    /// worker. Drives the per-worker bump cooldown (PREEMPT_COOLDOWN_SECS).
+    last_preempt_ms: AtomicU64,
 }
 
 impl WorkerState {
@@ -259,6 +513,7 @@ impl WorkerState {
             id: String::new(),
             name,
             owner,
+            version: None,
             slots,
             models,
             contexts,
@@ -275,9 +530,12 @@ impl WorkerState {
             suspended_until: AtomicU64::new(0),
             suspensions: AtomicU32::new(0),
             generation: AtomicU64::new(0),
+            hang_failures: AtomicU32::new(0),
             record: Mutex::new(None),
             speed: Mutex::new(Speed::default()),
             cache_stats: Mutex::new(CacheStats::default()),
+            timing: Mutex::new(Timing::default()),
+            last_preempt_ms: AtomicU64::new(0),
         }
     }
 
@@ -329,10 +587,117 @@ impl WorkerState {
         (guard.benchmark, average.unwrap_or(0.0), guard.samples.len())
     }
 
+    /// Copy of the raw chat-speed samples (oldest first) for display-time
+    /// effective-speed math.
+    fn raw_samples(&self) -> Vec<f64> {
+        self.speed.lock().unwrap_or_else(|e| e.into_inner())
+            .samples.iter().copied().collect()
+    }
+
+    /// Verified effective throughput for availability scoring (contribution
+    /// system). Uses the clamped effective average when chat-speed samples
+    /// exist, else 0.0 (no measured chat sample yet; the one-shot benchmark
+    /// probe is not used). This is the throughput the availability score
+    /// accrues on; it is NOT re-benchmarked retroactively — the availability
+    /// ticker snapshots the value applicable to each interval.
+    pub fn effective_tps(&self, bar: Option<f64>) -> f64 {
+        let raw = self.raw_samples();
+        if !raw.is_empty() {
+            return effective_average(&raw, bar);
+        }
+        0.0
+    }
+
+    /// Measured throughput from real chat jobs — the dashboard's Raw tok/s:
+    /// true decode speed (generation tokens ÷ generation time) when timing
+    /// samples exist, else the mean of recorded end-to-end chat samples, else
+    /// None (no measured chat job yet). The one-shot 32-token benchmark probe
+    /// is deliberately NOT used.
+    pub fn measured_tok_s(&self) -> Option<f64> {
+        let t = self.timing_view();
+        if t.generation_tokens > 0 && t.generation_secs > 0.0 {
+            return Some(t.generation_tokens as f64 / t.generation_secs);
+        }
+        let (_, average, samples) = self.speed_view();
+        if samples > 0 { Some(average) } else { None }
+    }
+
+    /// Benchmark probe throughput (tok/s), serialized as `workers[].benchmark`
+    /// for display only. Nothing in the capacity or availability math uses it.
+    pub fn benchmark_tok_s(&self) -> f64 {
+        let (bench, _, _) = self.speed_view();
+        bench.unwrap_or(0.0)
+    }
+
+    fn prefill_average(&self) -> Option<f64> {
+        let guard = self.speed.lock().unwrap_or_else(|e| e.into_inner());
+        if guard.prefill.is_empty() {
+            None
+        } else {
+            Some(guard.prefill.iter().sum::<f64>() / guard.prefill.len() as f64)
+        }
+    }
+
 
     fn record(&self, kind: JobKind, value: f64) {
         let mut guard = self.speed.lock().unwrap_or_else(|e| e.into_inner());
         guard.record(kind, value);
+    }
+
+    fn record_prefill(&self, value: f64) {
+        let mut guard = self.speed.lock().unwrap_or_else(|e| e.into_inner());
+        guard.record_prefill(value);
+    }
+
+    /// Accumulate one measured job's time split (see Timing). `generation_secs`
+    /// is seconds − ttft; both are sanity-checked inside `Timing::record`.
+    fn record_timing(&self, ttft: f64, generation_secs: f64, prompt: Option<u64>,
+                     completion: u64) {
+        let mut guard = self.timing.lock().unwrap_or_else(|e| e.into_inner());
+        guard.record(ttft, generation_secs, prompt, completion);
+    }
+
+    /// Reconcile one completed job's full relay-side request time against
+    /// its backend job time (see Timing::record_lifecycle). Observability
+    /// only; both clocks are measured, and insane samples are dropped.
+    fn record_lifecycle(&self, relay_secs: f64, backend_secs: f64) {
+        let mut guard = self.timing.lock().unwrap_or_else(|e| e.into_inner());
+        guard.record_lifecycle(relay_secs, backend_secs);
+    }
+
+    /// Copy of this worker's time-allocation totals (see Timing).
+    fn timing_view(&self) -> Timing {
+        *self.timing.lock().unwrap_or_else(|e| e.into_inner())
+    }
+}
+
+/// Display-time effective speed: the speed credits are actually paid on.
+/// Each raw sample is clamped exactly like the ledger credits it
+/// ([MIN_CREDIT_TPS, bar * SPEED_CAP_MULT]) and the clamped values averaged.
+/// Without a bar yet (fresh network, nothing in the ledger window) the
+/// effective average is just the raw one.
+fn effective_average(samples: &[f64], bar: Option<f64>) -> f64 {
+    if samples.is_empty() {
+        return 0.0;
+    }
+    let Some(bar) = bar else {
+        return samples.iter().sum::<f64>() / samples.len() as f64;
+    };
+    let cap = (bar * SPEED_CAP_MULT).max(MIN_CREDIT_TPS);
+    let total: f64 = samples.iter().map(|&s| s.clamp(MIN_CREDIT_TPS, cap)).sum();
+    total / samples.len() as f64
+}
+
+/// Conservative credit estimate used to reserve before a credit-based request
+/// starts (contribution system, spec §10). Uses the caller's max_tokens when
+/// present (capped so a request cannot reserve an absurd hold), else a default
+/// estimate. Valuation is ~1 credit per completion token at the bar (see
+/// LedgerStore::credit_value); the reservation is reconciled against actual
+/// usage when the completion Stats frame arrives.
+fn estimate_request_credits(session: &Session) -> f64 {
+    match session.body.get("max_tokens").and_then(serde_json::Value::as_u64) {
+        Some(tokens) => tokens.clamp(1, CREDIT_ESTIMATE_MAX_TOKENS) as f64,
+        None => CREDIT_ESTIMATE_DEFAULT,
     }
 }
 
@@ -393,6 +758,143 @@ impl CacheStats {
     }
 }
 
+/// Per-worker time allocation: how much measured job time went into prefill
+/// (time-to-first-token) vs generation (seconds − ttft), fed by the Stats
+/// frames newer workers send. Only jobs with a usable ttft contribute
+/// (streaming jobs whose first content token arrived before completion);
+/// non-streaming jobs cannot be split and are left out rather than guessed.
+///
+/// Cache-read time is NOT measured separately here: the local backend
+/// protocol (OpenAI-style usage) reports cached-token COUNTS but no cache
+/// timing, so cached prefill stays part of TTFT. The cache is surfaced via
+/// `CacheStats` hit rate instead of a fabricated "cache time" slice.
+///
+/// The `relay_*` / `backend_secs` / `overhead_secs` fields add a second,
+/// relay-side view (Dec 19 2026): the full request time the relay measures
+/// end-to-end is reconciled against the backend job time the worker
+/// reports, so the dashboard can show how much of a request's time was
+/// actual model work versus allocation/connection/queue overhead. Both
+/// clocks are measured; see `record_lifecycle`.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct Timing {
+    /// Chat jobs with a usable ttft measurement.
+    pub jobs: u64,
+    /// Total seconds spent in prefill (sum of ttft_secs).
+    pub prefill_secs: f64,
+    /// Total seconds spent generating (sum of seconds − ttft_secs).
+    pub generation_secs: f64,
+    /// Completion tokens produced by the measured jobs (generation-throughput
+    /// numerator, so owner-level speeds are ratio-of-sums, not mean-of-ratios).
+    pub generation_tokens: u64,
+    /// Prompt tokens processed by the measured jobs (prefill-throughput
+    /// numerator; includes cached tokens, which are prefilled inside TTFT).
+    pub prefill_tokens: u64,
+    // --- Relay-side lifecycle reconciliation (observability, Dec 19 2026) ---
+    // The backend clocks above measure the worker's own job time (B). These
+    // fields measure the FULL relay-side request time (A): from the relay
+    // beginning to route the request until the response has been fully
+    // relayed back. Reconciled per completed job, A − B is the non-GPU
+    // overhead: queueing, server allocation, connection setup, transfer.
+    /// Chat jobs where BOTH clocks were measured and reconciled: the relay
+    /// observed the full request lifecycle AND the worker reported backend
+    /// job seconds via a Stats frame. Only cleanly completed jobs count;
+    /// failures, reaps, preempts, and jobs without Stats are left out.
+    pub relay_jobs: u64,
+    /// Total full relay-side request time across reconciled jobs (sum of A).
+    pub relay_secs: f64,
+    /// Total backend job time across the SAME reconciled jobs (sum of B =
+    /// prefill + generation as measured by the worker).
+    pub backend_secs: f64,
+    /// Total non-GPU overhead across the same jobs: per job, A − B, summed.
+    /// The time requests spend outside the backend: allocation, connection,
+    /// queueing, and response transfer.
+    pub overhead_secs: f64,
+}
+
+impl Timing {
+    fn record(&mut self, ttft: f64, generation_secs: f64, prompt: Option<u64>, completion: u64) {
+        if !ttft.is_finite() || ttft <= 0.0 || !generation_secs.is_finite() || generation_secs < 0.0 {
+            return;
+        }
+        self.jobs += 1;
+        self.prefill_secs += ttft;
+        self.generation_secs += generation_secs;
+        self.generation_tokens += completion;
+        self.prefill_tokens += prompt.unwrap_or(0);
+    }
+
+    /// Reconcile one completed job (observability only): A = the relay-side
+    /// full request time, B = the worker-reported backend job time. The
+    /// difference is non-GPU overhead (queue + allocation + connection +
+    /// transfer). Both clocks are actually measured — nothing is estimated.
+    /// Samples are dropped when either clock is unusable or when B outlasts
+    /// A: the backend job is contained by the request that carried it, so a
+    /// negative overhead would mean a broken measurement, not free work.
+    fn record_lifecycle(&mut self, relay_secs: f64, backend_secs: f64) {
+        if !relay_secs.is_finite() || relay_secs <= 0.0
+            || !backend_secs.is_finite() || backend_secs < 0.0 {
+            return;
+        }
+        let overhead = relay_secs - backend_secs;
+        if overhead < 0.0 {
+            return;
+        }
+        self.relay_jobs += 1;
+        self.relay_secs += relay_secs;
+        self.backend_secs += backend_secs;
+        self.overhead_secs += overhead;
+    }
+}
+
+/// JSON view of one worker's time allocation. Percentages and speeds are
+/// null until there is measured job time (no usable ttft samples yet) —
+/// never NaN, never a guess. The lifecycle block (relay vs backend vs
+/// overhead) is likewise null until jobs are reconciled.
+fn timing_json(timing: &Timing) -> serde_json::Value {
+    let total = timing.prefill_secs + timing.generation_secs;
+    let fraction_of = |whole: f64, part: f64| if whole > 0.0 && part.is_finite() {
+        serde_json::json!(part / whole)
+    } else {
+        serde_json::Value::Null
+    };
+    let fraction = |part: f64| fraction_of(total, part);
+    let throughput = |tokens: u64, secs: f64| if tokens > 0 && secs > 0.0 && secs.is_finite() {
+        serde_json::json!(tokens as f64 / secs)
+    } else {
+        serde_json::Value::Null
+    };
+    let average = |sum: f64, count: u64| if count > 0 && sum.is_finite() {
+        serde_json::json!(sum / count as f64)
+    } else {
+        serde_json::Value::Null
+    };
+    serde_json::json!({
+        "jobs": timing.jobs,
+        "prefill_secs": timing.prefill_secs,
+        "generation_secs": timing.generation_secs,
+        "prefill_tokens": timing.prefill_tokens,
+        "generation_tokens": timing.generation_tokens,
+        "prefill_pct": fraction(timing.prefill_secs),
+        "generation_pct": fraction(timing.generation_secs),
+        "prefill_tok_s": throughput(timing.prefill_tokens, timing.prefill_secs),
+        "generation_tok_s": throughput(timing.generation_tokens, timing.generation_secs),
+        // Lifecycle reconciliation (Dec 19 2026): the full relay-side request
+        // time (A) vs the worker-reported backend time (B) over the same
+        // completed jobs. work = B (prefill + generation on the backend),
+        // overhead = A − B (queue + allocation + connection + transfer).
+        // Nulls until jobs are reconciled — never a guess.
+        "relay_jobs": timing.relay_jobs,
+        "relay_secs": timing.relay_secs,
+        "backend_secs": timing.backend_secs,
+        "overhead_secs": timing.overhead_secs,
+        "work_pct": fraction_of(timing.relay_secs, timing.backend_secs),
+        "overhead_pct": fraction_of(timing.relay_secs, timing.overhead_secs),
+        "avg_relay_secs": average(timing.relay_secs, timing.relay_jobs),
+        "avg_backend_secs": average(timing.backend_secs, timing.relay_jobs),
+        "avg_overhead_secs": average(timing.overhead_secs, timing.relay_jobs),
+    })
+}
+
 #[derive(Clone, Debug)]
 pub struct Activity {
     pub timestamp: f64,
@@ -433,6 +935,21 @@ struct Core {
     turn: u64,
     counters: Counters,
     activity: VecDeque<Activity>,
+    /// Per-caller live allocation bookkeeping (contribution system). Aggregates
+    /// ALL of a member's connections: opening more connections never raises
+    /// entitlement (spec). Entries are removed when a caller's load returns to
+    /// zero.
+    caller_load: HashMap<String, CallerLoad>,
+    /// worker_id -> (owner, name, counting) for the availability ticker:
+    /// tracks which workers currently hold an open availability segment so
+    /// transitions (connect/pause/suspend/disconnect) can be applied exactly
+    /// once, including workers that vanish between ticks.
+    avail_counting: HashMap<String, (String, String, bool)>,
+    /// Query-signature failure tracker (comms capture, Dec 22 2026): the
+    /// same logical query failing on multiple workers/attempts becomes a
+    /// critical failure for admin payloads (critical_payload). Cheap map
+    /// work — safe under the core lock.
+    failures: Mutex<comms::FailureTracker>,
 }
 
 fn epoch() -> f64 {
@@ -457,20 +974,62 @@ pub struct RelayCore {
     pub cooldown_minutes: AtomicU64,
     usage: Arc<UsageStore>,
     ledger: Arc<LedgerStore>,
+    /// Permanent earned-credit exchange ledger (contribution system):
+    /// matched provider/requester entries for every actual exchange, with
+    /// credit reservations. Balances never expire. Kept SEPARATE from the
+    /// legacy permanent-credit ledger.
+    pub exchange: Arc<ExchangeStore>,
+    /// Rolling-window availability scores: verified throughput x eligible
+    /// time. This IS the Capacity Allowance measure: permission to use
+    /// compute capacity, proportional to contribution potential. Never
+    /// converted to spendable credits.
+    pub availability: Arc<AvailabilityStore>,
+    /// Abuse-pattern monitoring (reciprocal traffic, disposable accounts,
+    /// replays, self-service). Visibility only — not enforcement.
+    pub abuse: Arc<AbuseMonitor>,
+    /// Earned-credit bump cooldown per worker in milliseconds (initialised
+    /// from PREEMPT_COOLDOWN_SECS). Guards §5.2 #4.
+    preempt_cooldown_ms: AtomicU64,
+    /// Sender for comms capture entries (Dec 22 2026): exactly one
+    /// comms::CommsEntry per chat lease attempt, emitted in drop_lease.
+    /// The consumer (relayd's drain task) holds the receiver; send errors
+    /// are ignored — when nobody listens, capture is off.
+    comms_tx: mpsc::UnboundedSender<comms::CommsEntry>,
+    /// How many failovers one chat request may burn (RELAY_FAILOVER_ATTEMPTS,
+    /// default 2) before the original error is delivered to the caller.
+    failover_attempts: u32,
+    /// Suspension rounds without recovery before a worker is auto-paused
+    /// (RELAY_AUTO_PAUSE_SUSPENSIONS, default 3, 0 disables).
+    auto_pause_suspensions: u32,
     changed: Notify,
 }
 
 impl RelayCore {
-    pub fn new(usage: Arc<UsageStore>, ledger: Arc<LedgerStore>) -> Arc<Self> {
+    /// `comms_tx` feeds the comms capture log (chat lease attempts); a
+    /// dropped receiver disables capture silently. `failover_attempts` is
+    /// the per-request failover budget (RELAY_FAILOVER_ATTEMPTS, default 2).
+    pub fn new(usage: Arc<UsageStore>, ledger: Arc<LedgerStore>,
+               exchange: Arc<ExchangeStore>, availability: Arc<AvailabilityStore>,
+               abuse: Arc<AbuseMonitor>,
+               comms_tx: mpsc::UnboundedSender<comms::CommsEntry>,
+               failover_attempts: u32) -> Arc<Self> {
         let core = Arc::new(Self {
             inner: Mutex::new(Core::default()),
             waiting: AtomicUsize::new(0),
             cooldown_minutes: AtomicU64::new(crate::protocol::DEFAULT_COOLDOWN_MINUTES),
             usage,
             ledger,
+            exchange,
+            availability,
+            abuse,
+            preempt_cooldown_ms: AtomicU64::new(preempt_cooldown_ms()),
+            comms_tx,
+            failover_attempts,
+            auto_pause_suspensions: auto_pause_suspensions(),
             changed: Notify::new(),
         });
         tokio::spawn(core.clone().reap_task());
+        tokio::spawn(core.clone().availability_task());
         core
     }
 
@@ -510,6 +1069,21 @@ impl RelayCore {
                 "worker {} ({}) suspended as bad after {strikes} consecutive failures ({reason}); \
                  out of routing for {span}s (suspension #{rung}, backoff ladder resets on recovery)",
                 worker.name, worker.id);
+            // Auto-quarantine (Dec 22 2026, Doug): a worker that has cycled
+            // through `auto_pause_suspensions` suspension ROUNDS without a
+            // single success is deterministically broken (dead backend,
+            // wedged engine). The backoff ladder alone re-admits it forever
+            // at the 1h cap — aaron-pc burned jobs all day that way. Pause
+            // it exactly like a manual dashboard pause: out of routing until
+            // a human un-pauses (toggle also clears strikes/ladder).
+            let auto_pause = self.auto_pause_suspensions;
+            if !still_suspended && auto_pause > 0 && rung >= auto_pause {
+                worker.paused.store(true, Ordering::Relaxed);
+                tracing::warn!(
+                    "worker {} ({}) AUTO-PAUSED after {rung} suspension rounds without recovery; \
+                     out of routing until un-paused on the dashboard",
+                    worker.name, worker.id);
+            }
         }
         self.changed.notify_waiters();
     }
@@ -535,7 +1109,9 @@ impl RelayCore {
 
     /// Drop leases whose worker has not reported anything for LEASE_REAP,
     /// freeing the slot and failing the still-waiting client, so a wedged
-    /// job cannot pin a worker's slot forever.
+    /// job cannot pin a worker's slot forever. Dec 22 2026: a reaped CHAT
+    /// lease that is still failover-eligible (nothing delivered, budget
+    /// left) is seamlessly reissued on another worker instead.
     async fn reap_task(self: Arc<Self>) {
         let mut tick = tokio::time::interval(Duration::from_secs(15));
         loop {
@@ -548,11 +1124,239 @@ impl RelayCore {
                     .collect()
             };
             for lease in doomed {
-                self.abandon(&lease);
-                let _ = lease.session.tx.try_send(Downstream::Failed(RelayError::new(
-                    504, "timeout", "The worker did not respond in time.")));
+                if self.failover_eligible(&lease) {
+                    // Nothing has reached this client in 315s; the reaper
+                    // still strikes the worker (a wedged machine must not
+                    // keep serving) but the caller gets a fresh attempt.
+                    let worker = {
+                        let core = self.lock();
+                        core.workers.get(&lease.worker).cloned()
+                    };
+                    if let Some(worker) = &worker {
+                        self.note_hang_failure(&lease, worker, "timeout");
+                        self.note_failure(worker, "relay_reaped");
+                    }
+                    self.set_outcome(&lease, "reaped");
+                    self.failover(&lease, "timeout", "The worker did not respond in time.").await;
+                } else {
+                    self.abandon(&lease);
+                    let _ = lease.session.tx.try_send(Downstream::Failed(RelayError::new(
+                        504, "timeout", "The worker did not respond in time.")));
+                }
             }
         }
+    }
+
+    /// Fold worker eligibility + verified throughput into the rolling
+    /// availability score on a fixed tick (contribution system, spec §3).
+    ///
+    /// A worker accrues score only while it is ELIGIBLE: connected, not paused
+    /// (private use), and not suspended (repeatedly refusing/failing requests).
+    /// Offline, paused, and suspended time earns nothing. Each interval is
+    /// scored with the throughput applicable at that time — a new benchmark
+    /// never rewrites older segments (no retroactive re-benchmarking). New
+    /// members begin earning immediately after verification; there is no
+    /// minimum history. Availability earns the basic share during competition
+    /// and is NEVER converted into spendable credits.
+    async fn availability_task(self: Arc<Self>) {
+        let mut tick = tokio::time::interval(AVAIL_TICK);
+        tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+        loop {
+            tick.tick().await;
+            // Compute the begin/end/rebase transitions under the core lock, then
+            // apply them to the availability store outside it (the store has its
+            // own mutex; we never hold both at once).
+            let actions: Vec<(String, String, f64, AvailTick)> = {
+                let mut core = self.lock();
+                let bar = self.ledger.bar();
+                let now_epoch = epoch() as u64;
+                let mut actions = Vec::new();
+                // Workers that vanished since the last tick: close their open
+                // segments so offline time stops counting immediately.
+                let gone: Vec<(String, String)> = core.avail_counting.iter()
+                    .filter(|(id, _)| !core.workers.contains_key(*id))
+                    .map(|(_, (owner, name, _))| (owner.clone(), name.clone()))
+                    .collect();
+                for (owner, name) in gone {
+                    actions.push((owner, name, 0.0, AvailTick::End));
+                }
+                let live_ids: std::collections::HashSet<String> =
+                    core.workers.keys().cloned().collect();
+                core.avail_counting.retain(|id, _| live_ids.contains(id));
+                // Snapshot worker identity/eligibility first: iterating
+                // core.workers while mutating core.avail_counting conflicts
+                // through the MutexGuard deref.
+                let snapshot: Vec<(String, Arc<WorkerState>)> = core.workers.iter()
+                    .map(|(id, w)| (id.clone(), w.clone()))
+                    .collect();
+                for (id, w) in snapshot {
+                    let eligible = !w.closing.load(Ordering::Relaxed)
+                        && !w.paused.load(Ordering::Relaxed)
+                        && w.suspended_until.load(Ordering::Relaxed) <= now_epoch;
+                    let entry = core.avail_counting
+                        .entry(id.clone())
+                        .or_insert_with(|| (w.owner.clone(), w.name.clone(), false));
+                    entry.0 = w.owner.clone();
+                    entry.1 = w.name.clone();
+                    let counting = entry.2;
+                    let tps = w.effective_tps(bar);
+                    if eligible && !counting {
+                        entry.2 = true;
+                        actions.push((w.owner.clone(), w.name.clone(), tps, AvailTick::Begin));
+                    } else if !eligible && counting {
+                        entry.2 = false;
+                        actions.push((w.owner.clone(), w.name.clone(), 0.0, AvailTick::End));
+                    } else if eligible && counting {
+                        actions.push((w.owner.clone(), w.name.clone(), tps, AvailTick::Rebase));
+                    }
+                }
+                actions
+            };
+            let now = epoch();
+            for (owner, name, tps, action) in actions {
+                match action {
+                    AvailTick::Begin => self.availability.begin(&owner, &name, tps, now),
+                    AvailTick::End => self.availability.end(&owner, &name, now),
+                    AvailTick::Rebase => self.availability.tick(&owner, &name, tps, now),
+                }
+            }
+        }
+    }
+
+    /// True when `owner` has at least one connected (non-closing) worker. Used
+    /// by the contribution gate: an owner with their own capacity online is
+    /// always exempt from contribution-based access controls.
+    pub fn has_connected_worker(&self, owner: &str) -> bool {
+        let core = self.lock();
+        core.workers.values()
+            .any(|w| w.owner == owner && !w.closing.load(Ordering::Relaxed))
+    }
+
+    /// Single canonical "Earned Credits" number for `owner` (design D5):
+    /// exchange balance + contribution-ledger spendable. Both stores remain
+    /// the source of truth underneath — no migration; their SUM is the one
+    /// user-facing number that the access gate, scheduler classification,
+    /// dashboard JSON, and spend checks all key off.
+    pub fn earned_credits(&self, owner: &str) -> f64 {
+        self.exchange.balance(owner)
+            + self.ledger.owner(owner).map(|o| o.spendable()).unwrap_or(0.0)
+    }
+
+    /// Live network-capacity snapshot for the dashboard (spec: "the number of
+    /// tokens available and the number of workers available at the current
+    /// time, based on the current network usage"). Throughput uses each
+    /// unpaused worker's measured chat speed × free slots; workers with no
+    /// measured chat job contribute 0 (the benchmark probe is not used).
+    /// Paused and closing workers are excluded from availability but still
+    /// counted as online.
+    pub fn capacity(&self) -> CapacityInfo {
+        let core = self.lock();
+        let mut info = CapacityInfo::default();
+        let mut slot_tok_s_total = 0.0;
+        for w in core.workers.values() {
+            if w.closing.load(Ordering::Relaxed) {
+                continue;
+            }
+            info.workers_online += 1;
+            if w.paused.load(Ordering::Relaxed) {
+                continue;
+            }
+            let slots = w.slots as usize;
+            let busy = w.job_count.load(Ordering::Relaxed).min(slots);
+            info.total_slots += slots;
+            info.busy_slots += busy;
+            let free = slots - busy;
+            if free > 0 {
+                info.workers_available += 1;
+            }
+            info.available_slots += free;
+            let tps = w.measured_tok_s().unwrap_or(0.0);
+            info.total_tok_s += tps;
+            info.available_tok_s += tps * free as f64;
+            slot_tok_s_total += tps * slots as f64;
+        }
+        // Idle shares (dashboard "network available right now"): throughput
+        // weighted by slots so a 2-slot worker counts its full capacity.
+        info.idle_tok_s_pct = if slot_tok_s_total > 0.0 {
+            (info.available_tok_s / slot_tok_s_total * 100.0).clamp(0.0, 100.0)
+        } else {
+            0.0
+        };
+        info.idle_slots_pct = if info.total_slots > 0 {
+            (info.available_slots as f64 / info.total_slots as f64 * 100.0).clamp(0.0, 100.0)
+        } else {
+            0.0
+        };
+        info
+    }
+
+    /// Members currently holding at least one active lease — the set of
+    /// requesters the scheduler's contention math competes against. Empty
+    /// when nobody is requesting right now (the dashboard's Open Network
+    /// Capacity "right now" estimate keys off this: a sole requester can
+    /// use all idle capacity).
+    pub fn active_requesters(&self) -> Vec<String> {
+        let core = self.lock();
+        core.caller_load.iter()
+            .filter(|(_, load)| load.active > 0)
+            .map(|(member, _)| member.clone())
+            .collect()
+    }
+
+    /// Contribution overview for the dashboard (admin view): per-owner
+    /// availability score (the Capacity Allowance measure), online status,
+    /// PERMANENT earned-credit balance, and the abuse-monitor summary.
+    /// Matches the frontend contract exactly.
+    pub fn contribution_overview(&self) -> serde_json::Value {
+        use serde_json::json;
+        // Union of owners known to any contribution system.
+        let mut owners: std::collections::BTreeSet<String> = std::collections::BTreeSet::new();
+        {
+            let core = self.lock();
+            for owner in core.caller_load.keys() {
+                owners.insert(owner.clone());
+            }
+        }
+        for owner in self.availability.scores().keys() {
+            owners.insert(owner.clone());
+        }
+        for owner in self.exchange.participants() {
+            owners.insert(owner.clone());
+        }
+        for owner in self.ledger.owner_names() {
+            owners.insert(owner.clone());
+        }
+        let now = epoch();
+        let mut owner_rows = Vec::new();
+        for owner in &owners {
+            let exchange_balance = self.exchange.balance_at(owner, now);
+            let contribution_spendable = self.ledger.owner(owner)
+                .map(|o| o.spendable()).unwrap_or(0.0);
+            let reserved = self.exchange.outstanding_reserved(owner);
+            owner_rows.push(json!({
+                "owner": owner,
+                "availability_score": self.availability.score_at(owner, now),
+                "uptime_pct": self.availability.uptime_at(owner, now).pct,
+                "online": self.availability.is_online_at(owner, now),
+                // Single canonical Earned Credits number (design D5) with an
+                // audit breakdown; replaces the separate exchange-balance and
+                // legacy-spendable columns (design §6.1).
+                "earned_credits": self.earned_credits(owner),
+                "earned_breakdown": {
+                    "exchange": exchange_balance,
+                    "contribution": contribution_spendable,
+                },
+                "supplied_total": self.exchange.supplied_total(owner),
+                "consumed_total": self.exchange.consumed_total(owner),
+                "reserved": reserved,
+            }));
+        }
+        let abuse = self.abuse.summary_json();
+        json!({
+            "window_secs": self.availability.window_secs() as u64,
+            "owners": owner_rows,
+            "abuse": abuse,
+        })
     }
 
     pub fn attach(&self, mut worker: WorkerState) -> Result<Arc<WorkerState>, RelayError> {
@@ -578,6 +1382,9 @@ impl RelayCore {
                 worker.paused.store(existing.paused.load(Ordering::Relaxed), Ordering::Relaxed);
                 worker.last_client.store(existing.last_client.load(Ordering::Relaxed), Ordering::Relaxed);
                 worker.generation.store(existing.generation.load(Ordering::Relaxed) + 1, Ordering::Relaxed);
+                // Cumulative hang failures are a lifetime total: a flapping
+                // reconnect must not launder them either.
+                worker.hang_failures.store(existing.hang_failures.load(Ordering::Relaxed), Ordering::Relaxed);
                 tracing::warn!(
                     "reconnecting worker {} (owner {}) inherits {} failure strikes / suspension until {} (pause + last-request state kept)",
                     worker.name, worker.owner,
@@ -606,13 +1413,37 @@ impl RelayCore {
         core.next_client
     }
 
-    fn lease_locked(&self, session: Arc<Session>, worker: &Arc<WorkerState>, core: &mut Core) -> Arc<Lease> {
+    fn lease_locked(&self, session: Arc<Session>, worker: &Arc<WorkerState>,
+                    allocation: Allocation, reservation: Option<String>,
+                    core: &mut Core) -> Arc<Lease> {
         core.turn += 1;
         worker.last_assigned.store(core.turn, Ordering::Relaxed);
         worker.last_request.store(epoch() as u64, Ordering::Relaxed);
-        let lease = Arc::new(Lease::new(session, worker.id.clone()));
+        // Set allocation/reservation BEFORE wrapping in Arc (immutable there).
+        let mut lease = Lease::new(session.clone(), worker.id.clone());
+        lease.allocation = allocation;
+        // Comms capture: this lease's attempt ordinal (1 = first attempt)
+        // and the worker's display name, both read in drop_lease when the
+        // entry is emitted (the worker may be gone by then).
+        lease.attempt = session.attempts.load(Ordering::Relaxed).saturating_add(1);
+        lease.worker_name = worker.name.clone();
+        if reservation.is_some() {
+            *lease.reservation.get_mut().unwrap_or_else(|e| e.into_inner()) = reservation;
+        }
+        let lease = Arc::new(lease);
         core.jobs.insert(lease.id.clone(), lease.clone());
         worker.job_count.fetch_add(1, Ordering::Relaxed);
+        // Caller bookkeeping (contribution system): aggregate by caller so
+        // additional connections never raise entitlement.
+        if let Some(caller) = lease.session.caller.clone() {
+            let load = core.caller_load.entry(caller).or_default();
+            load.active += 1;
+            match allocation {
+                Allocation::Avail => load.avail += 1,
+                Allocation::Credit => load.credit += 1,
+                _ => {}
+            }
+        }
         if let Some(key) = lease.session.cache_key.clone() {
             let number = self.client_number_locked(&key, core);
             worker.last_client.store(number, Ordering::Relaxed);
@@ -626,42 +1457,202 @@ impl RelayCore {
             if let Some(worker) = core.workers.get(&lease.worker) {
                 worker.job_count.fetch_sub(1, Ordering::Relaxed);
             }
+            // Caller bookkeeping + reservation release (contribution system).
+            if let Some(caller) = lease.session.caller.clone() {
+                if let Some(load) = core.caller_load.get_mut(&caller) {
+                    load.active = load.active.saturating_sub(1);
+                    match lease.allocation {
+                        Allocation::Avail => load.avail = load.avail.saturating_sub(1),
+                        Allocation::Credit => load.credit = load.credit.saturating_sub(1),
+                        _ => {}
+                    }
+                    if load.active == 0 && load.avail == 0 && load.credit == 0 {
+                        core.caller_load.remove(&caller);
+                    }
+                }
+            }
+            // A credit reservation that never reached completion stats is
+            // released here, so a hold can never leak (spec: reconcile).
+            if lease.allocation == Allocation::Credit {
+                let rid = lease.reservation.lock().unwrap_or_else(|e| e.into_inner()).take();
+                if let Some(rid) = rid {
+                    self.exchange.release(&rid);
+                }
+            }
+            // Comms capture (Dec 22 2026): exactly one entry per CHAT lease
+            // attempt, emitted where the lease actually dies. The request
+            // excerpt was precomputed in Session::new (bounded walk, done
+            // before any lock); only the reply excerpt is assembled here —
+            // capped at 8 KiB of already-accumulated bytes, a lossy-UTF-8
+            // walk under the core lock that stays bounded by construction.
+            if lease.session.kind == JobKind::Chat {
+                let client = lease.session.cache_key.as_deref()
+                    .map(|key| self.client_number_locked(key, core));
+                let reply = if lease.accumulated_too_big.load(Ordering::Relaxed) {
+                    "…[reply too large]".to_string()
+                } else {
+                    let bytes = lease.accumulated.lock().unwrap_or_else(|e| e.into_inner());
+                    let capped: Vec<u8> = bytes.iter().copied().take(8192).collect();
+                    String::from_utf8_lossy(&capped).into_owned()
+                };
+                let outcome = lease.outcome.lock().unwrap_or_else(|e| e.into_inner())
+                    .clone().unwrap_or_else(|| "abandoned".to_string());
+                let _ = self.comms_tx.send(comms::CommsEntry {
+                    ts: epoch(),
+                    lease: lease.id.clone(),
+                    worker: lease.worker_name.clone(),
+                    worker_id: lease.worker.clone(),
+                    client,
+                    caller: lease.session.caller.clone(),
+                    model: lease.session.model.clone(),
+                    attempt: lease.attempt,
+                    request: lease.session.request_text.clone(),
+                    outcome,
+                    reply,
+                    ms: lease.started.elapsed().as_millis() as u64,
+                });
+            }
             self.changed.notify_waiters();
         }
     }
 
-    pub fn close_worker(&self, worker: &Arc<WorkerState>) {
-        worker.closing.store(true, Ordering::Relaxed);
-        let mut core = self.lock();
-        core.workers.remove(&worker.id);
-        core.probing_models.remove(&worker.id);
-        core.probing.retain(|_, (wid, _)| wid != &worker.id);
-        let doomed: Vec<Arc<Lease>> = core.jobs.values()
-            .filter(|lease| lease.worker == worker.id)
-            .cloned()
-            .collect();
-        for lease in doomed {
-            self.drop_lease(&lease, &mut core);
-            lease.abandoned.store(true, Ordering::Relaxed);
-            let _ = lease.session.tx.try_send(Downstream::Failed(RelayError::new(
-                502, "worker_disconnected", "The worker disconnected.")));
+    /// Remove the worker and resolve every in-flight lease on it. Dec 22
+    /// 2026: chat leases that are still failover-eligible (nothing delivered
+    /// Close a live worker connection by id: removes it from routing and
+    /// terminates its WebSocket (the per-connection loop watches `closing`).
+    /// Returns true when the id was connected. This is the same path the
+    /// failover/reaper machinery uses to drop a wedged worker.
+    pub fn close_worker_by_id(self: &Arc<Self>, worker_id: &str) -> bool {
+        let worker = {
+            let core = self.lock();
+            core.workers.get(worker_id).cloned()
+        };
+        match worker {
+            Some(worker) => {
+                self.close_worker(&worker);
+                true
+            }
+            None => false,
+        }
+    }
+
+    /// Removes a worker: every in-flight lease eligible for failover
+    /// (not yet started to the client, budget left, not already being failed
+    /// over) is seamlessly reissued on another worker; everything else keeps
+    /// the current 502 worker_disconnected.
+    pub fn close_worker(self: &Arc<Self>, worker: &Arc<WorkerState>) {
+        for lease in self.close_worker_sync(worker) {
+            // close_worker is sync: the async failover runs detached. The
+            // lease is already dropped, so its wait_release returns
+            // immediately and the reissue proceeds on a fresh worker.
+            let core = self.clone();
+            tokio::spawn(async move {
+                core.failover(&lease, "worker_disconnected", "The worker disconnected.").await;
+            });
         }
         self.changed.notify_waiters();
     }
 
+    /// The synchronous part of [`RelayCore::close_worker`]: removes the
+    /// worker, does hang bookkeeping, drops every lease on it, and fails
+    /// every session that is NOT being failed over. Returns the
+    /// failover-eligible leases (already dropped, outcome set) whose
+    /// sessions should be reissued by the caller — either detached
+    /// (close_worker) or awaited (failover/cancel_for_preempt timeout
+    /// paths, which only hold `&self`).
+    fn close_worker_sync(&self, worker: &Arc<WorkerState>) -> Vec<Arc<Lease>> {
+        worker.closing.store(true, Ordering::Relaxed);
+        let doomed: Vec<Arc<Lease>> = {
+            let mut core = self.lock();
+            core.workers.remove(&worker.id);
+            core.probing_models.remove(&worker.id);
+            core.probing.retain(|_, (wid, _)| wid != &worker.id);
+            core.jobs.values()
+                .filter(|lease| lease.worker == worker.id)
+                .cloned()
+                .collect()
+        };
+        let mut reissue: Vec<Arc<Lease>> = Vec::new();
+        for lease in doomed {
+            let already_failing_over = lease.failovering.load(Ordering::Relaxed);
+            if !already_failing_over && lease.session.kind == JobKind::Chat {
+                // Hang-failure bookkeeping for the dead attempt. The worker
+                // is already off the registry, so its Arc comes from the
+                // parameter — do NOT hold the core lock here.
+                self.note_hang_failure(&lease, worker, "worker_disconnected");
+            }
+            let eligible = !already_failing_over && self.failover_eligible(&lease);
+            {
+                let mut core = self.lock();
+                if eligible {
+                    self.set_outcome(&lease, "worker_disconnected");
+                }
+                self.drop_lease(&lease, &mut core);
+            }
+            if eligible {
+                reissue.push(lease);
+            } else if !already_failing_over {
+                lease.abandoned.store(true, Ordering::Relaxed);
+                let _ = lease.session.tx.try_send(Downstream::Failed(RelayError::new(
+                    502, "worker_disconnected", "The worker disconnected.")));
+            }
+            // already_failing_over && !eligible: an in-flight failover owns
+            // this session — it continues its own reissue after the worker
+            // teardown; nothing else may fail it here.
+        }
+        reissue
+    }
+
     pub fn record_stats(&self, lease: &Arc<Lease>, tokens: u64, seconds: f64,
-                        prompt: Option<u64>, cached: Option<u64>) {
+                        prompt: Option<u64>, cached: Option<u64>, ttft: Option<f64>) {
+        // Stash the backend job time for relay-side lifecycle reconciliation
+        // (recorded when the lease completes cleanly — see record_lifecycle).
+        // Stored unconditionally; sanity is enforced at reconciliation time.
+        *lease.backend_secs.lock().unwrap_or_else(|e| e.into_inner()) = Some(seconds);
+        // Core level: the canonical effective speed for this call, computed
+        // ONCE from the per-call core elements (tokens / FULL backend work
+        // time = prefill + cache + inference). Every consumer downstream —
+        // the worker-table samples, the credit ledger, the exchange
+        // valuation — draws from this single measurement, so the network bar
+        // and each job's s_eff are built from the same elements and are
+        // apples-to-apples by construction (Doug, Dec 19). The SAME `seconds`
+        // value is what record_lifecycle reconciles against relay-side time,
+        // so pricing speed and timing observability share one core
+        // measurement by construction.
+        let core_speed = effective_speed(tokens, seconds);
         if tokens > 0 && seconds.is_finite() && seconds > 0.0 && seconds <= JOB.as_secs_f64() {
             let worker = {
                 let core = self.lock();
                 core.workers.get(&lease.worker).cloned()
             };
             if let Some(worker) = worker {
-                let value = tokens as f64 / seconds;
-                worker.record(lease.kind, value);
-                if lease.kind == JobKind::Benchmark && value.is_finite() && value > 0.0 && value <= MAX_SPEED {
+                worker.record(lease.kind, core_speed);
+                if lease.kind == JobKind::Benchmark && core_speed.is_finite() && core_speed > 0.0 && core_speed <= MAX_SPEED {
                     let mut core = self.lock();
                     core.counters.benchmarks += 1;
+                }
+            }
+        }
+        // Prefill-speed sample (chat jobs only): prompt tokens processed per
+        // second of time-to-first-token. Only newer workers report ttft;
+        // old workers simply never fill this deque.
+        if lease.kind == JobKind::Chat {
+            if let (Some(prompt), Some(ttft)) = (prompt, ttft) {
+                if prompt > 0 && ttft.is_finite() && ttft > 0.0 && ttft < seconds {
+                    if let Some(worker) = {
+                        let core = self.lock();
+                        core.workers.get(&lease.worker).cloned()
+                    } {
+                        worker.record_prefill(prompt as f64 / ttft);
+                        // Time-allocation totals (owner dashboard, Dec 19
+                        // 2026): the same ttft splits this job's wall clock
+                        // into prefill (ttft) and generation (seconds − ttft).
+                        // Guarded by the job budget like the speed samples so
+                        // a wedged worker cannot poison the split.
+                        if seconds.is_finite() && seconds <= JOB.as_secs_f64() {
+                            worker.record_timing(ttft, seconds - ttft, Some(prompt), tokens);
+                        }
+                    }
                 }
             }
         }
@@ -685,16 +1676,132 @@ impl RelayCore {
                 }
             }
         }
+        // Multi-model normalization (Dec 20 2026): all accounting is
+        // denominated in baseline-model-equivalent units. The ratio for this
+        // job's requested model is computed ONCE, BEFORE this job's own model
+        // stats land, so a job never normalizes against itself (same "score
+        // against the bar before it lands" rule as credits). Both pricing
+        // paths below — the contribution ledger and the exchange valuation —
+        // use this same ratio, so they price work identically. Worker speed/
+        // timing samples above stay on RAW measured speeds: normalization is
+        // an accounting concept only.
+        let chat_accounting = lease.kind == JobKind::Chat && tokens > 0
+            && seconds.is_finite() && seconds > 0.0;
+        let norm_ratio = if chat_accounting {
+            self.ledger.normalization_ratio(&lease.session.model)
+        } else {
+            1.0
+        };
         // Contribution ledger: chat jobs earn speed-weighted credits for the
         // worker's owner (Doug's exchange-system design, Dec 15 2026).
-        if lease.kind == JobKind::Chat && tokens > 0 && seconds.is_finite() && seconds > 0.0 {
+        if chat_accounting {
+            let s_adj = core_speed * norm_ratio;
             if let Some(owner) = {
                 let core = self.lock();
                 core.workers.get(&lease.worker).map(|w| w.owner.clone())
             } {
-                let speed = tokens as f64 / seconds;
-                self.ledger.record_job(&owner, tokens, seconds, speed);
+                self.ledger.record_job(&owner, tokens, seconds, s_adj, ttft);
             }
+            // Per-model RAW stats (tokens/seconds/jobs) land AFTER the ratio
+            // was computed: this job's own speed must not move the average it
+            // is normalized against.
+            self.ledger.record_model_stats(&lease.session.model, tokens, seconds);
+        }
+        // Consumption tracking (Doug, Dec 16): record what the CALLER used,
+        // split by whether the job ran on the caller's OWN worker or on
+        // someone else's. The other-server bucket feeds the surplus
+        // dual-bound demand cap; the own-server bucket is display-only and
+        // is never restricted — your own machines are always yours to use.
+        if lease.kind == JobKind::Chat && tokens > 0 {
+            if let Some(caller) = lease.session.caller.as_deref() {
+                let serving_owner = {
+                    let core = self.lock();
+                    core.workers.get(&lease.worker).map(|w| w.owner.clone())
+                };
+                if let Some(serving_owner) = serving_owner {
+                    if serving_owner == caller {
+                        self.ledger.record_own_consumption(caller, tokens);
+                    } else {
+                        self.ledger.record_consumption(caller, tokens);
+                    }
+                }
+            }
+        }
+        // Exchange ledger (contribution system, spec §4-§6): settle any credit
+        // reservation held for this request, then record the actual exchange as
+        // a matched provider/requester pair. Valuation reuses the same
+        // bar-based pricing as the legacy ledger (credit_value), so exchange
+        // credits and legacy credits price work identically. Self-service
+        // (provider == requester) earns no net reward and is surfaced to the
+        // abuse monitor instead. Dedupe by lease id makes a re-delivered Stats
+        // frame (or replay) harmless — restart safety (spec test #14).
+        if chat_accounting {
+            if lease.allocation == Allocation::Credit {
+                let rid = lease.reservation.lock().unwrap_or_else(|e| e.into_inner()).take();
+                if let Some(rid) = rid {
+                    // Settlement releases the hold; the exchange entry below is
+                    // the actual deduction (no double-charge, spec §10).
+                    self.exchange.settle(&rid);
+                }
+            }
+            if let Some(caller) = lease.session.caller.as_deref() {
+                let serving_owner = {
+                    let core = self.lock();
+                    core.workers.get(&lease.worker).map(|w| w.owner.clone())
+                };
+                if let Some(serving_owner) = serving_owner {
+                    // Same canonical measurement AND the same normalization
+                    // ratio as the contribution ledger above: exchange credits
+                    // price work identically to ledger credits (spec §4).
+                    let credits = self.ledger.credit_value(tokens, core_speed * norm_ratio);
+                    let ts = epoch();
+                    let outcome = self.exchange.record_exchange(
+                        &serving_owner, caller, credits, &lease.id);
+                    match outcome {
+                        crate::exchange::RecordOutcome::Recorded => {
+                            self.abuse.note_exchange(&serving_owner, caller, credits, ts);
+                        }
+                        crate::exchange::RecordOutcome::Duplicate => {
+                            self.abuse.note_duplicate(&lease.id, ts);
+                        }
+                        crate::exchange::RecordOutcome::SelfService => {
+                            self.abuse.note_self_service(caller, credits, ts);
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    /// Relay-side lifecycle reconciliation (observability only, Doug Dec 19
+    /// 2026): on a cleanly completed chat job, compare the FULL relay-side
+    /// request time — from the relay beginning to route the request until
+    /// the response has been fully relayed back — against the backend job
+    /// time the worker reported. The difference is non-GPU overhead:
+    /// queueing, server allocation, connection setup, and response transfer.
+    /// Both clocks are measured, never estimated; jobs whose worker never
+    /// sent a Stats frame (no backend time to reconcile against) are left
+    /// out rather than guessed.
+    ///
+    /// Measurement notes (what A actually spans): A starts when the relay
+    /// finished reading/parsing the request and began routing it (session
+    /// creation — client-to-relay upload time is before that and not
+    /// included) and ends when the relay has forwarded the final response
+    /// frame. For streaming responses the client may still be consuming
+    /// after that point; that tail is client-side, not relay overhead.
+    /// Known edge: a preempted-then-reissued request carries its original
+    /// receipt time into the replacement lease, so the preemption wait
+    /// counts as overhead on the worker that ultimately finished it.
+    pub fn record_lifecycle(&self, lease: &Arc<Lease>) {
+        let backend = *lease.backend_secs.lock().unwrap_or_else(|e| e.into_inner());
+        let Some(backend_secs) = backend else { return };
+        let relay_secs = lease.session.request_started.elapsed().as_secs_f64();
+        let worker = {
+            let core = self.lock();
+            core.workers.get(&lease.worker).cloned()
+        };
+        if let Some(worker) = worker {
+            worker.record_lifecycle(relay_secs, backend_secs);
         }
     }
 
@@ -741,6 +1848,10 @@ impl RelayCore {
     pub async fn reserve(&self, session: Arc<Session>, allow_preempt: bool, wait: Duration,
                          exclude: Option<String>) -> Result<Arc<Lease>, RelayError> {
         let deadline = tokio::time::Instant::now() + wait;
+        // Bump guard §5.2 #5: at most one preemption per arriving request —
+        // once this request has bumped a job it queues rather than bumping
+        // again (no chain preemptions).
+        let mut bumped = false;
         loop {
             let fut = self.changed.notified();
             tokio::pin!(fut);
@@ -789,14 +1900,16 @@ impl RelayCore {
                         .cloned();
                     match free {
                         Some(worker) => Some(Choice::Lease(
-                            self.lease_locked(session.clone(), &worker, &mut core))),
+                            self.lease_locked(session.clone(), &worker,
+                                              Allocation::None, None, &mut core))),
                         None => Some(Choice::Wait),
                     }
                 });
                 if session.pinned.is_some() {
                     match pinned_choice.flatten() {
                         Some(Choice::Lease(lease)) => return Ok(lease),
-                        Some(Choice::Wait) | Some(Choice::Preempt(_)) => pinned_wait = true,
+                        Some(Choice::Wait) | Some(Choice::Preempt(_)) | Some(Choice::Bump(_)) =>
+                            pinned_wait = true,
                         None => {
                             return Err(RelayError::new(503, "worker_unavailable",
                                 "The pinned worker is offline, paused, or does not serve this model."));
@@ -874,19 +1987,31 @@ impl RelayCore {
                         .find(|w| w.free())
                         .cloned();
                     if let Some(worker) = free {
-                        return Ok(self.lease_locked(session.clone(), &worker, &mut core));
+                        return Ok(self.lease_locked(session.clone(), &worker,
+                                                    Allocation::None, None, &mut core));
                     }
                 }
                 if let Some(worker) = own.iter().find(|w| w.free()) {
-                    return Ok(self.lease_locked(session.clone(), worker, &mut core));
+                    return Ok(self.lease_locked(session.clone(), worker,
+                                                Allocation::None, None, &mut core));
                 }
-                let victim: Option<Arc<Lease>> = if allow_preempt {
+                // Owner-priority preemption (Doug, Dec 18): when an owner's
+                // request arrives and their own nodes are busy, check whether
+                // other network nodes are available FIRST. Only preempt on
+                // the owner's own node if no other slot is free — this avoids
+                // displacing users unnecessarily when capacity exists elsewhere.
+                let rest_free = rest.iter().find(|w| w.free());
+                let victim: Option<Arc<Lease>> = if allow_preempt && rest_free.is_none() {
                     let mut found = None;
                     for worker in own.iter() {
                         let borrowed: Vec<Arc<Lease>> = core.jobs.values()
                             .filter(|job| job.worker == worker.id
                                 && job.kind == JobKind::Chat
                                 && !job.preempted.load(Ordering::Relaxed)
+                                // Guard §5.2 #3: a job preempted once is
+                                // never preempted again — the per-request
+                                // flag survives reissue on the same session.
+                                && !job.session.preempted.load(Ordering::Relaxed)
                                 && !job.abandoned.load(Ordering::Relaxed)
                                 && job.session.caller.as_deref() != Some(worker.owner.as_str()))
                             .cloned()
@@ -902,22 +2027,87 @@ impl RelayCore {
                 } else {
                     None
                 };
-                if let Some(job) = victim {
-                    Choice::Preempt(job)
-                } else if let Some(worker) = rest.iter().find(|w| w.free()) {
-                    Choice::Lease(self.lease_locked(session.clone(), worker, &mut core))
-                } else {
-                    if self.waiting.fetch_add(1, Ordering::Relaxed) >= MAX_WAITING {
-                        self.waiting.fetch_sub(1, Ordering::Relaxed);
-                        return Err(RelayError::new(503, "queue_full", "The relay request queue is full."));
+                // Earned-credit bumping (§5.2, design D1): LAST RESORT. When
+                // a credit holder's request would otherwise queue — no free
+                // slot on any eligible worker and no owner-recall victim —
+                // and a candidate network worker has an in-flight general
+                // job, cancel that worker's most recently started general
+                // job (LIFO) and grant the freed slot to the credit holder.
+                // The bumped caller gets a retryable 503 "preempted".
+                let bump: Option<Arc<Lease>> = if victim.is_none()
+                    && rest_free.is_none()
+                    && !bumped
+                    && !session.preempted.load(Ordering::Relaxed)
+                    && session.pinned.is_none()
+                    && session.kind == JobKind::Chat
+                {
+                    match session.caller.as_deref() {
+                        Some(caller) if self.earned_credits(caller) > 0.0
+                            && self.credit_can_admit(caller, &session) =>
+                            self.bump_candidate(caller, &rest, &core),
+                        _ => None,
                     }
+                } else {
+                    None
+                };
+                let choice = if let Some(job) = victim {
+                    Choice::Preempt(job)
+                } else if let Some(job) = bump {
+                    bumped = true;
+                    Choice::Bump(job)
+                } else if let Some(worker) = rest_free {
+                    // Admission control (contribution system, spec §8-§13;
+                    // priority classes §5.1): a member drawing on NETWORK
+                    // capacity is admitted through the credit-class claim
+                    // (holders of earned credits, proportional to balance)
+                    // or the general class's availability share; a guest is
+                    // uncapped (no member identity). A capped member queues
+                    // instead of taking a slot. Owners never reach here
+                    // (their own machines routed above; preemption is unchanged).
+                    match session.caller.as_deref() {
+                        None => Choice::Lease(self.lease_locked(session.clone(), worker,
+                                                                Allocation::Avail, None, &mut core)),
+                        Some(caller) => {
+                            // A bump just freed a slot for this credit holder:
+                            // force the contended credit-class admission path
+                            // even though the queue has drained. Otherwise use
+                            // the standard admission decision.
+                            let decision = if bumped {
+                                self.admit_inner(caller, &session, &core, true)
+                            } else {
+                                self.admit(caller, &session, &core)
+                            };
+                            match decision {
+                                Admit::Avail => Choice::Lease(self.lease_locked(session.clone(), worker,
+                                                                                Allocation::Avail, None, &mut core)),
+                                Admit::Credit(rid) => Choice::Lease(self.lease_locked(session.clone(), worker,
+                                                                                      Allocation::Credit, Some(rid), &mut core)),
+                                Admit::Wait => Choice::Wait,
+                            }
+                        }
+                    }
+                } else {
                     Choice::Wait
+                };
+                // Queue accounting: a Wait choice (no free slot, or capped by
+                // allocation control) bumps the waiting counter, bounded by
+                // MAX_WAITING. The paired decrement happens after the wait
+                // timeout below, so increments and decrements stay matched.
+                if matches!(choice, Choice::Wait)
+                    && self.waiting.fetch_add(1, Ordering::Relaxed) >= MAX_WAITING
+                {
+                    self.waiting.fetch_sub(1, Ordering::Relaxed);
+                    return Err(RelayError::new(503, "queue_full", "The relay request queue is full."));
                 }
+                choice
             };
             match choice {
                 Choice::Lease(job) => return Ok(job),
                 Choice::Preempt(job) => {
                     self.kill(&job).await;
+                }
+                Choice::Bump(job) => {
+                    self.bump(&job).await;
                 }
                 Choice::Wait => {
                     let outcome = tokio::time::timeout_at(deadline, fut).await;
@@ -932,6 +2122,367 @@ impl RelayCore {
 
     fn fail_session(&self, session: &Arc<Session>, error: RelayError) {
         let _ = session.tx.try_send(Downstream::Failed(error));
+    }
+
+    /// Set the comms outcome for a lease attempt. First writer wins: the
+    /// earliest terminal path (failover trigger, preemption, route_terminal)
+    /// decides how the attempt is logged.
+    fn set_outcome(&self, lease: &Arc<Lease>, outcome: &str) {
+        let mut guard = lease.outcome.lock().unwrap_or_else(|e| e.into_inner());
+        if guard.is_none() {
+            *guard = Some(outcome.to_string());
+        }
+    }
+
+    /// True when this lease's session may be seamlessly reissued on another
+    /// worker: a chat request, not pinned to a specific machine, with no
+    /// content byte delivered yet (headers-hold: stashed headers do NOT
+    /// count as started), an untriggered failover on this lease, and
+    /// failover budget left. Probe/benchmark traffic and already-preempted
+    /// or mid-stream jobs are never eligible.
+    fn failover_eligible(&self, lease: &Arc<Lease>) -> bool {
+        lease.session.kind == JobKind::Chat
+            && lease.session.pinned.is_none()
+            && !lease.session.response_started.load(Ordering::Relaxed)
+            && !lease.abandoned.load(Ordering::Relaxed)
+            && !lease.failovering.load(Ordering::Relaxed)
+            && lease.session.attempts.load(Ordering::Relaxed) < self.failover_attempts
+    }
+
+    /// Hang-failure bookkeeping for one failed CHAT attempt (worker Error
+    /// frame, reap, disconnect, bad chunk — whether or not a failover
+    /// follows): bumps the worker's cumulative hang counter (never reset by
+    /// a success — distinct from the consecutive `failures` strikes) and
+    /// records the attempt on the query-signature failure tracker, so the
+    /// same query failing on multiple workers surfaces as a critical
+    /// failure. Cheap map work under a short core lock — never call this
+    /// while holding the core lock.
+    fn note_hang_failure(&self, lease: &Arc<Lease>, worker: &Arc<WorkerState>, reason: &str) {
+        if lease.session.kind != JobKind::Chat {
+            return;
+        }
+        worker.hang_failures.fetch_add(1, Ordering::Relaxed);
+        let session = &lease.session;
+        let excerpt: String = session.request_text.chars().take(120).collect();
+        let ms = lease.started.elapsed().as_millis() as u64;
+        let core = self.lock();
+        let client = session.cache_key.as_deref()
+            .and_then(|key| core.clients.get(key).copied());
+        core.failures.lock().unwrap_or_else(|e| e.into_inner())
+            .note_failure(&session.sig, client, &session.model, &excerpt,
+                          &worker.name, reason, ms);
+    }
+
+    /// Seamless failover for a chat request whose worker died before any
+    /// content byte reached the client. Cancels the failed attempt's slot,
+    /// tells the still-waiting caller nothing (`Downstream::Moved` — the
+    /// api layer keeps waiting transparently), and reissues the SAME
+    /// session on another worker, excluding the one that just failed.
+    ///
+    /// When no replacement slot can be reserved (or the request is
+    /// ineligible / out of budget), the caller receives the ORIGINAL error:
+    /// `code`/`message` (504 "timeout" / 502 "worker_disconnected" /
+    /// 502 "backend_error"; the status is derived from the code).
+    ///
+    /// Like kill(), the core lock is never held across an await: guards are
+    /// dropped before reserve()/wait_release() run.
+    pub async fn failover(&self, lease: &Arc<Lease>, code: &'static str, message: &str) {
+        let session = lease.session.clone();
+        // Exactly one failover attempt per lease, even when two terminal
+        // paths (reaper + worker frame) race on it.
+        if lease.failovering.swap(true, Ordering::Relaxed) {
+            return;
+        }
+        let status = if code == "timeout" { 504 } else { 502 };
+        // Re-check eligibility (callers check too, but attempts can move):
+        // out of budget or ineligible => the original error stands.
+        if session.kind != JobKind::Chat
+            || session.pinned.is_some()
+            || session.response_started.load(Ordering::Relaxed)
+            || session.attempts.load(Ordering::Relaxed) >= self.failover_attempts
+        {
+            self.fail_session(&session, RelayError::new(status, code, message));
+            return;
+        }
+        session.attempts.fetch_add(1, Ordering::Relaxed);
+        // Release the failed attempt: mark the lease abandoned (any further
+        // frames for it are ignored), ask the worker to cancel, and wait for
+        // the lease to leave the jobs table. NOTE: unlike cancel_for_preempt
+        // this deliberately does NOT set the session's `preempted` flag —
+        // that flag carries preemption semantics (never-preempt-again,
+        // 503 "preempted" reporting) that a failover must not trigger.
+        lease.abandoned.store(true, Ordering::Relaxed);
+        let worker = {
+            let core = self.lock();
+            core.workers.get(&lease.worker).cloned()
+        };
+        if let Some(worker) = &worker {
+            let _ = worker.cmd.send(ServerFrame::Cancel { id: lease.id.clone() });
+        }
+        if !self.wait_release(lease).await {
+            // The worker would not even acknowledge the cancel: tear it down
+            // (its other leases are resolved by close_worker_sync — this
+            // lease is already guarded by failovering and will not be failed
+            // there) and continue: the reissue below only needs a slot
+            // elsewhere. The other eligible leases fail over here because
+            // this path only holds `&self` (no Arc to spawn detached).
+            if let Some(worker) = worker {
+                for dead in self.close_worker_sync(&worker) {
+                    Box::pin(self.failover(&dead, "worker_disconnected",
+                        "The worker disconnected.")).await;
+                }
+                self.changed.notify_waiters();
+            }
+        }
+        // Cancellation mid-flight: the worker's KV cache may hold a partial
+        // conversation — clear its record before any reuse.
+        self.clear_record(&lease.worker);
+        let _ = session.tx.try_send(Downstream::Moved);
+        match Box::pin(self.reserve(session.clone(), false, REISSUE_WAIT,
+                                    Some(lease.worker.clone()))).await {
+            Ok(job) => {
+                {
+                    let mut core = self.lock();
+                    core.counters.reissued += 1;
+                }
+                let command = {
+                    let core = self.lock();
+                    core.workers.get(&job.worker).map(|w| w.cmd.clone())
+                };
+                match command {
+                    Some(cmd) => {
+                        let _ = cmd.send(ServerFrame::Job { id: job.id.clone(), body: session.body.clone() });
+                    }
+                    None => self.fail_session(&session, RelayError::new(502, "worker_disconnected",
+                        "The replacement worker disconnected.")),
+                }
+            }
+            Err(_) => self.fail_session(&session, RelayError::new(status, code, message)),
+        }
+    }
+
+    /// Admin-only critical-failure payload (Dec 22 2026): queries whose
+    /// signature has failed on 2+ attempts (typically 2+ different
+    /// workers), pruned to the tracking window. NOT part of status() —
+    /// dashboard.rs calls this separately for admin payloads only.
+    pub fn critical_payload(&self) -> serde_json::Value {
+        let now = epoch();
+        let core = self.lock();
+        let mut tracker = core.failures.lock().unwrap_or_else(|e| e.into_inner());
+        tracker.prune(now);
+        let criticals = tracker.criticals();
+        drop(tracker);
+        drop(core);
+        serde_json::to_value(&criticals).unwrap_or(serde_json::Value::Null)
+    }
+
+    /// Allocation control with earned-credit priority classes (design §5.1).
+    ///
+    /// Spare capacity (no queue / not fully consumed) and sole requesters
+    /// get everything regardless of contribution or balance. Under
+    /// contention, every active requester is classified at admission time:
+    ///
+    /// - **Credit holder** = `earned_credits(owner) > 0` (exchange balance +
+    ///   contribution spendable). The credit class claims capacity FIRST:
+    ///   its claim is its concurrent demand (active leases + this arrival),
+    ///   capped at total capacity. Entitlement within the class is
+    ///   proportional to earned-credit balance (equal balances => equal
+    ///   shares), with unused credit shares redistributing among active
+    ///   credit holders. A credit holder within entitlement is admitted via
+    ///   the credit path (reservation held, settled on stats). Credit-vs-
+    ///   credit never preempts — proportional admission only.
+    /// - **General class** = everyone else. Gets `total capacity − credit
+    ///   claim` (the capacity left over), split by the EXISTING
+    ///   availability-score entitlement math with unused shares
+    ///   redistributed — general-vs-general sharing is unchanged.
+    ///
+    /// Entitlements are not hard limits: unused shares redistribute among
+    /// active requesters, and earlier use of surplus capacity never reduces
+    /// future entitlement (the computation is fresh at every lease
+    /// boundary). Members not requesting hold no capacity: drop_lease
+    /// removes their caller_load entry when their load returns to zero, and
+    /// the active>0 filter below keeps idle members out of the weight
+    /// denominator.
+    fn admit(&self, caller: &str, session: &Session, core: &Core) -> Admit {
+        self.admit_inner(caller, session, core, false)
+    }
+
+    /// [`RelayCore::admit`] with an explicit contention override: `forced`
+    /// treats the request as contended even when the queue has just drained
+    /// (used right after a bump freed a slot for a credit holder, so the
+    /// arrival is still admitted through the credit-class path).
+    fn admit_inner(&self, caller: &str, session: &Session, core: &Core, forced: bool) -> Admit {
+        // Active requesters = callers with live leases, plus this caller
+        // (they are becoming active right now). A sole requester gets
+        // everything.
+        let mut requesters: Vec<&str> = core.caller_load.iter()
+            .filter(|(_, load)| load.active > 0)
+            .map(|(member, _)| member.as_str())
+            .collect();
+        if !requesters.contains(&caller) {
+            requesters.push(caller);
+        }
+        if requesters.len() <= 1 {
+            return Admit::Avail;
+        }
+        // Contention: queued demand, or capacity fully consumed.
+        let total_capacity: usize = core.workers.values()
+            .filter(|w| !w.closing.load(Ordering::Relaxed) && !w.paused.load(Ordering::Relaxed))
+            .map(|w| w.slots as usize)
+            .sum();
+        let contended = forced
+            || self.waiting.load(Ordering::Relaxed) > 0
+            || core.jobs.len() >= total_capacity;
+        if !contended {
+            return Admit::Avail;
+        }
+        // Priority classes (§5.1): credit holder = earned_credits > 0.
+        let balance_of = |member: &str| self.earned_credits(member);
+        let credit_holders: Vec<&str> = requesters.iter().copied()
+            .filter(|member| balance_of(member) > 0.0)
+            .collect();
+        let caller_is_credit = balance_of(caller) > 0.0;
+        // Credit-class claim = min(concurrent credit-holder demand, total
+        // capacity). Demand = active leases held by credit holders plus this
+        // arriving request when its caller is a credit holder.
+        let credit_demand: usize = credit_holders.iter()
+            .map(|member| core.caller_load.get(*member).map(|load| load.active).unwrap_or(0))
+            .sum::<usize>()
+            + usize::from(caller_is_credit);
+        let credit_claim = credit_demand.min(total_capacity);
+        if caller_is_credit {
+            // Balance-weighted entitlement over the credit-class claim, with
+            // unused credit shares redistributed among active credit holders.
+            let total_balance: f64 = credit_holders.iter().map(|member| balance_of(member)).sum();
+            let entitlement = |member: &str| -> f64 {
+                if total_balance > 0.0 {
+                    balance_of(member) / total_balance * credit_claim as f64
+                } else {
+                    credit_claim as f64 / credit_holders.len().max(1) as f64
+                }
+            };
+            let mut effective = entitlement(caller);
+            for member in credit_holders.iter().filter(|member| **member != caller) {
+                let load = core.caller_load.get(*member).copied().unwrap_or_default();
+                effective += (entitlement(member) - load.credit as f64).max(0.0);
+            }
+            let load = core.caller_load.get(caller).copied().unwrap_or_default();
+            if (load.credit as f64) < effective {
+                let est = estimate_request_credits(session);
+                // Spend check keys off the single canonical earned-credits
+                // number (design §5.3), with the contribution-ledger
+                // spendable part folded in as a credit line on the
+                // reservation hold (fold: one credit path for all holders).
+                if self.earned_credits(caller) >= est {
+                    let ledger_spendable = self.ledger.owner(caller)
+                        .map(|o| o.spendable()).unwrap_or(0.0);
+                    if let Ok(res) = self.exchange.reserve_with_credit(caller, est, ledger_spendable) {
+                        return Admit::Credit(res.id);
+                    }
+                }
+            }
+            return Admit::Wait;
+        }
+        // General class: the capacity left after the credit-class claim,
+        // split by the EXISTING availability-score entitlement math (unused
+        // shares redistributed among general requesters). General-vs-general
+        // sharing is unchanged from before earned-credit priority.
+        let general: Vec<&str> = requesters.iter().copied()
+            .filter(|member| balance_of(member) <= 0.0)
+            .collect();
+        let capacity = total_capacity.saturating_sub(credit_claim) as f64;
+        let scores = self.availability.scores();
+        let total_score: f64 = general.iter()
+            .map(|member| scores.get(*member).copied().unwrap_or(0.0))
+            .sum();
+        let weight = |member: &str| -> f64 {
+            if total_score > 0.0 {
+                scores.get(member).copied().unwrap_or(0.0) / total_score
+            } else {
+                1.0 / general.len().max(1) as f64
+            }
+        };
+        let entitlement = |member: &str| weight(member) * capacity;
+        let mut effective = entitlement(caller);
+        for member in general.iter().filter(|member| **member != caller) {
+            let load = core.caller_load.get(*member).copied().unwrap_or_default();
+            effective += (entitlement(member) - load.avail as f64).max(0.0);
+        }
+        let load = core.caller_load.get(caller).copied().unwrap_or_default();
+        if (load.avail as f64) < effective {
+            return Admit::Avail;
+        }
+        Admit::Wait
+    }
+
+    /// True when a credit holder can actually take a lease if one is free:
+    /// the unified earned-credits spend check (exchange balance + ledger
+    /// spendable − outstanding holds). Prevents a bump that could not be
+    /// followed by an admission.
+    fn credit_can_admit(&self, caller: &str, session: &Session) -> bool {
+        let est = estimate_request_credits(session);
+        let ledger_spendable = self.ledger.owner(caller).map(|o| o.spendable()).unwrap_or(0.0);
+        self.earned_credits(caller) >= est
+            && self.exchange.spendable(caller) + ledger_spendable >= est
+    }
+
+    /// Pick the bump victim for an earned-credit arrival (§5.2): the most
+    /// recently started preemptible general-class chat job on a candidate
+    /// network worker (`rest`, i.e. workers owned by someone else).
+    ///
+    /// Mandatory guards (all enforced here):
+    /// 1. Never preempt a credit-class job (Allocation::Credit, or any job
+    ///    whose caller holds earned credits).
+    /// 2. Never preempt a machine owner's own work (caller == worker.owner).
+    /// 3. Never preempt a job already preempted once (session preempt flag).
+    /// 4. Per-worker cooldown: skip workers preempted within the window.
+    /// 5. At most one preemption per arriving request is enforced by the
+    ///    caller's `bumped` flag (selection happens under the core lock).
+    fn bump_candidate(&self, caller: &str, rest: &[Arc<WorkerState>], core: &Core)
+        -> Option<Arc<Lease>> {
+        let now_ms = (epoch() * 1000.0) as u64;
+        let cooldown_ms = self.preempt_cooldown_ms.load(Ordering::Relaxed);
+        let mut best: Option<Arc<Lease>> = None;
+        for worker in rest {
+            if worker.owner == caller {
+                continue; // never this owner's own machine (guard 2)
+            }
+            let last = worker.last_preempt_ms.load(Ordering::Relaxed);
+            if last > 0 && now_ms.saturating_sub(last) < cooldown_ms {
+                continue; // guard 4: per-worker cooldown
+            }
+            let victim = core.jobs.values()
+                .filter(|job| job.worker == worker.id
+                    && job.kind == JobKind::Chat
+                    && !job.abandoned.load(Ordering::Relaxed)
+                    && !job.preempted.load(Ordering::Relaxed)
+                    // guard 3: a job preempted once is never preempted again
+                    && !job.session.preempted.load(Ordering::Relaxed)
+                    // guard 1: never a credit-class job
+                    && job.allocation != Allocation::Credit
+                    && job.session.caller.as_deref()
+                        .map(|member| self.earned_credits(member) <= 0.0)
+                        .unwrap_or(true)
+                    // guard 2: never the machine owner's own work
+                    && job.session.caller.as_deref() != Some(worker.owner.as_str()))
+                .max_by(|a, b| a.started.cmp(&b.started)
+                    .then_with(|| a.id.cmp(&b.id)));
+            if let Some(job) = victim {
+                // LIFO across candidate workers: the most recently started
+                // general job overall is the least wasted partial work.
+                if best.as_ref().map(|prev| job.started > prev.started).unwrap_or(true) {
+                    best = Some(job.clone());
+                }
+            }
+        }
+        if let Some(job) = &best {
+            // Start the cooldown at selection time; selection and the
+            // follow-up kill decision happen under the same core lock.
+            if let Some(worker) = core.workers.get(&job.worker) {
+                worker.last_preempt_ms.store(now_ms, Ordering::Relaxed);
+            }
+        }
+        best
     }
 
     async fn wait_release(&self, lease: &Arc<Lease>) -> bool {
@@ -953,11 +2504,17 @@ impl RelayCore {
         }
     }
 
-    pub async fn kill(&self, lease: &Arc<Lease>) {
+    /// Cancel an in-flight lease on its worker and wait for the slot to be
+    /// released. Marks the lease AND its session preempted (guard §5.2 #3 —
+    /// a job preempted once is never preempted again, even when reissued).
+    /// Returns false when the worker failed to acknowledge the cancel in
+    /// time and had to be closed (its leases are failed by close_worker).
+    async fn cancel_for_preempt(&self, lease: &Arc<Lease>) -> bool {
         lease.preempted.store(true, Ordering::Relaxed);
+        lease.session.preempted.store(true, Ordering::Relaxed);
         lease.abandoned.store(true, Ordering::Relaxed);
-        let session = lease.session.clone();
-        let clean = !session.response_started.load(Ordering::Relaxed);
+        // Comms outcome: this attempt died because it was preempted.
+        self.set_outcome(lease, "preempted");
         let worker = {
             let core = self.lock();
             core.workers.get(&lease.worker).cloned()
@@ -967,9 +2524,16 @@ impl RelayCore {
         }
         if !self.wait_release(lease).await {
             if let Some(worker) = worker {
-                self.close_worker(&worker);
+                // Same teardown as close_worker, awaited inline: this path
+                // only holds `&self`, so the other eligible leases' failovers
+                // run here instead of detached.
+                for dead in self.close_worker_sync(&worker) {
+                    Box::pin(self.failover(&dead, "worker_disconnected",
+                        "The worker disconnected.")).await;
+                }
+                self.changed.notify_waiters();
             }
-            return;
+            return false;
         }
         // Cancellation mid-flight: the worker's KV cache may hold a partial
         // conversation — clear its record before any reuse.
@@ -977,6 +2541,18 @@ impl RelayCore {
         {
             let mut core = self.lock();
             core.counters.preempts += 1;
+        }
+        true
+    }
+
+    /// Owner-recall preemption (existing machinery): cancel the victim and
+    /// reissue its request elsewhere, failing it with 503 preempted when the
+    /// response had already begun or no other slot became free.
+    pub async fn kill(&self, lease: &Arc<Lease>) {
+        let session = lease.session.clone();
+        let clean = !session.response_started.load(Ordering::Relaxed);
+        if !self.cancel_for_preempt(lease).await {
+            return;
         }
         let _ = session.tx.try_send(Downstream::Moved);
         if !clean {
@@ -1006,6 +2582,20 @@ impl RelayCore {
             Err(_) => self.fail_session(&session, RelayError::new(503, "preempted",
                 "Preempted by the machine's owner and no other worker slot became free.")),
         }
+    }
+
+    /// Earned-credit bump preemption (§5.2): cancel one in-flight general job
+    /// to make room for a credit holder. No reissue — no free slot exists
+    /// anywhere (that is the bump trigger), so the bumped caller receives a
+    /// retryable 503 "preempted" (same error shape as owner recall) and the
+    /// freed slot is granted to the arriving credit request on the next pass.
+    async fn bump(&self, lease: &Arc<Lease>) {
+        let session = lease.session.clone();
+        if !self.cancel_for_preempt(lease).await {
+            return;
+        }
+        self.fail_session(&session, RelayError::new(503, "preempted",
+            "A member with earned credits needed this slot; your request was preempted. Please retry."));
     }
 
     fn lookup(&self, worker_id: &str, lease_id: &str) -> Option<Arc<Lease>> {
@@ -1154,38 +2744,133 @@ impl RelayCore {
         }
         let succeeded = !abandoned && kind == TerminalKind::End && has_headers;
         // Any terminal frame is proof of worker liveness at the relay
-        // protocol level; the worker process is responsive. But an explicit
-        // worker Error frame (backend request failed / timed out) is a
-        // backend failure: count a strike toward suspension. Success clears
-        // the strike counter.
-        {
+        // protocol level; the worker process is responsive. An explicit
+        // worker Error frame (backend failed / stream broke) is a backend
+        // failure: count a strike toward suspension. Success clears the
+        // strike counter. EXCEPTION: a "timeout" reason means the job simply
+        // exceeded the overall 300s budget while the backend stayed healthy
+        // (large fresh prefill — a long query, not a broken machine): no
+        // strike. Callers are already protected by the per-request budget.
+        let worker: Option<Arc<WorkerState>> = {
             let core = self.lock();
-            if let Some(worker) = core.workers.get(worker_id) {
-                let worker = worker.clone();
-                drop(core);
+            let worker = core.workers.get(worker_id).cloned();
+            drop(core);
+            if let Some(worker) = &worker {
                 match kind {
-                    TerminalKind::Error => self.note_failure(&worker, "worker_error"),
-                    TerminalKind::End | TerminalKind::Cancelled => self.note_success(&worker),
+                    TerminalKind::Error { budget: true, .. } => {
+                        tracing::info!(
+                            worker = %worker.name,
+                            "job exceeded the overall time budget on a healthy backend (long query); not counted as a failure"
+                        );
+                    }
+                    TerminalKind::Error { budget: false, .. } =>
+                        self.note_failure(worker, "worker_error"),
+                    TerminalKind::End | TerminalKind::Cancelled => self.note_success(worker),
                 }
             }
+            worker
+        };
+        // Hang-failure bookkeeping (Dec 22 2026): EVERY failed chat attempt
+        // counts — the worker's cumulative hang counter (never reset by a
+        // success) and the query-signature failure tracker (same query
+        // failing repeatedly => critical failure for admin payloads).
+        if matches!(&kind, TerminalKind::Error { .. }) {
+            if let Some(worker) = &worker {
+                let reason = match &kind {
+                    TerminalKind::Error { budget: true, .. } => "timeout",
+                    TerminalKind::Error { budget: false, reason } =>
+                        reason.as_deref().unwrap_or("backend_error"),
+                    _ => unreachable!(),
+                };
+                self.note_hang_failure(&lease, worker, reason);
+            }
         }
-        if !abandoned && kind != TerminalKind::Error {
-            let item = if kind == TerminalKind::End && has_headers {
-                Downstream::End
-            } else {
-                Downstream::Failed(self.backend_failed())
+        // Failover (Dec 22 2026): a worker Error frame of ANY reason, while
+        // nothing has reached the client yet (headers-hold keeps the whole
+        // prefill window eligible), reissues the SAME session on another
+        // worker instead of failing the caller. Strike rules above are
+        // unchanged. The lease must be dropped BEFORE awaiting failover —
+        // its wait_release polls for the lease leaving the jobs table.
+        if !abandoned
+            && matches!(&kind, TerminalKind::Error { .. })
+            && self.failover_eligible(&lease)
+        {
+            let (code, message) = match &kind {
+                TerminalKind::Error { budget: true, .. } =>
+                    ("timeout", "The worker did not respond in time."),
+                _ => ("backend_error", "The worker could not complete the local model request."),
             };
+            let outcome = match &kind {
+                TerminalKind::Error { budget: true, .. } => "timeout".to_string(),
+                TerminalKind::Error { reason, .. } =>
+                    reason.clone().unwrap_or_else(|| "backend_error".to_string()),
+                _ => unreachable!(),
+            };
+            self.set_outcome(&lease, &outcome);
+            // Failure: never trust the worker's cached conversation state.
+            self.clear_record(&lease.worker);
+            {
+                let mut core = self.lock();
+                self.drop_lease(&lease, &mut core);
+            }
+            self.failover(&lease, code, message).await;
+            return;
+        }
+        if !abandoned {
+            // Error frames now fail the caller immediately (504 for a
+            // healthy-backend time budget, 502 otherwise) instead of leaving
+            // the session to the 300s job timeout — and failover-eligible
+            // errors never reach here at all.
+            let item = match &kind {
+                TerminalKind::End if has_headers => Downstream::End,
+                TerminalKind::End | TerminalKind::Cancelled =>
+                    Downstream::Failed(self.backend_failed()),
+                TerminalKind::Error { budget: true, .. } => Downstream::Failed(RelayError::new(
+                    504, "timeout", "The worker did not respond in time.")),
+                TerminalKind::Error { budget: false, .. } =>
+                    Downstream::Failed(self.backend_failed()),
+            };
+            // Headers-hold: deliver the stashed Headers right before the
+            // terminal item, so a lease that ended without any chunk still
+            // reaches the client as a real (possibly 200) response.
+            let stashed = lease.stashed_headers.lock().unwrap_or_else(|e| e.into_inner()).take();
+            if let Some((status, content_type)) = stashed {
+                self.forward(&lease, Downstream::Headers { status, content_type }).await;
+            }
             self.forward(&lease, item).await;
         }
         if lease.session.kind == JobKind::Chat {
             if succeeded {
                 self.update_record(&lease);
+                // Lifecycle reconciliation (observability only): compare the
+                // full relay-side request time against the backend job time
+                // the worker reported (see record_lifecycle). Runs after the
+                // response has been fully relayed back, so A spans the whole
+                // request as the client experienced it.
+                self.record_lifecycle(&lease);
+                // The query recovered: clear its failure-tracker history and
+                // prune stale entries while we are at it.
+                {
+                    let core = self.lock();
+                    let mut tracker = core.failures.lock().unwrap_or_else(|e| e.into_inner());
+                    tracker.note_success(&lease.session.sig);
+                    tracker.prune(epoch());
+                }
             } else {
                 // Failure, cancellation, or disconnect: never trust the
                 // worker's cached conversation state again.
                 self.clear_record(&lease.worker);
             }
         }
+        let outcome = match &kind {
+            TerminalKind::End if succeeded => "ok",
+            TerminalKind::End => "backend_error",
+            TerminalKind::Cancelled => "preempted",
+            TerminalKind::Error { budget: true, .. } => "timeout",
+            TerminalKind::Error { reason, .. } =>
+                reason.as_deref().unwrap_or("backend_error"),
+        };
+        self.set_outcome(&lease, outcome);
         let mut core = self.lock();
         self.drop_lease(&lease, &mut core);
     }
@@ -1193,9 +2878,9 @@ impl RelayCore {
     pub async fn route(self: &Arc<Self>, worker_id: &str, frame: WorkerFrame) {
         match frame {
             WorkerFrame::Register { .. } => {}
-            WorkerFrame::Stats { id, tokens, seconds, prompt_tokens, cached_tokens } => {
+            WorkerFrame::Stats { id, tokens, seconds, prompt_tokens, cached_tokens, ttft_secs } => {
                 if let Some(lease) = self.lookup(worker_id, &id) {
-                    self.record_stats(&lease, tokens, seconds, prompt_tokens, cached_tokens);
+                    self.record_stats(&lease, tokens, seconds, prompt_tokens, cached_tokens, ttft_secs);
                 }
             }
             WorkerFrame::Headers { id, status, content_type } => {
@@ -1222,25 +2907,67 @@ impl RelayCore {
                 let media = content_type.split(';').next().unwrap_or("")
                     .trim().to_ascii_lowercase();
                 let status = status.clamp(100, 599);
-                self.forward(&lease, Downstream::Headers { status, content_type: media }).await;
+                // Headers-hold (Dec 22 2026): stash the worker's Headers
+                // frame on the lease instead of forwarding it. It is
+                // forwarded right before the first valid Chunk (or before
+                // the terminal item on an empty body), so the client's
+                // first-byte timing is unchanged while the ENTIRE prefill
+                // window stays failover-eligible: response_started flips
+                // only when content actually flows. Probe leases never get
+                // here (handled above).
+                *lease.stashed_headers.lock().unwrap_or_else(|e| e.into_inner()) =
+                    Some((status, media));
             }
             WorkerFrame::Chunk { id, data } => {
                 let Some(lease) = self.lookup(worker_id, &id) else { return };
                 match STANDARD.decode(data.as_bytes()) {
                     Ok(bytes) if !bytes.is_empty() && bytes.len() <= CHUNK_SIZE => {
+                        // Headers-hold: this is the first content byte of
+                        // the lease — release the stashed Headers right
+                        // before it, in order.
+                        let stashed = lease.stashed_headers
+                            .lock().unwrap_or_else(|e| e.into_inner()).take();
+                        if let Some((status, content_type)) = stashed {
+                            self.forward(&lease, Downstream::Headers { status, content_type }).await;
+                        }
                         self.accumulate(&lease, &bytes);
                         self.forward(&lease, Downstream::Chunk(bytes)).await;
                     }
                     _ => {
-                        self.fail_session(&lease.session,
-                            RelayError::new(502, "bad_chunk", "The worker sent an invalid chunk."));
-                        self.abandon(&lease);
+                        // A garbage chunk is a failed attempt on this worker:
+                        // hang bookkeeping, then a seamless reissue when the
+                        // client has seen nothing yet, else the old 502.
+                        let worker = {
+                            let core = self.lock();
+                            core.workers.get(&lease.worker).cloned()
+                        };
+                        if let Some(worker) = &worker {
+                            self.note_hang_failure(&lease, worker, "bad_chunk");
+                        }
+                        self.set_outcome(&lease, "bad_chunk");
+                        if self.failover_eligible(&lease) {
+                            {
+                                let mut core = self.lock();
+                                self.drop_lease(&lease, &mut core);
+                            }
+                            self.failover(&lease, "bad_chunk", "The worker sent an invalid chunk.").await;
+                        } else {
+                            self.fail_session(&lease.session,
+                                RelayError::new(502, "bad_chunk", "The worker sent an invalid chunk."));
+                            self.abandon(&lease);
+                        }
                     }
                 }
             }
             WorkerFrame::End { id } => self.route_terminal(worker_id, &id, TerminalKind::End).await,
-            WorkerFrame::Error { id } => self.route_terminal(worker_id, &id, TerminalKind::Error).await,
-            WorkerFrame::Cancelled { id } => self.route_terminal(worker_id, &id, TerminalKind::Cancelled).await,
+            WorkerFrame::Error { id, reason } => {
+                // Only "timeout" is a healthy-but-long-query signal; anything
+                // else (or absent — old workers) is a plain backend failure.
+                let budget = reason.as_deref() == Some("timeout");
+                self.route_terminal(worker_id, &id, TerminalKind::Error { budget, reason }).await
+            }
+            WorkerFrame::Cancelled { id } =>
+                self.route_terminal(worker_id, &id, TerminalKind::Cancelled).await,
         }
     }
 
@@ -1327,7 +3054,7 @@ impl RelayCore {
                 Some(w) if !w.closing.load(Ordering::Relaxed) => w.clone(),
                 _ => return,
             };
-            self.lease_locked(session.clone(), &target, &mut core)
+            self.lease_locked(session.clone(), &target, Allocation::None, None, &mut core)
         };
         let command = { 
             let core = self.lock();
@@ -1554,11 +3281,28 @@ impl RelayCore {
     }
 
     pub fn status(&self) -> serde_json::Value {
+        // Ledger bar read before the core lock: display-only use (the effective
+        // tok/s column clamps raw samples the way credits are paid). The
+        // ledger is a leaf store and never calls back into the core.
+        let bar = self.ledger.bar();
         let core = self.lock();
         let mut workers: Vec<&Arc<WorkerState>> = core.workers.values().collect();
         workers.sort_by(|a, b| a.name.cmp(&b.name));
         let worker_json: Vec<serde_json::Value> = workers.iter().map(|worker| {
             let (benchmark, average, samples) = worker.speed_view();
+            let raw_samples = worker.raw_samples();
+            let prefill_avg = worker.prefill_average();
+            // Raw tok/s shows the machine's TRUE decode speed: completion
+            // tokens ÷ generation time (total − time-to-first-token), which
+            // excludes prompt-processing time. Falls back to end-to-end
+            // throughput for workers that don't report ttft. Display only —
+            // credits are still paid on the full-cost speed via record_job.
+            let raw_avg = worker.measured_tok_s();
+            let effective_avg = if raw_samples.is_empty() {
+                None
+            } else {
+                Some(effective_average(&raw_samples, bar))
+            };
             let cooldown_minutes = self.cooldown_minutes.load(Ordering::Relaxed);
             let last_request = worker.last_request.load(Ordering::Relaxed);
             let known = worker.vision.lock().unwrap_or_else(|e| e.into_inner());
@@ -1608,6 +3352,7 @@ impl RelayCore {
             };
             serde_json::json!({
                 "id": worker.id, "name": worker.name, "owner": worker.owner,
+                "version": worker.version,
                 "models": worker.models,
                 "vision": vision,
                 "cache": cache,
@@ -1615,10 +3360,27 @@ impl RelayCore {
                 "effective_busy": worker.slots.saturating_sub(worker.cooldown_free(cooldown_minutes) as u32),
                 "since": worker.connected_at, "paused": worker.paused.load(Ordering::Relaxed), "benchmark": benchmark,
                 "average": average, "samples": samples,
+                // Three speeds per worker (dashboard, Dec 18 2026): prefill =
+                // prompt tokens / TTFT; raw = the measured completion speed;
+                // effective = raw clamped to [MIN_CREDIT_TPS, bar*3] — the
+                // speed credits are actually paid on. Nulls = no samples yet.
+                "prefill_avg": prefill_avg, "raw_avg": raw_avg,
+                "effective_avg": effective_avg, "bar": bar,
+                // Time allocation (owner dashboard, Dec 19 2026): measured
+                // prefill vs generation seconds + percentages + speeds for
+                // this worker, plus the lifecycle reconciliation (full
+                // relay-side request time vs backend job time => work vs
+                // overhead). Cache-read time is not measured separately;
+                // see the cache.hit_rate above.
+                "timing": timing_json(&worker.timing_view()),
                 "last_request": if last_request == 0 { serde_json::Value::Null } else { serde_json::json!(last_request) },
                 "cooldown_remaining_secs": worker.cooldown_remaining(cooldown_minutes),
                 "last_client": worker.last_client.load(Ordering::Relaxed),
                 "failures": failures,
+                // Cumulative lifetime hang failures (never reset by success,
+                // unlike the consecutive strikes above). Visible to all
+                // roles: your machine's reliability history.
+                "hang_failures": worker.hang_failures.load(Ordering::Relaxed),
                 "suspended_until": suspended_until,
                 "suspensions": worker.suspensions.load(Ordering::Relaxed),
                 "suspended_remaining_secs": suspended_remaining_secs,
@@ -1629,6 +3391,14 @@ impl RelayCore {
             "caller": entry.caller, "client": entry.client, "cache_key": entry.cache_key,
             "status": entry.status, "worker": entry.worker, "ms": entry.ms,
         })).collect();
+        // Per-model stats (multi-model normalization, Dec 20 2026): trailing-
+        // window raw tokens/seconds/jobs + average speed + credit ratio +
+        // baseline flag. The ledger is a leaf store that never calls back into
+        // the core, so reading it while holding the core lock is safe (same
+        // pattern as `bar` above). Empty map until the first chat job lands.
+        let models: serde_json::Map<String, serde_json::Value> = self.ledger.models_snapshot()
+            .into_iter()
+            .collect();
         serde_json::json!({
             "workers": worker_json,
             "cooldown_minutes": self.cooldown_minutes.load(Ordering::Relaxed),
@@ -1643,6 +3413,7 @@ impl RelayCore {
                 .map(|(key, number)| serde_json::json!({"client": number, "key": key}))
                 .collect::<Vec<_>>(),
             "activity": activity,
+            "models": models,
         })
     }
 }
@@ -1769,5 +3540,1228 @@ mod reply_tests {
         // incomplete stream (no finish_reason) => None
         let incomplete = line(&content_delta("hi"));
         assert!(assemble_stream_reply(&incomplete).is_none());
+    }
+}
+
+#[cfg(test)]
+mod speed_tests {
+    use super::*;
+
+    #[test]
+    fn effective_average_without_bar_is_raw_average() {
+        // Fresh network: nothing in the ledger window yet.
+        let samples = [5.0, 15.0, 25.0];
+        let eff = effective_average(&samples, None);
+        assert!((eff - 15.0).abs() < 1e-9, "eff={eff}");
+    }
+
+    #[test]
+    fn effective_average_clamps_like_the_ledger() {
+        // Bar 20 => credited range [10, 60]. A 5 tok/s sample floors to 10,
+        // a 200 tok/s sample caps at 60, 30 stays put.
+        let samples = [5.0, 30.0, 200.0];
+        let eff = effective_average(&samples, Some(20.0));
+        // (10 + 30 + 60) / 3 = 33.33...
+        assert!((eff - 100.0 / 3.0).abs() < 1e-9, "eff={eff}");
+    }
+
+    #[test]
+    fn effective_average_cap_never_below_floor() {
+        // Degenerate bar: cap < MIN_CREDIT_TPS must not panic (clamp with
+        // min > max). The cap lifts to the floor, so every sample earns floor.
+        let samples = [2.0, 8.0];
+        let eff = effective_average(&samples, Some(1.0));
+        assert!((eff - 10.0).abs() < 1e-9, "eff={eff}");
+    }
+
+    #[test]
+    fn effective_average_empty_is_zero() {
+        assert_eq!(effective_average(&[], None), 0.0);
+        assert_eq!(effective_average(&[], Some(50.0)), 0.0);
+    }
+
+    #[test]
+    fn prefill_samples_are_sanity_checked() {
+        let mut speed = Speed::default();
+        speed.record_prefill(f64::NAN);
+        speed.record_prefill(0.0);
+        speed.record_prefill(-5.0);
+        speed.record_prefill(f64::INFINITY);
+        speed.record_prefill(MAX_SPEED + 1.0);
+        assert!(speed.prefill.is_empty(), "insane values rejected");
+        speed.record_prefill(120.5);
+        assert_eq!(speed.prefill.len(), 1);
+        assert_eq!(*speed.prefill.front().unwrap(), 120.5);
+    }
+
+    #[test]
+    fn prefill_samples_keep_last_owner_samples() {
+        let mut speed = Speed::default();
+        for i in 0..(OWNER_SAMPLES + 5) {
+            speed.record_prefill(i as f64 + 1.0);
+        }
+        assert_eq!(speed.prefill.len(), OWNER_SAMPLES);
+        // Oldest dropped: the deque holds the newest OWNER_SAMPLES values
+        // (pushed 1.0..=15.0 => keeps 6.0..=15.0).
+        let first = (OWNER_SAMPLES + 5) as f64 - OWNER_SAMPLES as f64 + 1.0;
+        let last = (OWNER_SAMPLES + 5) as f64;
+        assert_eq!(speed.prefill.front(), Some(&first));
+        assert_eq!(speed.prefill.back(), Some(&last));
+    }
+}
+
+#[cfg(test)]
+mod timing_tests {
+    use super::*;
+
+    fn temp_path(tag: &str) -> std::path::PathBuf {
+        let mut p = std::env::temp_dir();
+        p.push(format!("sched-timing-{tag}-{}.json", std::process::id()));
+        let _ = std::fs::remove_file(&p);
+        p
+    }
+
+    #[test]
+    fn timing_accumulates_prefill_and_generation() {
+        let mut timing = Timing::default();
+        timing.record(0.25, 0.75, Some(5), 10);
+        timing.record(1.0, 3.0, Some(100), 40);
+        assert_eq!(timing.jobs, 2);
+        assert!((timing.prefill_secs - 1.25).abs() < 1e-9);
+        assert!((timing.generation_secs - 3.75).abs() < 1e-9);
+        assert_eq!(timing.prefill_tokens, 105);
+        assert_eq!(timing.generation_tokens, 50);
+        // A job without usage info still splits time; token counts stay 0.
+        timing.record(0.5, 0.5, None, 7);
+        assert_eq!(timing.jobs, 3);
+        assert_eq!(timing.prefill_tokens, 105);
+        assert_eq!(timing.generation_tokens, 57);
+    }
+
+    #[test]
+    fn timing_rejects_insane_values() {
+        let mut timing = Timing::default();
+        timing.record(f64::NAN, 1.0, None, 1);
+        timing.record(0.0, 1.0, None, 1);
+        timing.record(-1.0, 1.0, None, 1);
+        timing.record(1.0, f64::INFINITY, None, 1);
+        timing.record(1.0, -1.0, None, 1);
+        assert_eq!(timing.jobs, 0, "insane splits rejected");
+        // Zero generation time is legitimate (prefill-only job); negative is
+        // not.
+        timing.record(1.0, 0.0, None, 0);
+        assert_eq!(timing.jobs, 1);
+    }
+
+    #[test]
+    fn timing_json_is_null_until_there_is_measured_time() {
+        let empty = timing_json(&Timing::default());
+        assert_eq!(empty["jobs"], 0);
+        assert!(empty["prefill_pct"].is_null(), "no measurement => null, never NaN");
+        assert!(empty["generation_pct"].is_null());
+        assert!(empty["prefill_tok_s"].is_null());
+        assert!(empty["generation_tok_s"].is_null());
+
+        let mut timing = Timing::default();
+        timing.record(0.5, 1.5, Some(100), 30);
+        let json = timing_json(&timing);
+        assert!((json["prefill_pct"].as_f64().unwrap() - 0.25).abs() < 1e-9);
+        assert!((json["generation_pct"].as_f64().unwrap() - 0.75).abs() < 1e-9);
+        assert!((json["prefill_tok_s"].as_f64().unwrap() - 200.0).abs() < 1e-9);
+        assert!((json["generation_tok_s"].as_f64().unwrap() - 20.0).abs() < 1e-9);
+    }
+
+    /// Minimal RelayCore (same shape as the contribution fixture) for driving
+    /// record_stats/status deterministically.
+    fn fixture() -> Arc<RelayCore> {
+        Arc::new(RelayCore {
+            inner: Mutex::new(Core::default()),
+            waiting: AtomicUsize::new(0),
+            cooldown_minutes: AtomicU64::new(0),
+            usage: Arc::new(UsageStore::open(temp_path("usage")).unwrap()),
+            ledger: Arc::new(LedgerStore::open(temp_path("ledger")).unwrap()),
+            exchange: Arc::new(ExchangeStore::open(temp_path("exchange")).unwrap()),
+            availability: Arc::new(AvailabilityStore::open(temp_path("availability")).unwrap()),
+            abuse: Arc::new(AbuseMonitor::open(temp_path("abuse")).unwrap()),
+            preempt_cooldown_ms: AtomicU64::new(30_000),
+            comms_tx: mpsc::unbounded_channel().0,
+            failover_attempts: 2,
+            auto_pause_suspensions: 0,
+            changed: Notify::new(),
+        })
+    }
+
+    #[test]
+    fn repeated_suspension_rounds_auto_pause_the_worker() {
+        // Dec 22 2026 (Doug): a worker that keeps failing WITHOUT a single
+        // success must eventually be quarantined (paused, like a manual
+        // dashboard pause) instead of being re-admitted forever at the
+        // backoff ladder's 1h cap. Field case: aaron-pc burned jobs all day.
+        let core = Arc::new(RelayCore {
+            inner: Mutex::new(Core::default()),
+            waiting: AtomicUsize::new(0),
+            cooldown_minutes: AtomicU64::new(0),
+            usage: Arc::new(UsageStore::open(temp_path("usage-ap")).unwrap()),
+            ledger: Arc::new(LedgerStore::open(temp_path("ledger-ap")).unwrap()),
+            exchange: Arc::new(ExchangeStore::open(temp_path("exchange-ap")).unwrap()),
+            availability: Arc::new(AvailabilityStore::open(temp_path("avail-ap")).unwrap()),
+            abuse: Arc::new(AbuseMonitor::open(temp_path("abuse-ap")).unwrap()),
+            preempt_cooldown_ms: AtomicU64::new(30_000),
+            comms_tx: mpsc::unbounded_channel().0,
+            failover_attempts: 2,
+            auto_pause_suspensions: 3,
+            changed: Notify::new(),
+        });
+        let (tx, _rx) = mpsc::unbounded_channel();
+        let worker = Arc::new(WorkerState::new(
+            "w-auto-pause".to_string(), "owner".to_string(), 1,
+            vec!["m".to_string()], HashMap::new(), HashMap::new(), tx));
+
+        // Three full ladder rounds: BAD_STRIKES failures each; force each
+        // previous suspension to have expired so every round is a fresh rung.
+        for round in 1..=3u32 {
+            worker.suspended_until.store(0, Ordering::Relaxed);
+            for _ in 0..3 {
+                core.note_failure(&worker, "worker_error");
+            }
+            assert_eq!(worker.suspensions.load(Ordering::Relaxed), round);
+            assert_eq!(
+                worker.paused.load(Ordering::Relaxed),
+                round >= 3,
+                "auto-paused exactly at the third unrecovered suspension round"
+            );
+        }
+        // A success (note_success) resets the ladder — an auto-paused worker
+        // is recovered the same way as a manual one: un-pause on the dashboard.
+        core.note_success(&worker);
+        assert_eq!(worker.suspensions.load(Ordering::Relaxed), 0);
+    }
+
+    #[test]
+    fn record_stats_fills_worker_timing_and_status() {
+        let core = fixture();
+        let (tx, _rx) = mpsc::unbounded_channel();
+        let worker = core.attach(WorkerState::new(
+            "w1".to_string(), "alice".to_string(), 1,
+            vec!["m".to_string()], HashMap::new(), HashMap::new(), tx)).unwrap();
+        let (session, _rx) = Session::new(
+            Some("alice".to_string()), None, 0, "fast".to_string(), None, false,
+            "m".to_string(), serde_json::json!({"max_tokens": 100}), JobKind::Chat);
+        let lease = Arc::new(Lease::new(session, worker.id.clone()));
+        // 100 completion tokens in 4s, 1s to first token, 500 prompt tokens
+        // (200 cached): prefill 25% / generation 75%.
+        core.record_stats(&lease, 100, 4.0, Some(500), Some(200), Some(1.0));
+        let timing = worker.timing_view();
+        assert_eq!(timing.jobs, 1);
+        assert!((timing.prefill_secs - 1.0).abs() < 1e-9);
+        assert!((timing.generation_secs - 3.0).abs() < 1e-9);
+        assert_eq!(timing.prefill_tokens, 500);
+        assert_eq!(timing.generation_tokens, 100);
+        // Jobs without ttft (non-streaming) cannot be split: no contribution.
+        core.record_stats(&lease, 50, 2.0, Some(100), None, None);
+        assert_eq!(worker.timing_view().jobs, 1);
+        // The status JSON carries the split for this worker.
+        let status = core.status();
+        let timing = &status["workers"][0]["timing"];
+        assert!((timing["prefill_pct"].as_f64().unwrap() - 0.25).abs() < 1e-9);
+        assert!((timing["generation_pct"].as_f64().unwrap() - 0.75).abs() < 1e-9);
+        assert!((timing["prefill_tok_s"].as_f64().unwrap() - 500.0).abs() < 1e-9);
+        assert!((timing["generation_tok_s"].as_f64().unwrap() - (100.0 / 3.0)).abs() < 1e-9);
+    }
+
+    #[test]
+    fn record_stats_ignores_overbudget_and_insane_ttft() {
+        let core = fixture();
+        let (tx, _rx) = mpsc::unbounded_channel();
+        let worker = core.attach(WorkerState::new(
+            "w1".to_string(), "alice".to_string(), 1,
+            vec!["m".to_string()], HashMap::new(), HashMap::new(), tx)).unwrap();
+        let (session, _rx) = Session::new(
+            Some("alice".to_string()), None, 0, "fast".to_string(), None, false,
+            "m".to_string(), serde_json::json!({}), JobKind::Chat);
+        let lease = Arc::new(Lease::new(session, worker.id.clone()));
+        // ttft not strictly before completion: no split.
+        core.record_stats(&lease, 10, 1.0, Some(5), None, Some(1.0));
+        // Beyond the job budget: no split.
+        core.record_stats(&lease, 10, JOB.as_secs_f64() + 1.0, Some(5), None, Some(0.5));
+        assert_eq!(worker.timing_view().jobs, 0);
+    }
+
+    #[test]
+    fn lifecycle_reconciles_relay_time_against_backend_time() {
+        let mut timing = Timing::default();
+        // A = 2.0s relay-side, B = 1.5s backend => 0.5s overhead.
+        timing.record_lifecycle(2.0, 1.5);
+        timing.record_lifecycle(1.0, 0.25);
+        assert_eq!(timing.relay_jobs, 2);
+        assert!((timing.relay_secs - 3.0).abs() < 1e-9);
+        assert!((timing.backend_secs - 1.75).abs() < 1e-9);
+        assert!((timing.overhead_secs - 1.25).abs() < 1e-9);
+        // Zero-overhead job (perfect reconciliation) is legitimate.
+        timing.record_lifecycle(1.0, 1.0);
+        assert_eq!(timing.relay_jobs, 3);
+        assert!((timing.overhead_secs - 1.25).abs() < 1e-9);
+        // The backend split counters are untouched by lifecycle records.
+        assert_eq!(timing.jobs, 0);
+    }
+
+    #[test]
+    fn lifecycle_rejects_insane_or_impossible_reconciliation() {
+        let mut timing = Timing::default();
+        timing.record_lifecycle(f64::NAN, 1.0);
+        timing.record_lifecycle(0.0, 1.0);
+        timing.record_lifecycle(-1.0, 1.0);
+        timing.record_lifecycle(f64::INFINITY, 1.0);
+        timing.record_lifecycle(1.0, f64::NAN);
+        timing.record_lifecycle(1.0, -1.0);
+        // Backend time outlasting the whole relay request is impossible:
+        // the sample is dropped rather than reporting negative overhead.
+        timing.record_lifecycle(0.5, 1.0);
+        assert_eq!(timing.relay_jobs, 0);
+        // Zero backend time (instant job) with real relay time is fine:
+        // the whole request time is overhead.
+        timing.record_lifecycle(0.1, 0.0);
+        assert_eq!(timing.relay_jobs, 1);
+        assert!((timing.overhead_secs - 0.1).abs() < 1e-9);
+    }
+
+    #[test]
+    fn lifecycle_json_is_null_until_jobs_are_reconciled() {
+        let empty = timing_json(&Timing::default());
+        assert_eq!(empty["relay_jobs"], 0);
+        assert!(empty["work_pct"].is_null(), "no reconciliation => null, never NaN");
+        assert!(empty["overhead_pct"].is_null());
+        assert!(empty["avg_relay_secs"].is_null());
+        assert!(empty["avg_overhead_secs"].is_null());
+
+        let mut timing = Timing::default();
+        timing.record_lifecycle(2.0, 1.0);
+        let json = timing_json(&timing);
+        assert!((json["work_pct"].as_f64().unwrap() - 0.5).abs() < 1e-9);
+        assert!((json["overhead_pct"].as_f64().unwrap() - 0.5).abs() < 1e-9);
+        assert!((json["avg_relay_secs"].as_f64().unwrap() - 2.0).abs() < 1e-9);
+        assert!((json["avg_backend_secs"].as_f64().unwrap() - 1.0).abs() < 1e-9);
+        assert!((json["avg_overhead_secs"].as_f64().unwrap() - 1.0).abs() < 1e-9);
+    }
+
+    #[test]
+    fn record_stats_stashes_backend_time_for_lifecycle_reconciliation() {
+        let core = fixture();
+        let (tx, _rx) = mpsc::unbounded_channel();
+        let worker = core.attach(WorkerState::new(
+            "w1".to_string(), "alice".to_string(), 1,
+            vec!["m".to_string()], HashMap::new(), HashMap::new(), tx)).unwrap();
+        let (session, _rx) = Session::new(
+            Some("alice".to_string()), None, 0, "fast".to_string(), None, false,
+            "m".to_string(), serde_json::json!({}), JobKind::Chat);
+        let lease = Arc::new(Lease::new(session, worker.id.clone()));
+        // No Stats frame yet: nothing to reconcile against.
+        core.record_lifecycle(&lease);
+        assert_eq!(worker.timing_view().relay_jobs, 0);
+        // Stats arrives: the backend job time is stashed on the lease.
+        core.record_stats(&lease, 10, 0.01, Some(5), None, None);
+        // Wait past the stashed backend time so the relay-side clock is
+        // strictly larger (the sleep guarantees at least the span elapsed).
+        std::thread::sleep(Duration::from_millis(50));
+        core.record_lifecycle(&lease);
+        let timing = worker.timing_view();
+        assert_eq!(timing.relay_jobs, 1);
+        assert!((timing.backend_secs - 0.01).abs() < 1e-9);
+        assert!(timing.relay_secs >= 0.05, "relay clock ran at least the sleep");
+        assert!(timing.overhead_secs > 0.0);
+        assert!((timing.overhead_secs - (timing.relay_secs - 0.01)).abs() < 1e-9);
+    }
+}
+
+#[cfg(test)]
+mod contribution_tests {
+    use super::*;
+
+    fn temp_path(tag: &str) -> std::path::PathBuf {
+        let mut p = std::env::temp_dir();
+        p.push(format!("sched-contrib-{tag}-{}.json", std::process::id()));
+        let _ = std::fs::remove_file(&p);
+        p
+    }
+
+    struct Fixture {
+        core: Arc<RelayCore>,
+        exchange: Arc<ExchangeStore>,
+        availability: Arc<AvailabilityStore>,
+    }
+
+    /// A RelayCore built directly (no spawned tasks) with fresh temp stores —
+    /// unit tests drive admit()/capacity() deterministically.
+    fn fixture(tag: &str) -> Fixture {
+        let ledger = Arc::new(LedgerStore::open(temp_path(&format!("{tag}-ledger"))).unwrap());
+        let exchange = Arc::new(ExchangeStore::open(temp_path(&format!("{tag}-exchange"))).unwrap());
+        let availability = Arc::new(AvailabilityStore::open(temp_path(&format!("{tag}-avail"))).unwrap());
+        let abuse = Arc::new(AbuseMonitor::open(temp_path(&format!("{tag}-abuse"))).unwrap());
+        let usage = Arc::new(UsageStore::open(temp_path(&format!("{tag}-usage"))).unwrap());
+        let core = Arc::new(RelayCore {
+            inner: Mutex::new(Core::default()),
+            waiting: AtomicUsize::new(0),
+            cooldown_minutes: AtomicU64::new(0),
+            usage,
+            ledger,
+            exchange: exchange.clone(),
+            availability: availability.clone(),
+            abuse,
+            preempt_cooldown_ms: AtomicU64::new(30_000),
+            comms_tx: mpsc::unbounded_channel().0,
+            failover_attempts: 2,
+            auto_pause_suspensions: 0,
+            changed: Notify::new(),
+        });
+        Fixture { core, exchange, availability }
+    }
+
+    fn add_worker(f: &Fixture, owner: &str, name: &str, slots: u32) {
+        let (tx, _rx) = mpsc::unbounded_channel();
+        let w = WorkerState::new(
+            name.to_string(), owner.to_string(), slots,
+            vec!["m".to_string()], HashMap::new(), HashMap::new(), tx);
+        f.core.attach(w).unwrap();
+    }
+
+    fn session(caller: &str) -> Arc<Session> {
+        let (session, _rx) = Session::new(
+            Some(caller.to_string()), None, 0, "fast".to_string(), None, false,
+            "m".to_string(), serde_json::json!({"max_tokens": 100}), JobKind::Chat);
+        session
+    }
+
+    fn load(avail: usize, credit: usize) -> CallerLoad {
+        CallerLoad { active: avail + credit, avail, credit }
+    }
+
+    /// Spec test #1: a sole contributing requester can use ALL compatible spare
+    /// capacity, even with a negative exchange balance. Negative balance is
+    /// not a debt — it must not restrict spare-capacity use.
+    #[test]
+    fn admit_solo_requester_gets_all_even_with_negative_balance() {
+        let f = fixture("solo");
+        add_worker(&f, "bob", "w1", 1);
+        add_worker(&f, "bob", "w2", 1);
+        // alice has consumed 1000 credit-units and supplied nothing: balance < 0.
+        f.exchange.record_exchange("bob", "alice", 1000.0, "e1");
+        assert!(f.exchange.balance("alice") < 0.0, "alice is in the red");
+        let mut core = f.core.lock();
+        core.caller_load.insert("alice".to_string(), load(1, 0));
+        let s = session("alice");
+        // Sole requester: admitted via the availability share at any load.
+        for used in 0..4usize {
+            core.caller_load.get_mut("alice").unwrap().active = used;
+            core.caller_load.get_mut("alice").unwrap().avail = used;
+            let d = f.core.admit("alice", &s, &core);
+            assert!(matches!(d, Admit::Avail),
+                "solo requester with negative balance must be admitted (used={used})");
+        }
+    }
+
+    /// Spec test #5: equal availability scores produce equal basic shares.
+    #[test]
+    fn admit_equal_availability_scores_get_equal_share() {
+        let f = fixture("equal");
+        for i in 0..4 { add_worker(&f, "bob", &format!("w{i}"), 1); } // capacity 4
+        let now = epoch();
+        f.availability.begin("alice", "a1", 100.0, now - 100.0);
+        f.availability.begin("bob", "b1", 100.0, now - 100.0);
+        let mut core = f.core.lock();
+        core.caller_load.insert("alice".to_string(), load(1, 0));
+        core.caller_load.insert("bob".to_string(), load(1, 0));
+        f.core.waiting.store(1, Ordering::Relaxed); // contention
+        let sa = session("alice");
+        // Equal scores, both active => equal entitlement (2 of 4 each). At
+        // their own entitlement neither leaves a surplus: both wait.
+        core.caller_load.get_mut("alice").unwrap().avail = 2;
+        core.caller_load.get_mut("bob").unwrap().avail = 2;
+        assert!(matches!(f.core.admit("alice", &sa, &core), Admit::Wait),
+            "at entitlement: no surplus and no legacy entitlement => wait");
+        assert!(matches!(f.core.admit("bob", &session("bob"), &core), Admit::Wait));
+        // One below entitlement => admitted.
+        core.caller_load.get_mut("alice").unwrap().avail = 1;
+        assert!(matches!(f.core.admit("alice", &sa, &core), Admit::Avail));
+        core.caller_load.get_mut("bob").unwrap().avail = 1;
+        assert!(matches!(f.core.admit("bob", &session("bob"), &core), Admit::Avail));
+    }
+
+    /// Spec test #6: negative balances do not reduce basic service shares.
+    #[test]
+    fn admit_negative_balance_does_not_reduce_share() {
+        let f = fixture("negative");
+        for i in 0..4 { add_worker(&f, "bob", &format!("w{i}"), 1); }
+        let now = epoch();
+        f.availability.begin("alice", "a1", 100.0, now - 100.0);
+        f.availability.begin("bob", "b1", 100.0, now - 100.0);
+        // alice is deeply negative (consumed from carol); bob stays at zero.
+        f.exchange.record_exchange("carol", "alice", 50_000.0, "debt1");
+        assert!(f.exchange.balance("alice") < -49_000.0);
+        assert_eq!(f.exchange.balance("bob"), 0.0);
+        let mut core = f.core.lock();
+        core.caller_load.insert("alice".to_string(), load(1, 0));
+        core.caller_load.insert("bob".to_string(), load(1, 0));
+        f.core.waiting.store(1, Ordering::Relaxed);
+        let sa = session("alice");
+        let sb = session("bob");
+        // Both have identical caps (2): alice's negative balance did not shrink hers.
+        core.caller_load.get_mut("alice").unwrap().avail = 1;
+        core.caller_load.get_mut("bob").unwrap().avail = 1;
+        assert!(matches!(f.core.admit("alice", &sa, &core), Admit::Avail));
+        assert!(matches!(f.core.admit("bob", &sb, &core), Admit::Avail));
+        core.caller_load.get_mut("alice").unwrap().avail = 2;
+        core.caller_load.get_mut("bob").unwrap().avail = 2;
+        assert!(matches!(f.core.admit("alice", &sa, &core), Admit::Wait));
+        assert!(matches!(f.core.admit("bob", &sb, &core), Admit::Wait));
+    }
+
+    /// Design §5.1 / §7 test #1 (the core Doug rule): a credit holder under
+    /// contention is admitted AHEAD of a general requester. Capacity 2,
+    /// alice (general, no credits) and carol (credit holder, +5000 earned)
+    /// are both active: the credit class claims both slots (carol's demand =
+    /// her active lease + this arrival), alice's general share drops to 0 so
+    /// she queues, and carol is admitted on the credit path (reservation
+    /// held) — Allocation::Credit is reachable again.
+    #[test]
+    fn admit_credit_holder_admitted_ahead_of_general_under_contention() {
+        let f = fixture("priority");
+        add_worker(&f, "bob", "w1", 2); // capacity 2
+        let now = epoch();
+        f.availability.begin("alice", "a1", 100.0, now - 100.0);
+        // carol earned 5000 credit-units (supplied work to bob).
+        f.exchange.record_exchange("carol", "bob", 5000.0, "earn-carol");
+        assert!(f.exchange.balance("carol") > 4999.0);
+        let mut core = f.core.lock();
+        // alice (general) holds 1 general lease; carol (credit holder) holds
+        // 1 credit lease and is requesting another.
+        core.caller_load.insert("alice".to_string(), load(1, 0));
+        core.caller_load.insert("carol".to_string(), load(0, 1));
+        f.core.waiting.store(1, Ordering::Relaxed);
+        let d = f.core.admit("carol", &session("carol"), &core);
+        assert!(matches!(d, Admit::Credit(_)),
+            "credit holder must be admitted (credit path) under contention, got {d:?}");
+        // The credit claim (carol's active lease + arrival = 2) leaves the
+        // general class zero capacity: alice — admitted on this pool when no
+        // credit holder competes — now queues.
+        let d = f.core.admit("alice", &session("alice"), &core);
+        assert!(matches!(d, Admit::Wait),
+            "general requester queues behind the credit-class claim, got {d:?}");
+    }
+
+    /// Design §5.1 / §7 test #2: two credit holders splitting the credit
+    /// claim do so proportionally to earned balance — 3:1 balances produce a
+    /// 3:1 entitlement ratio (entitlements 6 and 2 on capacity 8), and the
+    /// admission cap sits exactly at each holder's entitlement.
+    #[test]
+    fn admit_credit_holders_split_by_balance_three_to_one() {
+        let f = fixture("credit-ratio");
+        add_worker(&f, "bob", "w1", 8); // capacity 8
+        f.exchange.record_exchange("carol", "bob", 3000.0, "c3000");
+        f.exchange.record_exchange("dave", "bob", 1000.0, "d1000");
+        let mut core = f.core.lock();
+        // Both credit holders at their entitlement (6 and 2 of 8).
+        core.caller_load.insert("carol".to_string(), load(0, 6));
+        core.caller_load.insert("dave".to_string(), load(0, 2));
+        f.core.waiting.store(1, Ordering::Relaxed);
+        assert!(matches!(f.core.admit("carol", &session("carol"), &core), Admit::Wait),
+            "carol caps at 3/4 of the credit claim (6 of 8)");
+        assert!(matches!(f.core.admit("dave", &session("dave"), &core), Admit::Wait),
+            "dave caps at 1/4 of the credit claim (2 of 8)");
+        // One slot below entitlement each => admitted on the credit path.
+        core.caller_load.insert("dave".to_string(), load(0, 1));
+        assert!(matches!(f.core.admit("dave", &session("dave"), &core), Admit::Credit(_)));
+        core.caller_load.insert("dave".to_string(), load(0, 2));
+        core.caller_load.insert("carol".to_string(), load(0, 5));
+        assert!(matches!(f.core.admit("carol", &session("carol"), &core), Admit::Credit(_)));
+    }
+
+    /// Design §5.1 / §7 test #2: equal balances split the credit claim 50/50
+    /// (entitlement 4 and 4 on capacity 8).
+    #[test]
+    fn admit_credit_holders_equal_balances_split_fifty_fifty() {
+        let f = fixture("credit-even");
+        add_worker(&f, "bob", "w1", 8); // capacity 8
+        f.exchange.record_exchange("carol", "bob", 2000.0, "c2000");
+        f.exchange.record_exchange("dave", "bob", 2000.0, "d2000");
+        let mut core = f.core.lock();
+        core.caller_load.insert("carol".to_string(), load(0, 4));
+        core.caller_load.insert("dave".to_string(), load(0, 4));
+        f.core.waiting.store(1, Ordering::Relaxed);
+        assert!(matches!(f.core.admit("carol", &session("carol"), &core), Admit::Wait),
+            "carol caps at half the claim (4 of 8)");
+        assert!(matches!(f.core.admit("dave", &session("dave"), &core), Admit::Wait),
+            "dave caps at half the claim (4 of 8)");
+        core.caller_load.insert("carol".to_string(), load(0, 3));
+        assert!(matches!(f.core.admit("carol", &session("carol"), &core), Admit::Credit(_)));
+    }
+
+    /// Design §5.1: the general class gets total capacity minus the credit
+    /// class's claim (the idle capacity left over), split by the existing
+    /// availability-entitlement math.
+    #[test]
+    fn admit_general_class_capacity_is_total_minus_credit_claim() {
+        let f = fixture("general-left");
+        add_worker(&f, "bob", "w1", 4); // capacity 4
+        let now = epoch();
+        f.availability.begin("alice", "a1", 100.0, now - 100.0);
+        f.exchange.record_exchange("carol", "bob", 5000.0, "earn-carol");
+        let mut core = f.core.lock();
+        // carol holds 1 active credit lease => the credit-class claim is 1
+        // when a general requester asks (her existing demand), leaving the
+        // general class 4 - 1 = 3 slots.
+        core.caller_load.insert("carol".to_string(), load(0, 1));
+        core.caller_load.insert("alice".to_string(), load(1, 0));
+        f.core.waiting.store(1, Ordering::Relaxed);
+        core.caller_load.get_mut("alice").unwrap().avail = 2;
+        assert!(matches!(f.core.admit("alice", &session("alice"), &core), Admit::Avail),
+            "alice under her 3-slot general share is admitted");
+        core.caller_load.get_mut("alice").unwrap().avail = 3;
+        assert!(matches!(f.core.admit("alice", &session("alice"), &core), Admit::Wait),
+            "alice at the 3-slot general share waits");
+    }
+
+    /// Acceptance (correction Dec 19 2026): unused shares redistribute among
+    /// active requesters. A and B are active with contribution weights 1/3
+    /// and 2/3 (entitlements 3 and 6 of 9); when one is idle the other's
+    /// effective cap exceeds their own baseline share.
+    #[test]
+    fn admit_unused_share_redistributes_to_active_requester() {
+        let f = fixture("redistrib");
+        for i in 0..9 { add_worker(&f, "bob", &format!("w{i}"), 1); } // capacity 9
+        let now = epoch();
+        f.availability.begin("alice", "a1", 100.0, now - 100.0); // weight 1/3 => 3
+        f.availability.begin("bob", "b1", 200.0, now - 100.0);   // weight 2/3 => 6
+        let mut core = f.core.lock();
+        core.caller_load.insert("alice".to_string(), load(1, 0));
+        core.caller_load.insert("bob".to_string(), load(1, 0));
+        f.core.waiting.store(1, Ordering::Relaxed);
+        // alice is active but idle (using 0 of her 3); bob requesting beyond
+        // his 2/3 baseline share (avail 7 > entitlement 6).
+        core.caller_load.get_mut("alice").unwrap().avail = 0;
+        core.caller_load.get_mut("bob").unwrap().avail = 7;
+        assert!(matches!(f.core.admit("bob", &session("bob"), &core), Admit::Avail),
+            "bob absorbs alice's unused 1/3 share (effective cap 9 > 6)");
+        // Symmetrically: bob idle, alice requesting beyond her 1/3 share.
+        core.caller_load.get_mut("bob").unwrap().avail = 0;
+        core.caller_load.get_mut("alice").unwrap().avail = 5;
+        assert!(matches!(f.core.admit("alice", &session("alice"), &core), Admit::Avail),
+            "alice absorbs bob's unused 2/3 share (effective cap 9 > 3)");
+    }
+
+    /// Acceptance (correction Dec 19 2026): a 1:2 contribution ratio yields
+    /// roughly 1:2 service when both members are active under contention.
+    /// Scores s and 2s on capacity 9 => entitlements 3 and 6.
+    #[test]
+    fn admit_contribution_ratio_two_to_one_gets_two_to_one_service() {
+        let f = fixture("ratio");
+        for i in 0..9 { add_worker(&f, "bob", &format!("w{i}"), 1); } // capacity 9
+        let now = epoch();
+        f.availability.begin("alice", "a1", 100.0, now - 100.0); // score s
+        f.availability.begin("bob", "b1", 200.0, now - 100.0);   // score 2s
+        let mut core = f.core.lock();
+        core.caller_load.insert("alice".to_string(), load(1, 0));
+        core.caller_load.insert("bob".to_string(), load(1, 0));
+        f.core.waiting.store(1, Ordering::Relaxed);
+        // Both at their entitlement: each waits (no surplus).
+        core.caller_load.get_mut("alice").unwrap().avail = 3;
+        core.caller_load.get_mut("bob").unwrap().avail = 6;
+        assert!(matches!(f.core.admit("alice", &session("alice"), &core), Admit::Wait),
+            "alice caps at 1/3 of 9 = 3");
+        assert!(matches!(f.core.admit("bob", &session("bob"), &core), Admit::Wait),
+            "bob caps at 2/3 of 9 = 6");
+        // One below entitlement: admitted.
+        core.caller_load.get_mut("alice").unwrap().avail = 2;
+        assert!(matches!(f.core.admit("alice", &session("alice"), &core), Admit::Avail));
+        core.caller_load.get_mut("bob").unwrap().avail = 5;
+        assert!(matches!(f.core.admit("bob", &session("bob"), &core), Admit::Avail));
+    }
+
+    /// Spec test #10: additional connections do not increase a member's share.
+    #[test]
+    fn admit_additional_connections_do_not_increase_share() {
+        let f = fixture("conns");
+        for i in 0..4 { add_worker(&f, "bob", &format!("w{i}"), 1); }
+        let now = epoch();
+        f.availability.begin("alice", "a1", 100.0, now - 100.0);
+        f.availability.begin("bob", "b1", 100.0, now - 100.0);
+        let mut core = f.core.lock();
+        // alice opens three connections (three active leases); bob is active
+        // with one connection, using 1 of his 2-slot entitlement.
+        core.caller_load.insert("alice".to_string(), load(3, 0));
+        core.caller_load.insert("bob".to_string(), load(1, 0));
+        f.core.waiting.store(1, Ordering::Relaxed);
+        // bob's unused share is 1, so alice's effective cap is 2 + 1 = 3; her
+        // three connections do not raise it beyond that.
+        assert!(matches!(f.core.admit("alice", &session("alice"), &core), Admit::Wait),
+            "extra connections must not raise entitlement (3 active == effective cap 3)");
+        // bob keeps his share.
+        assert!(matches!(f.core.admit("bob", &session("bob"), &core), Admit::Avail));
+    }
+
+    /// Spec test #15 (decision level): a new requester gets served under
+    /// contention — admitted via the availability share at the next request
+    /// boundary, with no ahead-of-history catch-up penalty.
+    #[test]
+    fn admit_new_requester_is_served_under_contention() {
+        let f = fixture("newcomer");
+        for i in 0..4 { add_worker(&f, "bob", &format!("w{i}"), 1); }
+        let now = epoch();
+        f.availability.begin("alice", "a1", 100.0, now - 100.0);
+        f.availability.begin("bob", "b1", 100.0, now - 100.0);
+        let mut core = f.core.lock();
+        core.caller_load.insert("alice".to_string(), load(1, 0));
+        core.caller_load.insert("bob".to_string(), load(1, 0));
+        f.core.waiting.store(1, Ordering::Relaxed);
+        // carol is new (not in caller_load, no availability score yet).
+        let d = f.core.admit("carol", &session("carol"), &core);
+        assert!(matches!(d, Admit::Avail), "newcomer is admitted (basic share floor >= 1)");
+    }
+
+    /// Dashboard contract: capacity() reports live workers/slots/tok/s using
+    /// measured chat speeds (a benchmark probe alone contributes 0).
+    #[test]
+    fn capacity_reflects_workers_slots_and_measured_speeds() {
+        let f = fixture("capacity");
+        add_worker(&f, "alice", "w1", 2);
+        add_worker(&f, "bob", "w2", 1);
+        add_worker(&f, "carol", "w3", 1);
+        {
+            let core = f.core.lock();
+            for w in core.workers.values() {
+                match w.name.as_str() {
+                    // Only a benchmark sample: contributes 0 tok/s.
+                    "w1" => w.record(JobKind::Benchmark, 40.0),
+                    // Chat samples: contributes the mean (25).
+                    "w2" => w.record(JobKind::Chat, 25.0),
+                    // Timing samples beat raw chat samples: 100 / 2.0 = 50.
+                    "w3" => {
+                        w.record_timing(0.5, 2.0, Some(10), 100);
+                        w.record(JobKind::Chat, 999.0);
+                    }
+                    _ => {}
+                }
+            }
+        }
+        let cap = f.core.capacity();
+        assert_eq!(cap.workers_online, 3);
+        assert_eq!(cap.workers_available, 3);
+        assert_eq!(cap.total_slots, 4);
+        assert_eq!(cap.available_slots, 4);
+        // 0 (benchmark only) + 25 (chat) + 50 (decode timing) = 75.
+        assert!((cap.total_tok_s - 75.0).abs() < 1e-9, "total={}", cap.total_tok_s);
+        // Slots math: 0*2 + 25*1 + 50*1 = 75.
+        assert!((cap.available_tok_s - 75.0).abs() < 1e-9,
+            "available={}", cap.available_tok_s);
+        // All slots free => network 100% idle on both throughput and slots.
+        assert!((cap.idle_tok_s_pct - 100.0).abs() < 1e-9, "idle tok/s pct={}", cap.idle_tok_s_pct);
+        assert!((cap.idle_slots_pct - 100.0).abs() < 1e-9, "idle slots pct={}", cap.idle_slots_pct);
+
+        // With one of w3's slot busy: slot-weighted capacity = 0*2 + 25*1 + 50*1
+        // = 75; available = 0*2 + 25*1 + 50*0 = 25 => 33.33%; slots 3/4 = 75%.
+        {
+            let core = f.core.lock();
+            let w = core.workers.values().find(|w| w.name == "w3").unwrap();
+            w.job_count.store(1, Ordering::Relaxed);
+        }
+        let cap = f.core.capacity();
+        assert_eq!(cap.available_slots, 3);
+        assert!((cap.idle_slots_pct - 75.0).abs() < 1e-9, "idle slots pct={}", cap.idle_slots_pct);
+        assert!((cap.idle_tok_s_pct - 25.0 / 75.0 * 100.0).abs() < 1e-6,
+            "idle tok/s pct={}", cap.idle_tok_s_pct);
+    }
+
+    /// A benchmark probe alone never feeds the availability score.
+    #[test]
+    fn effective_tps_ignores_benchmark_probe() {
+        let f = fixture("effective-tps-bench");
+        add_worker(&f, "alice", "w1", 1);
+        let core = f.core.lock();
+        let w = core.workers.values().next().unwrap();
+        w.record(JobKind::Benchmark, 40.0);
+        assert_eq!(w.effective_tps(None), 0.0);
+        w.record(JobKind::Chat, 25.0);
+        assert!((w.effective_tps(None) - 25.0).abs() < 1e-9);
+    }
+
+    // --- Earned Credits + bump preemption (design Dec 21 2026) ---------------
+
+    /// Design §5.3 / §7 test #6: earned_credits is the single canonical
+    /// number = exchange balance + contribution spendable. Either store
+    /// positive counts; the two stores add; a negative exchange balance
+    /// offsets the contribution side in the sum.
+    #[test]
+    fn earned_credits_sums_exchange_and_contribution_stores() {
+        let f = fixture("earned");
+        assert_eq!(f.core.earned_credits("nobody"), 0.0);
+        // Exchange only.
+        f.exchange.record_exchange("exchange-only", "bob", 250.0, "x1");
+        assert!((f.core.earned_credits("exchange-only") - 250.0).abs() < 1e-9);
+        // Contribution ledger only (earned credits; reserve share locked).
+        f.core.ledger.credit_owner_for_test("ledger-only", 1000.0);
+        let contribution = f.core.ledger.owner("ledger-only").unwrap().spendable();
+        assert!(contribution > 0.0);
+        assert!((f.core.earned_credits("ledger-only") - contribution).abs() < 1e-9);
+        // Both stores add.
+        f.core.ledger.credit_owner_for_test("both", 400.0);
+        f.exchange.record_exchange("both", "bob", 100.0, "b1");
+        let contribution = f.core.ledger.owner("both").unwrap().spendable();
+        assert!((f.core.earned_credits("both") - (100.0 + contribution)).abs() < 1e-9);
+        // A negative exchange balance offsets the ledger in the canonical sum.
+        f.exchange.record_exchange("bob", "both", 120.0, "b2");
+        assert!((f.core.earned_credits("both") - (contribution - 20.0)).abs() < 1e-9);
+    }
+
+    /// §5.3 / §7 test #6 (scheduler side): a member whose only positive store
+    /// is contribution spendable is still classified credit class and is
+    /// never queued behind a general requester.
+    #[test]
+    fn admit_classifies_ledger_only_holder_as_credit_class() {
+        let f = fixture("ledger-credit");
+        add_worker(&f, "bob", "w1", 2);
+        f.core.ledger.credit_owner_for_test("carol", 5000.0);
+        assert!(f.core.earned_credits("carol") > 0.0);
+        let mut core = f.core.lock();
+        core.caller_load.insert("alice".to_string(), load(1, 0));
+        core.caller_load.insert("carol".to_string(), load(0, 1));
+        f.core.waiting.store(1, Ordering::Relaxed);
+        let d = f.core.admit("carol", &session("carol"), &core);
+        // Folded model: contribution-ledger spendable credits ride through
+        // the same credit reservation path (extra credit line on the hold),
+        // so a ledger-only holder gets a real Admit::Credit reservation.
+        assert!(matches!(d, Admit::Credit(_)), "got {d:?}");
+        assert!(matches!(f.core.admit("alice", &session("alice"), &core), Admit::Wait));
+    }
+
+    /// Admin contribution overview JSON contract (design §6.1): owner rows
+    /// carry ONE earned_credits field (+ breakdown) instead of the separate
+    /// exchange_balance / legacy_spendable fields, and keep uptime.
+    #[test]
+    fn contribution_overview_reports_single_earned_credits_field() {
+        let f = fixture("overview");
+        let now = epoch();
+        f.availability.begin("carol", "w1", 100.0, now - 100.0);
+        f.exchange.record_exchange("carol", "bob", 300.0, "ov1");
+        f.core.ledger.credit_owner_for_test("carol", 500.0);
+        let contribution = f.core.ledger.owner("carol").unwrap().spendable();
+        let overview = f.core.contribution_overview();
+        let owners = overview["owners"].as_array().expect("owners array");
+        let row = owners.iter().find(|o| o["owner"] == "carol").expect("carol row");
+        assert!(row.get("exchange_balance").is_none(), "exchange_balance removed");
+        assert!(row.get("legacy_spendable").is_none(), "legacy_spendable removed");
+        let earned = row["earned_credits"].as_f64().expect("earned_credits numeric");
+        assert!((earned - (300.0 + contribution)).abs() < 1e-6, "earned={earned}");
+        assert!((row["earned_breakdown"]["exchange"].as_f64().unwrap() - 300.0).abs() < 1e-9);
+        assert!((row["earned_breakdown"]["contribution"].as_f64().unwrap() - contribution).abs() < 1e-9);
+        assert!(row["uptime_pct"].is_number(), "Dec 20 uptime fields stay");
+    }
+
+    /// Attach a worker and hand back its command receiver so preemption tests
+    /// can observe Cancel frames.
+    fn add_worker_with_rx(f: &Fixture, owner: &str, name: &str, slots: u32)
+        -> (Arc<WorkerState>, mpsc::UnboundedReceiver<ServerFrame>) {
+        let (tx, rx) = mpsc::unbounded_channel();
+        let w = WorkerState::new(
+            name.to_string(), owner.to_string(), slots,
+            vec!["m".to_string()], HashMap::new(), HashMap::new(), tx);
+        let w = f.core.attach(w).unwrap();
+        (w, rx)
+    }
+
+    /// Session with its downstream receiver kept, for asserting the error a
+    /// preempted caller receives.
+    fn session_with_rx(caller: &str) -> (Arc<Session>, mpsc::Receiver<Downstream>) {
+        Session::new(
+            Some(caller.to_string()), None, 0, "fast".to_string(), None, false,
+            "m".to_string(), serde_json::json!({"max_tokens": 100}), JobKind::Chat)
+    }
+
+    /// Put one in-flight lease on `worker` directly (test setup helper).
+    fn lease_on(core: &Arc<RelayCore>, worker: &Arc<WorkerState>, session: Arc<Session>,
+                allocation: Allocation) -> Arc<Lease> {
+        let mut c = core.lock();
+        core.lease_locked(session, worker, allocation, None, &mut c)
+    }
+
+    /// §5.2 guard 1: never preempt a credit-class job — neither a lease
+    /// admitted on the Credit allocation nor a credit holder's job admitted
+    /// on the avail path while capacity was idle.
+    #[test]
+    fn bump_never_preempts_credit_class_jobs() {
+        let f = fixture("bump-guard1");
+        let (worker, _rx) = add_worker_with_rx(&f, "bob", "w1", 2);
+        f.exchange.record_exchange("carol", "bob", 5000.0, "earn-carol");
+        f.exchange.record_exchange("erin", "bob", 5000.0, "earn-erin");
+        let (s1, _r1) = session_with_rx("carol");
+        let (s2, _r2) = session_with_rx("carol");
+        lease_on(&f.core, &worker, s1, Allocation::Credit);
+        // Same credit holder, but admitted on the avail path while idle.
+        lease_on(&f.core, &worker, s2, Allocation::Avail);
+        let rest = vec![worker.clone()];
+        let core = f.core.lock();
+        assert!(f.core.bump_candidate("erin", &rest, &core).is_none(),
+            "credit-class jobs (Credit allocation or credit-holder caller) are never bumped");
+    }
+
+    /// §5.2 guard 2: never preempt a machine owner's own work.
+    #[test]
+    fn bump_never_preempts_workers_owner_work() {
+        let f = fixture("bump-guard2");
+        let (worker, _rx) = add_worker_with_rx(&f, "bob", "w1", 1);
+        f.exchange.record_exchange("carol", "bob", 5000.0, "earn-carol");
+        let (s_owner, _r) = session_with_rx("bob");
+        lease_on(&f.core, &worker, s_owner, Allocation::Avail);
+        let rest = vec![worker.clone()];
+        let core = f.core.lock();
+        assert!(f.core.bump_candidate("carol", &rest, &core).is_none(),
+            "the machine owner's own work is never bumped");
+    }
+
+    /// §5.2 guard 3: a job preempted once is never preempted again — the
+    /// flag lives on the session so it survives a reissued lease.
+    #[test]
+    fn bump_never_repreempts_a_previously_preempted_job() {
+        let f = fixture("bump-guard3");
+        let (worker, _rx) = add_worker_with_rx(&f, "bob", "w1", 1);
+        f.exchange.record_exchange("carol", "bob", 5000.0, "earn-carol");
+        let (s_alice, _r) = session_with_rx("alice");
+        let lease = lease_on(&f.core, &worker, s_alice, Allocation::Avail);
+        lease.session.preempted.store(true, Ordering::Relaxed);
+        let rest = vec![worker.clone()];
+        let core = f.core.lock();
+        assert!(f.core.bump_candidate("carol", &rest, &core).is_none(),
+            "a job already preempted once is never preempted again");
+    }
+
+    /// §5.2 guard 4: per-worker preemption cooldown (default 30 s). The
+    /// candidate selection stamps the worker; inside the window the worker
+    /// is skipped, and once the window has expired it is eligible again.
+    #[test]
+    fn bump_respects_per_worker_cooldown() {
+        let f = fixture("bump-guard4");
+        let (worker, _rx) = add_worker_with_rx(&f, "bob", "w1", 1);
+        f.exchange.record_exchange("carol", "bob", 5000.0, "earn-carol");
+        let (s_alice, _r) = session_with_rx("alice");
+        lease_on(&f.core, &worker, s_alice, Allocation::Avail);
+        let rest = vec![worker.clone()];
+        {
+            let core = f.core.lock();
+            assert!(f.core.bump_candidate("carol", &rest, &core).is_some(),
+                "no recent preemption => bump allowed");
+        }
+        assert!(worker.last_preempt_ms.load(Ordering::Relaxed) > 0,
+            "selection stamps the per-worker cooldown");
+        {
+            let core = f.core.lock();
+            assert!(f.core.bump_candidate("carol", &rest, &core).is_none(),
+                "within the 30s cooldown => no second bump off this worker");
+        }
+        // Simulate the cooldown window expiring.
+        worker.last_preempt_ms.store(0, Ordering::Relaxed);
+        {
+            let core = f.core.lock();
+            assert!(f.core.bump_candidate("carol", &rest, &core).is_some(),
+                "cooldown expired => bump allowed again");
+        }
+    }
+
+    /// §5.2 victim selection: the MOST RECENTLY STARTED in-flight general
+    /// job is chosen (LIFO), regardless of which candidate worker it runs on.
+    #[test]
+    fn bump_candidate_picks_most_recently_started_general_job() {
+        let f = fixture("bump-lifo");
+        let (w1, _r1) = add_worker_with_rx(&f, "bob", "w1", 1);
+        let (w2, _r2) = add_worker_with_rx(&f, "bob", "w2", 1);
+        f.exchange.record_exchange("carol", "bob", 5000.0, "earn-carol");
+        let (s_a, _ra) = session_with_rx("alice");
+        let (s_d, _rd) = session_with_rx("dave");
+        let first = lease_on(&f.core, &w1, s_a, Allocation::Avail);
+        std::thread::sleep(Duration::from_millis(5));
+        let second = lease_on(&f.core, &w2, s_d, Allocation::Avail);
+        let rest = vec![w1.clone(), w2.clone()];
+        let core = f.core.lock();
+        let victim = f.core.bump_candidate("carol", &rest, &core).expect("candidate");
+        assert_eq!(victim.id, second.id, "most recently started general job is bumped");
+        assert_ne!(victim.id, first.id);
+    }
+
+    /// §7 test #4 / §5.2 end-to-end through reserve(): all slots busy with
+    /// general work => a credit holder's arrival bumps exactly ONE job — the
+    /// most recently started — the bumped caller receives 503 "preempted",
+    /// and the freed slot is granted as a credit lease (Allocation::Credit,
+    /// reservation held). Also proves guard 4 at the scheduler level: a
+    /// second credit holder arriving inside the cooldown does NOT bump again.
+    #[tokio::test]
+    async fn credit_holder_bumps_most_recent_general_job_and_gets_credit_lease() {
+        let f = fixture("bump-e2e");
+        let (worker, mut cmd_rx) = add_worker_with_rx(&f, "bob", "w1", 2);
+        f.exchange.record_exchange("carol", "bob", 5000.0, "earn-carol");
+        f.exchange.record_exchange("erin", "bob", 5000.0, "earn-erin");
+        // Two general requests fill both slots (not contended => Avail).
+        let (s_alice, mut rx_alice) = session_with_rx("alice");
+        let lease_alice = f.core.reserve(s_alice, true, Duration::from_millis(50), None)
+            .await.expect("alice admitted");
+        assert_eq!(lease_alice.allocation, Allocation::Avail);
+        tokio::time::sleep(Duration::from_millis(5)).await;
+        let (s_dave, mut rx_dave) = session_with_rx("dave");
+        let session_dave = s_dave.clone();
+        let lease_dave = f.core.reserve(s_dave, true, Duration::from_millis(50), None)
+            .await.expect("dave admitted");
+        assert_eq!(lease_dave.allocation, Allocation::Avail);
+        assert_eq!(worker.job_count.load(Ordering::Relaxed), 2);
+        // Credit holder arrives: no free slot anywhere => bump the most
+        // recently started general job (dave's).
+        let (s_carol, mut rx_carol) = session_with_rx("carol");
+        let core = f.core.clone();
+        let task = tokio::spawn(async move {
+            core.reserve(s_carol, true, Duration::from_secs(2), None).await
+        });
+        let frame = tokio::time::timeout(Duration::from_secs(1), cmd_rx.recv()).await
+            .expect("cancel frame within 1s").expect("frame");
+        let ServerFrame::Cancel { id } = frame else { panic!("expected Cancel, got {frame:?}") };
+        assert_eq!(id, lease_dave.id, "the most recently started general job is bumped");
+        f.core.route(&worker.id, WorkerFrame::Cancelled { id }).await;
+        let lease_carol = tokio::time::timeout(Duration::from_secs(2), task).await
+            .expect("reserve completes").expect("join").expect("carol admitted");
+        assert_eq!(lease_carol.allocation, Allocation::Credit,
+            "the freed slot is granted as a credit lease");
+        assert_eq!(lease_carol.worker, worker.id);
+        // Bumped caller gets the retryable 503 "preempted" error; alice is untouched.
+        match rx_dave.try_recv().expect("bumped caller receives an error frame") {
+            Downstream::Failed(err) => {
+                assert_eq!(err.status, 503);
+                assert_eq!(err.code, "preempted");
+            }
+            other => panic!("expected Failed(503 preempted), got {other:?}"),
+        }
+        assert!(session_dave.preempted.load(Ordering::Relaxed),
+            "victim's session is flagged preempted-once");
+        assert!(rx_alice.try_recv().is_err(), "the older general job is not disturbed");
+        assert!(rx_carol.try_recv().is_err(), "the credit lease was granted cleanly");
+        {
+            let core_guard = f.core.lock();
+            assert!(core_guard.jobs.contains_key(&lease_alice.id), "alice still running");
+            assert!(!core_guard.jobs.contains_key(&lease_dave.id), "dave was bumped");
+            assert!(core_guard.jobs.contains_key(&lease_carol.id), "carol granted");
+            assert_eq!(core_guard.counters.preempts, 1, "exactly one preemption");
+        }
+        assert_eq!(worker.job_count.load(Ordering::Relaxed), 2);
+        // Guard 4 at the scheduler level: a second credit holder arriving
+        // while the pool is full (alice general + carol credit) inside the
+        // worker cooldown must NOT bump alice — it queues instead.
+        let (s_erin, _rx_erin) = session_with_rx("erin");
+        let outcome = f.core.reserve(s_erin, true, Duration::from_millis(80), None).await;
+        assert!(matches!(outcome, Err(ref e) if e.status == 503 && e.code == "workers_busy"),
+            "second credit holder within cooldown queues");
+        assert!(cmd_rx.try_recv().is_err(), "no second Cancel frame inside the cooldown");
+        assert!(f.core.lock().jobs.contains_key(&lease_alice.id), "alice survived the cooldown");
+    }
+
+    /// §5.2 guard 1 end-to-end through reserve(): a credit holder arriving to
+    /// a pool full of another credit holder's work never bumps it — the
+    /// request queues (times out) and no Cancel frame is sent.
+    #[tokio::test]
+    async fn reserve_does_not_bump_credit_class_job() {
+        let f = fixture("bump-res-credit");
+        let (worker, mut cmd_rx) = add_worker_with_rx(&f, "bob", "w1", 1);
+        f.exchange.record_exchange("carol", "bob", 5000.0, "earn-carol");
+        f.exchange.record_exchange("erin", "bob", 5000.0, "earn-erin");
+        let (s_carol, _rx_carol) = session_with_rx("carol");
+        let lease_carol = f.core.reserve(s_carol, true, Duration::from_millis(50), None)
+            .await.expect("carol admitted");
+        assert_eq!(worker.job_count.load(Ordering::Relaxed), 1);
+        let (s_erin, _rx_erin) = session_with_rx("erin");
+        let outcome = f.core.reserve(s_erin, true, Duration::from_millis(80), None).await;
+        assert!(matches!(outcome, Err(ref e) if e.status == 503 && e.code == "workers_busy"));
+        assert!(cmd_rx.try_recv().is_err(), "no Cancel sent for a credit-class job");
+        assert!(f.core.lock().jobs.contains_key(&lease_carol.id), "carol still running");
+    }
+
+    /// §5.2 guard 2 end-to-end through reserve(): the machine owner's own
+    /// work on their own node is never bumped; the credit holder queues.
+    #[tokio::test]
+    async fn reserve_does_not_bump_machine_owners_own_work() {
+        let f = fixture("bump-res-owner");
+        let (_worker, mut cmd_rx) = add_worker_with_rx(&f, "bob", "w1", 1);
+        f.exchange.record_exchange("carol", "bob", 5000.0, "earn-carol");
+        // bob's own request is served on bob's own node (own-priority path,
+        // Allocation::None).
+        let (s_bob, _rx_bob) = session_with_rx("bob");
+        let lease_bob = f.core.reserve(s_bob, true, Duration::from_millis(50), None)
+            .await.expect("bob admitted on own node");
+        assert_eq!(lease_bob.allocation, Allocation::None);
+        // carol (credit holder) would otherwise queue: bob's own job is not
+        // a bump victim, so she waits and no Cancel is sent.
+        let (s_carol, _rx_carol) = session_with_rx("carol");
+        let outcome = f.core.reserve(s_carol, true, Duration::from_millis(80), None).await;
+        assert!(matches!(outcome, Err(ref e) if e.status == 503 && e.code == "workers_busy"));
+        assert!(cmd_rx.try_recv().is_err(), "no Cancel sent for the owner's own work");
+        assert!(f.core.lock().jobs.contains_key(&lease_bob.id), "bob's job untouched");
+    }
+
+    /// §5.2 guard 5: at most one preemption per arriving request — a request
+    /// that has already been preempted once (the same session reissued after
+    /// an owner recall) queues instead of bumping another job.
+    #[tokio::test]
+    async fn already_preempted_request_does_not_bump_again() {
+        let f = fixture("bump-guard5");
+        let (worker, mut cmd_rx) = add_worker_with_rx(&f, "bob", "w1", 1);
+        f.exchange.record_exchange("carol", "bob", 5000.0, "earn-carol");
+        let (s_alice, _ra) = session_with_rx("alice");
+        let _lease_alice = f.core.reserve(s_alice, true, Duration::from_millis(50), None)
+            .await.expect("alice admitted");
+        let (s_carol, _rc) = session_with_rx("carol");
+        // This arriving request was already preempted once: it must queue.
+        s_carol.preempted.store(true, Ordering::Relaxed);
+        let outcome = f.core.reserve(s_carol, true, Duration::from_millis(80), None).await;
+        assert!(matches!(outcome, Err(ref e) if e.status == 503 && e.code == "workers_busy"));
+        assert!(cmd_rx.try_recv().is_err(), "no Cancel frame was sent");
+        assert_eq!(worker.job_count.load(Ordering::Relaxed), 1, "alice still running");
+    }
+}
+
+#[cfg(test)]
+mod normalization_tests {
+    use super::*;
+
+    fn temp_path(tag: &str) -> std::path::PathBuf {
+        let mut p = std::env::temp_dir();
+        p.push(format!("sched-norm-{tag}-{}.json", std::process::id()));
+        let _ = std::fs::remove_file(&p);
+        p
+    }
+
+    /// RelayCore with fresh temp stores, for driving record_stats/status.
+    fn fixture(tag: &str) -> Arc<RelayCore> {
+        Arc::new(RelayCore {
+            inner: Mutex::new(Core::default()),
+            waiting: AtomicUsize::new(0),
+            cooldown_minutes: AtomicU64::new(0),
+            usage: Arc::new(UsageStore::open(temp_path(&format!("{tag}-usage"))).unwrap()),
+            ledger: Arc::new(LedgerStore::open(temp_path(&format!("{tag}-ledger"))).unwrap()),
+            exchange: Arc::new(ExchangeStore::open(temp_path(&format!("{tag}-exchange"))).unwrap()),
+            availability: Arc::new(AvailabilityStore::open(temp_path(&format!("{tag}-avail"))).unwrap()),
+            abuse: Arc::new(AbuseMonitor::open(temp_path(&format!("{tag}-abuse"))).unwrap()),
+            preempt_cooldown_ms: AtomicU64::new(30_000),
+            comms_tx: mpsc::unbounded_channel().0,
+            failover_attempts: 2,
+            auto_pause_suspensions: 0,
+            changed: Notify::new(),
+        })
+    }
+
+    /// Attach a worker serving `model` and return it.
+    fn attach_worker(core: &Arc<RelayCore>, owner: &str, name: &str, model: &str) -> Arc<WorkerState> {
+        let (tx, _rx) = mpsc::unbounded_channel();
+        core.attach(WorkerState::new(
+            name.to_string(), owner.to_string(), 1,
+            vec![model.to_string()], HashMap::new(), HashMap::new(), tx)).unwrap()
+    }
+
+    /// A chat session requesting `model`.
+    fn session_for(model: &str) -> Arc<Session> {
+        let (session, _rx) = Session::new(
+            Some("alice".to_string()), None, 0, "fast".to_string(), None, false,
+            model.to_string(), serde_json::json!({}), JobKind::Chat);
+        session
+    }
+
+    /// Seed `count` jobs of a model at `speed` tok/s into the ledger's
+    /// per-model stats (raw tokens/seconds).
+    fn seed_model(ledger: &LedgerStore, model: &str, count: u64, tokens: u64, speed: f64) {
+        for _ in 0..count {
+            ledger.record_model_stats(model, tokens, tokens as f64 / speed);
+        }
+    }
+
+    /// Doug's example end-to-end through record_stats: baseline avg 100,
+    /// XL avg 80 -> ratio 1.25. An XL job at par (80 tok/s raw) against a
+    /// bar of 100 earns 1.0 credit/token; unnormalized it would earn 0.8.
+    #[test]
+    fn record_stats_normalizes_xl_credits_to_baseline_equivalent() {
+        let core = fixture("doug");
+        let worker = attach_worker(&core, "alice", "w1", "xl-model");
+        // Seed the ledger: baseline avg 100 tok/s, XL avg 80 tok/s.
+        seed_model(&core.ledger, core.ledger.baseline_model(), 10, 1000, 100.0);
+        seed_model(&core.ledger, "xl-model", 10, 1000, 80.0);
+        // Seed the bar at 100 (baseline-equivalent space).
+        core.ledger.record_job("seed", 500, 5.0, 100.0, None);
+        let ratio = core.ledger.normalization_ratio("xl-model");
+        assert!((ratio - 1.25).abs() < 1e-9, "ratio={ratio}");
+        // XL job at par for its model: 1000 tokens in 12.5s = 80 tok/s raw.
+        let lease = Arc::new(Lease::new(session_for("xl-model"), worker.id.clone()));
+        core.record_stats(&lease, 1000, 12.5, None, None, None);
+        let alice = core.ledger.owner("alice").unwrap();
+        // s_adj = 80 * 1.25 = 100 = bar => 1.0 credit/token => 1000 credits.
+        assert!((alice.credits - 1000.0).abs() < 1.0, "credits={}", alice.credits);
+        // The raw formula would have paid 80/100 = 0.8 -> 800 credits.
+        assert!(alice.credits > 900.0, "normalization must lift XL credits");
+    }
+
+    /// Per-model RAW stats are recorded for the job's requested model, and
+    /// the job never normalizes against itself: its own stats land AFTER the
+    /// ratio is computed.
+    #[test]
+    fn record_stats_records_model_stats_after_ratio() {
+        let core = fixture("selfnorm");
+        let worker = attach_worker(&core, "alice", "w1", "m1");
+        // No model data yet: ratio is 1.0 (no-op), job records raw stats.
+        let lease = Arc::new(Lease::new(session_for("m1"), worker.id.clone()));
+        core.record_stats(&lease, 1000, 10.0, None, None, None);
+        let avg = core.ledger.model_avg_speed("m1").unwrap();
+        assert!((avg - 100.0).abs() < 1e-9, "avg={avg}");
+        // A second job on the same model: its ratio is computed BEFORE its
+        // own stats land, so it sees only the first job's average.
+        let lease2 = Arc::new(Lease::new(session_for("m1"), worker.id.clone()));
+        core.record_stats(&lease2, 1000, 10.0, None, None, None);
+        let avg2 = core.ledger.model_avg_speed("m1").unwrap();
+        assert!((avg2 - 100.0).abs() < 1e-9, "avg={avg2}");
+    }
+
+    /// Worker speed samples stay on RAW speeds: normalization is an
+    /// accounting concept only (spec §5).
+    #[test]
+    fn worker_speed_samples_stay_raw() {
+        let core = fixture("rawsamples");
+        let worker = attach_worker(&core, "alice", "w1", "xl-model");
+        seed_model(&core.ledger, core.ledger.baseline_model(), 10, 1000, 100.0);
+        seed_model(&core.ledger, "xl-model", 10, 1000, 80.0);
+        let lease = Arc::new(Lease::new(session_for("xl-model"), worker.id.clone()));
+        // 80 tok/s raw job: the worker sample must be 80, not 80*1.25=100.
+        core.record_stats(&lease, 800, 10.0, None, None, None);
+        let samples = worker.raw_samples();
+        assert_eq!(samples.len(), 1);
+        assert!((samples[0] - 80.0).abs() < 1e-9, "sample={}", samples[0]);
+    }
+
+    /// Status API exposes the per-model section (spec §6).
+    #[test]
+    fn status_exposes_models_section() {
+        let core = fixture("status");
+        attach_worker(&core, "alice", "w1", "m1");
+        seed_model(&core.ledger, "m1", 6, 1000, 80.0);
+        let status = core.status();
+        let models = status["models"].as_object().unwrap();
+        assert!(models.contains_key("m1"));
+        let m = &models["m1"];
+        assert_eq!(m["jobs"], 6);
+        assert_eq!(m["tokens"], 6000);
+        assert!((m["avg_tok_s"].as_f64().unwrap() - 80.0).abs() < 1e-9);
+        // No baseline data: ratio is the no-op 1.0.
+        assert!((m["credit_ratio"].as_f64().unwrap() - 1.0).abs() < 1e-9);
+        assert!(!m["is_baseline"].as_bool().unwrap());
+    }
+
+    /// No-data no-op: with no model stats anywhere, record_stats behaves
+    /// exactly as before normalization (ratio 1.0 everywhere).
+    #[test]
+    fn no_model_data_is_a_noop() {
+        let core = fixture("noop");
+        let worker = attach_worker(&core, "alice", "w1", "m1");
+        let lease = Arc::new(Lease::new(session_for("m1"), worker.id.clone()));
+        // 50 tok/s job, empty ledger: bar seeds at its own speed, credits =
+        // tokens * (s_eff/bar) = 1.0/token — identical to pre-normalization.
+        core.record_stats(&lease, 1000, 20.0, None, None, None);
+        let alice = core.ledger.owner("alice").unwrap();
+        assert!((alice.credits - 1000.0).abs() < 1.0, "credits={}", alice.credits);
     }
 }

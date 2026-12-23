@@ -6,9 +6,9 @@
   <title>Relay chat</title>
   <link rel="stylesheet" href="/static/relay.css">
   <style>
-    body{display:flex;flex-direction:column;height:100vh;overflow:hidden}
-    .chat-head{display:flex;align-items:center;gap:10px;padding:12px 16px;border-bottom:1px solid var(--line);background:var(--surface)}
-    .chat-head h1{font-size:16px;letter-spacing:-.02em;font-weight:650}
+    body{display:flex;flex-direction:column;height:100vh;height:100dvh;overflow:hidden}
+    .chat-head{display:flex;align-items:center;flex-wrap:wrap;gap:8px 10px;padding:12px 16px;border-bottom:1px solid var(--line);background:var(--surface)}
+    .chat-head h1{font-size:16px;letter-spacing:-.02em;font-weight:650;min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
     .chat-head select{width:auto;min-width:150px;padding:6px 8px;font-size:13px}
     .chat-head .spacer{flex:1}
     .cache-strip{display:flex;gap:8px;flex-wrap:wrap;padding:8px 16px;background:#f8faf7;border-bottom:1px solid var(--line);font-size:12px}
@@ -250,6 +250,15 @@
       }
     });
     byId('stop').addEventListener('click', () => generation?.abort());
+    // Mobile: keep the composer above the on-screen keyboard. The visual
+    // viewport reports the area actually visible (keyboard excluded), so pin
+    // the body height to it — the log flexes and the form lifts into view.
+    if (window.visualViewport && window.visualViewport.height) {
+      const pinBody = () => { document.body.style.height = `${window.visualViewport.height}px`; };
+      window.visualViewport.addEventListener('resize', pinBody);
+      window.visualViewport.addEventListener('scroll', pinBody);
+      pinBody();
+    }
     // Keep the stats live while the window sits idle, too.
     setInterval(refreshCacheStrip, 3000);
 

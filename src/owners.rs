@@ -13,11 +13,31 @@ use crate::protocol::{constant_time_eq, MAX_OWNERS, MAX_OWNER_NAME, MAX_PASSWORD
 
 const ROUNDS: u32 = 600_000;
 const DIGEST_LEN: usize = 32;
+/// How long an email-verification or password-reset token stays valid.
+pub const TOKEN_TTL_SECS: f64 = 24.0 * 60.0 * 60.0;
+/// How long a 6-digit verification CODE stays valid (agent-first flow).
+/// Doug: no less than 1 hour.
+pub const CODE_TTL_SECS: f64 = 60.0 * 60.0;
+/// Failed code attempts before the code is invalidated (anti brute-force).
+pub const MAX_CODE_ATTEMPTS: u32 = 5;
+/// The two founding operator accounts: full admin, immune to the
+/// self-signup cap and deletable only by another admin via the API.
+pub const ADMIN_NAMES: [&str; 2] = ["doug", "aaron"];
 
 #[derive(Debug, Clone, Serialize)]
 pub struct Owner {
     pub name: String,
     pub created_at: f64,
+    /// Account email — the login identity (Dec 16: Doug killed owner-name
+    /// login; "every site i know uses email and password"). Required for
+    /// self-signups; founding/admin accounts may lack one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub email: Option<String>,
+    /// Whether the email has been verified via the signup link. False until
+    /// the user clicks the verify-email link (or the account was created
+    /// before verification existed — those treat None as unverified).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub email_verified: Option<bool>,
 }
 
 #[derive(Debug, Serialize, Deserialize)]
@@ -25,6 +45,43 @@ struct Record {
     salt: String,
     digest: String,
     created_at: f64,
+    /// SHA-256 of the current dashboard session token (set on owner login,
+    /// cleared on logout / password reset / deletion). None = no active
+    /// session. Persisted, so sessions survive server restarts.
+    #[serde(default)]
+    session_hash: Option<String>,
+    /// Account email, captured at signup. Optional — older records and
+    /// admin-created accounts may not have one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    email: Option<String>,
+    /// Email verification state: None/Some(false) = unverified,
+    /// Some(true) = verified via link click.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    email_verified: Option<bool>,
+    /// SHA-256 of the pending email-verification token (set on signup /
+    /// resend; cleared on verify). Expire is a unix timestamp.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    verify_token_hash: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    verify_token_expire: Option<f64>,
+    /// SHA-256 of the pending password-reset token (set on forgot-password;
+    /// cleared on reset). Expire is a unix timestamp.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    reset_token_hash: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    reset_token_expire: Option<f64>,
+    /// SHA-256 of the pending 6-digit verification CODE (agent-first flow).
+    /// Cleared on verify. Separate from the link token so a code entry does
+    /// not spend the emailed link and vice versa.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    verify_code_hash: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    verify_code_expire: Option<f64>,
+    /// Failed verification-code attempts (anti brute-force). Cleared on
+    /// success; after MAX_CODE_ATTEMPTS the code is dead and a new one
+    /// must be requested via resend.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    verify_code_attempts: Option<u32>,
 }
 
 impl Record {
@@ -39,6 +96,11 @@ impl Record {
     fn verify(&self, password: &str) -> bool {
         hex::decode(&self.digest)
             .is_ok_and(|stored| constant_time_eq(&hash(password, &self.salt), &stored))
+    }
+
+    /// Copy the display fields out before the record is consumed by save().
+    fn snapshot(&self) -> (f64, Option<String>) {
+        (self.created_at, self.email.clone())
     }
 }
 
@@ -79,8 +141,8 @@ fn hash(password: &str, salt: &str) -> [u8; DIGEST_LEN] {
     out
 }
 
-fn token_key(password: &str) -> String {
-    hex::encode(Sha256::digest(password.as_bytes()))
+fn sha256_hex(text: &str) -> String {
+    hex::encode(Sha256::digest(text.as_bytes()))
 }
 
 fn now() -> f64 {
@@ -108,10 +170,37 @@ fn valid_password(password: &str) -> Option<&str> {
     ok.then_some(password)
 }
 
+/// Loose email sanity check for the signup field: one @, a dot in the
+/// domain, no spaces. Deliberately permissive — a strict RFC parser would
+/// reject real addresses; verification (when the mail service lands) is the
+/// real gate, not the format check here.
+fn valid_email(raw: &str) -> Option<String> {
+    let email = raw.trim().to_lowercase();
+    if email.is_empty() || email.len() > 254 || email.contains(' ') {
+        return None;
+    }
+    let (local, domain) = email.split_once('@')?;
+    if local.is_empty() || !domain.contains('.') || domain.starts_with('.') || domain.ends_with('.') {
+        return None;
+    }
+    if !domain.chars().all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '-' | '_')) {
+        return None;
+    }
+    Some(email)
+}
+
+/// Generate a random 6-digit verification code. Uses a fresh UUID as the
+/// entropy source (uuid v4 is 122 random bits) — 48 bits of it are plenty
+/// for a short-lived code that is attempt-limited.
+fn generate_code() -> String {
+    let uuid = Uuid::new_v4().simple().to_string();
+    let n = u64::from_str_radix(&uuid[..12], 16).unwrap_or(0);
+    format!("{:06}", n % 1_000_000)
+}
+
 #[derive(Default)]
 struct Inner {
     records: HashMap<String, Record>,
-    verified: HashMap<String, String>,
 }
 
 pub struct Registry {
@@ -171,22 +260,13 @@ impl Registry {
         Ok(())
     }
 
-    fn unique(&self, inner: &Inner, exclude: Option<&str>, password: &str) -> Result<(), RegistryError> {
-        for (name, record) in &inner.records {
-            if Some(name.as_str()) == exclude {
-                continue;
-            }
-            if record.verify(password) {
-                return Err(RegistryError::Conflict("another owner already uses this password".into()));
-            }
-        }
-        Ok(())
-    }
-
     pub fn list(&self) -> Vec<Owner> {
         let inner = self.lock();
         let mut owners: Vec<Owner> = inner.records.iter()
-            .map(|(name, record)| Owner { name: name.clone(), created_at: record.created_at })
+            .map(|(name, record)| Owner {
+                name: name.clone(), created_at: record.created_at, email: record.email.clone(),
+                email_verified: record.email_verified,
+            })
             .collect();
         owners.sort_by(|a, b| a.name.cmp(&b.name));
         owners
@@ -195,7 +275,23 @@ impl Registry {
     pub fn get(&self, name: &str) -> Option<Owner> {
         let inner = self.lock();
         inner.records.get(name)
-            .map(|record| Owner { name: name.to_string(), created_at: record.created_at })
+            .map(|record| Owner {
+                name: name.to_string(), created_at: record.created_at, email: record.email.clone(),
+                email_verified: record.email_verified,
+            })
+    }
+
+    /// Look an account up by email (used by resend-verification and the
+    /// forgot-password flow). Returns None when no account has that email.
+    pub fn find_by_email(&self, email: &str) -> Option<Owner> {
+        let email = valid_email(email.trim())?;
+        let inner = self.lock();
+        inner.records.iter()
+            .find(|(_, record)| record.email.as_deref() == Some(email.as_str()))
+            .map(|(name, record)| Owner {
+                name: name.clone(), created_at: record.created_at, email: record.email.clone(),
+                email_verified: record.email_verified,
+            })
     }
 
     pub fn create(&self, raw_name: &str, password: &str) -> Result<Owner, RegistryError> {
@@ -203,20 +299,222 @@ impl Registry {
             "owner names use 1-{MAX_OWNER_NAME} characters, starting alphanumeric, then lowercase letters, digits, dot, dash or underscore")))?;
         let password = valid_password(password).ok_or_else(|| RegistryError::Invalid(format!(
             "passwords must be {MIN_PASSWORD}-{MAX_PASSWORD} printable ASCII characters")))?;
+        self.create_internal(name, password, None)
+    }
+
+    /// Shared creation path for admin-created and self-signup accounts.
+    /// Self-signups count against MAX_OWNERS; founding accounts (doug,
+    /// aaron) are exempt so a full registry never locks out the owners.
+    fn create_internal(&self, name: String, password: &str, email: Option<String>) -> Result<Owner, RegistryError> {
         let mut inner = self.lock();
         if inner.records.contains_key(&name) {
             return Err(RegistryError::Conflict("that owner name is already registered".into()));
         }
-        if inner.records.len() >= MAX_OWNERS {
+        let is_founding = ADMIN_NAMES.contains(&name.as_str());
+        if inner.records.len() >= MAX_OWNERS && !is_founding {
             return Err(RegistryError::Invalid(format!("at most {MAX_OWNERS} owners are registered")));
         }
-        self.unique(&inner, None, password)?;
         let salt = Uuid::new_v4().simple().to_string();
         let digest = hex::encode(hash(password, &salt));
         let created_at = now();
-        inner.records.insert(name.clone(), Record { salt, digest, created_at });
+        inner.records.insert(name.clone(), Record {
+            salt, digest, created_at, session_hash: None, email: email.clone(),
+            email_verified: None, verify_token_hash: None, verify_token_expire: None,
+            reset_token_hash: None, reset_token_expire: None,
+            verify_code_hash: None, verify_code_expire: None, verify_code_attempts: None,
+        });
         self.save(&inner)?;
-        Ok(Owner { name, created_at })
+        Ok(Owner { name, created_at, email, email_verified: None })
+    }
+
+    /// Self-signup: email + password (Doug, Dec 16: "every site i know uses
+    /// email and password"). The owner name is derived from the email local
+    /// part (sanitized); a taken/sanitized-collision name gets a numeric
+    /// suffix. A verification token AND a 6-digit code are generated and
+    /// returned so the caller can email the verify link + code. No session
+    /// is issued until the email is verified (unverified accounts cannot
+    /// log in).
+    pub fn signup(&self, raw_email: &str, raw_password: &str) -> Result<(Owner, String, String), RegistryError> {
+        let email = valid_email(raw_email).ok_or_else(|| RegistryError::Invalid(
+            "that email address does not look right".to_string()))?;
+        let password = valid_password(raw_password).ok_or_else(|| RegistryError::Invalid(format!(
+            "passwords must be {MIN_PASSWORD}-{MAX_PASSWORD} printable ASCII characters")))?;
+        // Derive an owner name from the email local part; collisions get -2, -3...
+        let base = email.split('@').next().unwrap_or("user");
+        let mut name = valid_name(base).unwrap_or_else(|| "user".to_string());
+        let mut inner = self.lock();
+        if inner.records.values().any(|r| r.email.as_deref() == Some(email.as_str())) {
+            return Err(RegistryError::Conflict("an account with that email already exists".into()));
+        }
+        let mut candidate = name.clone();
+        let mut suffix = 2;
+        while inner.records.contains_key(&candidate) {
+            candidate = format!("{base}-{suffix}");
+            suffix += 1;
+            if suffix > 1000 {
+                return Err(RegistryError::Invalid("could not derive a unique owner name from that email".into()));
+            }
+        }
+        name = candidate;
+        let salt = Uuid::new_v4().simple().to_string();
+        let digest = hex::encode(hash(password, &salt));
+        let created_at = now();
+        let token = Uuid::new_v4().simple().to_string();
+        let verify_token_hash = sha256_hex(&token);
+        let code = generate_code();
+        inner.records.insert(name.clone(), Record {
+            salt, digest, created_at, session_hash: None, email: Some(email.clone()),
+            email_verified: Some(false), verify_token_hash: Some(verify_token_hash),
+            verify_token_expire: Some(now() + TOKEN_TTL_SECS),
+            reset_token_hash: None, reset_token_expire: None,
+            verify_code_hash: Some(sha256_hex(&code)), verify_code_expire: Some(now() + CODE_TTL_SECS),
+            verify_code_attempts: Some(0),
+        });
+        self.save(&inner)?;
+        Ok((Owner { name, created_at, email: Some(email), email_verified: Some(false) }, token, code))
+    }
+
+    /// Verify an email with the 6-digit code (agent-first flow). On success
+    /// the email is marked verified and the code is cleared. Wrong codes
+    /// increment the attempt counter; after MAX_CODE_ATTEMPTS the code is
+    /// dead. Returns the owner.
+    pub fn verify_email_code(&self, raw_email: &str, code: &str) -> Result<Owner, RegistryError> {
+        let email = valid_email(raw_email).ok_or_else(|| RegistryError::Invalid(
+            "that email address does not look right".to_string()))?;
+        if code.len() != 6 || !code.chars().all(|c| c.is_ascii_digit()) {
+            return Err(RegistryError::Invalid("that verification code is not valid".into()));
+        }
+        let hash = sha256_hex(code);
+        let mut inner = self.lock();
+        let Some((name, record)) = inner.records.iter_mut()
+            .find(|(_, record)| record.email.as_deref() == Some(email.as_str()))
+        else {
+            // Anti-enumeration: unknown email behaves like a bad code.
+            return Err(RegistryError::Invalid("that verification code is not valid or has expired".into()));
+        };
+        if record.email_verified == Some(true) {
+            return Err(RegistryError::Conflict("that email is already verified".into()));
+        }
+        let attempts = record.verify_code_attempts.unwrap_or(0);
+        if attempts >= MAX_CODE_ATTEMPTS {
+            return Err(RegistryError::Invalid(
+                "too many wrong codes — request a new verification email".into()));
+        }
+        let matches = record.verify_code_hash.as_deref() == Some(hash.as_str())
+            && record.verify_code_expire.is_some_and(|exp| exp > now());
+        if !matches {
+            record.verify_code_attempts = Some(attempts + 1);
+            self.save(&inner)?;
+            return Err(RegistryError::Invalid("that verification code is not valid or has expired".into()));
+        }
+        record.email_verified = Some(true);
+        record.verify_code_hash = None;
+        record.verify_code_expire = None;
+        record.verify_code_attempts = None;
+        // The emailed LINK stays usable: it is one-shot and lets the human
+        // verify via the same email if the agent path is abandoned mid-flow.
+        let (name, created_at, email) = (name.clone(), record.created_at, record.email.clone());
+        self.save(&inner)?;
+        Ok(Owner { name, created_at, email, email_verified: Some(true) })
+    }
+
+    /// Verify an email token: find the record whose verify hash matches and
+    /// is unexpired, mark it verified, clear the token. Returns the owner.
+    pub fn verify_email(&self, token: &str) -> Result<Owner, RegistryError> {
+        if token.is_empty() || token.len() > 128 {
+            return Err(RegistryError::Invalid("that verification link is not valid".into()));
+        }
+        let hash = sha256_hex(token);
+        let mut inner = self.lock();
+        let name = inner.records.iter_mut()
+            .find(|(_, record)| record.verify_token_hash.as_deref() == Some(hash.as_str())
+                && record.verify_token_expire.is_some_and(|exp| exp > now()))
+            .map(|(name, record)| {
+                record.email_verified = Some(true);
+                record.verify_token_hash = None;
+                record.verify_token_expire = None;
+                name.clone()
+            })
+            .ok_or_else(|| RegistryError::Invalid("that verification link is not valid or has expired".into()))?;
+        let (created_at, email) = inner.records[&name].snapshot();
+        self.save(&inner)?;
+        Ok(Owner { name, created_at, email, email_verified: Some(true) })
+    }
+
+    /// Issue (or reissue) a verification token + 6-digit code for an account
+    /// that has an unverified email. Returns (token, code, email).
+    pub fn resend_verification(&self, name: &str) -> Result<(String, String, String), RegistryError> {
+        let mut inner = self.lock();
+        let email = inner.records.get(name)
+            .and_then(|record| record.email.clone())
+            .ok_or_else(|| RegistryError::Invalid("that account has no email on file".to_string()))?;
+        if inner.records.get(name).is_some_and(|record| record.email_verified == Some(true)) {
+            return Err(RegistryError::Conflict("that email is already verified".into()));
+        }
+        let token = Uuid::new_v4().simple().to_string();
+        let code = generate_code();
+        if let Some(record) = inner.records.get_mut(name) {
+            record.verify_token_hash = Some(sha256_hex(&token));
+            record.verify_token_expire = Some(now() + TOKEN_TTL_SECS);
+            record.verify_code_hash = Some(sha256_hex(&code));
+            record.verify_code_expire = Some(now() + CODE_TTL_SECS);
+            record.verify_code_attempts = Some(0);
+        }
+        self.save(&inner)?;
+        Ok((token, code, email))
+    }
+
+    /// Forgot password: issue a reset token for the account with that email.
+    /// Returns (token, email). The caller emails the reset link.
+    pub fn issue_password_reset(&self, raw_email: &str) -> Result<(String, String), RegistryError> {
+        let email = valid_email(raw_email).ok_or_else(|| RegistryError::Invalid(
+            "that email address does not look right".to_string()))?;
+        let mut inner = self.lock();
+        let token = match inner.records.iter_mut()
+            .find(|(_, record)| record.email.as_deref() == Some(email.as_str()))
+        {
+            Some((_, record)) => {
+                let token = Uuid::new_v4().simple().to_string();
+                record.reset_token_hash = Some(sha256_hex(&token));
+                record.reset_token_expire = Some(now() + TOKEN_TTL_SECS);
+                token
+            }
+            // Anti-enumeration: a fresh token nobody can use, so the caller
+            // cannot tell whether the email is registered.
+            None => Uuid::new_v4().simple().to_string(),
+        };
+        self.save(&inner)?;
+        Ok((token, email))
+    }
+
+    /// Reset password with a valid token: verify, set the new password,
+    /// clear the token and any active session. Returns the owner.
+    pub fn reset_password_with_token(&self, token: &str, new_password: &str) -> Result<Owner, RegistryError> {
+        if token.is_empty() || token.len() > 128 {
+            return Err(RegistryError::Invalid("that reset link is not valid".into()));
+        }
+        let password = valid_password(new_password).ok_or_else(|| RegistryError::Invalid(format!(
+            "passwords must be {MIN_PASSWORD}-{MAX_PASSWORD} printable ASCII characters")))?;
+        let token_hash = sha256_hex(token);
+        let mut inner = self.lock();
+        let found = inner.records.iter_mut()
+            .find(|(_, record)| record.reset_token_hash.as_deref() == Some(token_hash.as_str())
+                && record.reset_token_expire.is_some_and(|exp| exp > now()));
+        let (name, record) = match found {
+            Some((name, record)) => (name.clone(), record),
+            None => return Err(RegistryError::Invalid("that reset link is not valid or has expired".into())),
+        };
+        let salt = Uuid::new_v4().simple().to_string();
+        record.salt = salt.clone();
+        record.digest = hex::encode(hash(password, &salt));
+        record.reset_token_hash = None;
+        record.reset_token_expire = None;
+        record.session_hash = None;
+        let created_at = record.created_at;
+        let email = record.email.clone();
+        let email_verified = record.email_verified;
+        self.save(&inner)?;
+        Ok(Owner { name, created_at, email, email_verified })
     }
 
     pub fn delete(&self, name: &str) -> Result<(), RegistryError> {
@@ -224,7 +522,6 @@ impl Registry {
         if inner.records.remove(name).is_none() {
             return Err(RegistryError::Invalid("no such owner".into()));
         }
-        inner.verified.retain(|_, owner| owner != name);
         self.save(&inner)
     }
 
@@ -235,38 +532,87 @@ impl Registry {
         if !inner.records.contains_key(name) {
             return Err(RegistryError::Invalid("no such owner".into()));
         }
-        self.unique(&inner, Some(name), password)?;
         let salt = Uuid::new_v4().simple().to_string();
         let digest = hex::encode(hash(password, &salt));
         let created_at = inner.records[name].created_at;
-        inner.records.insert(name.to_string(), Record { salt, digest, created_at });
-        inner.verified.retain(|_, owner| owner != name);
+        let email = inner.records[name].email.clone();
+        let email_verified = inner.records[name].email_verified;
+        inner.records.insert(name.to_string(), Record {
+            salt, digest, created_at, session_hash: None, email, email_verified,
+            verify_token_hash: None, verify_token_expire: None,
+            reset_token_hash: None, reset_token_expire: None,
+            verify_code_hash: None, verify_code_expire: None, verify_code_attempts: None,
+        });
         self.save(&inner)
     }
 
-    pub fn resolve(&self, password: &str) -> Option<Owner> {
-        if password.is_empty() {
+    /// Owner dashboard login: email + password (the login identity is the
+    /// email; the name is derived and stored). Unverified accounts cannot
+    /// log in (Doug: verify-email flow). The token is returned once (only
+    /// its SHA-256 hash is stored); a new login replaces any previous
+    /// session for this owner. None = bad email or password.
+    pub fn login(&self, raw_email: &str, password: &str) -> Option<(Owner, String)> {
+        let email = valid_email(raw_email)?;
+        let mut inner = self.lock();
+        let (name, record) = inner.records.iter_mut()
+            .find(|(_, record)| record.email.as_deref() == Some(email.as_str()))?;
+        if !record.verify(password) {
             return None;
         }
-        let key = token_key(password);
-        {
-            let inner = self.lock();
-            if let Some(name) = inner.verified.get(&key) {
-                if let Some(record) = inner.records.get(name) {
-                    return Some(Owner { name: name.clone(), created_at: record.created_at });
-                }
-            }
+        // Only explicitly-unverified accounts (Some(false), i.e. created
+        // through self-signup) are blocked. Legacy accounts (None) predate
+        // the verification feature and keep working — Doug and Aaron must
+        // never be locked out by this change.
+        if record.email_verified == Some(false) {
+            return None;
         }
+        let token = format!("{}{}", Uuid::new_v4().simple(), Uuid::new_v4().simple());
+        record.session_hash = Some(sha256_hex(&token));
+        let created_at = record.created_at;
+        let email = record.email.clone();
+        let email_verified = record.email_verified;
+        let name = name.clone();
+        self.save(&inner).ok()?;
+        Some((Owner { name, created_at, email, email_verified }, token))
+    }
+
+    /// Clear the owner's active dashboard session (logout).
+    pub fn clear_session(&self, name: &str) {
         let mut inner = self.lock();
-        let found = inner.records.iter()
-            .find(|(_, record)| record.verify(password))
-            .map(|(name, record)| (name.clone(), record.created_at));
-        match found {
-            Some((name, created_at)) => {
-                inner.verified.insert(key, name.clone());
-                Some(Owner { name, created_at })
+        if let Some(record) = inner.records.get_mut(name) {
+            if record.session_hash.take().is_some() {
+                let _ = self.save(&inner);
             }
-            None => None,
         }
+    }
+
+    /// True when an account with this email exists but its email is not
+    /// verified yet. Used by the login handler to show the "verify your
+    /// email first" message instead of a generic wrong-password error.
+    /// Legacy accounts (email_verified: None) predate the verification
+    /// feature and count as verified — they must never be locked out.
+    /// NOTE: called ONLY after the password check failed, so it cannot be
+    /// used to enumerate accounts without a correct password.
+    pub fn email_needs_verification(&self, email: &str) -> bool {
+        let Some(email) = valid_email(email.trim()) else { return false };
+        let inner = self.lock();
+        inner.records.values().any(|record| {
+            record.email.as_deref() == Some(email.as_str()) && record.email_verified == Some(false)
+        })
+    }
+
+    /// Resolve a dashboard session cookie token to its owner, if valid.
+    pub fn resolve_session(&self, token: &str) -> Option<Owner> {
+        if token.is_empty() {
+            return None;
+        }
+        let hash = sha256_hex(token);
+        let inner = self.lock();
+        inner.records.iter()
+            .find(|(_, record)| record.session_hash.as_deref() == Some(hash.as_str()))
+            .map(|(name, record)| Owner {
+                name: name.clone(), created_at: record.created_at, email: record.email.clone(),
+                email_verified: record.email_verified,
+            })
     }
 }

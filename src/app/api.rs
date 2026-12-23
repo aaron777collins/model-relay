@@ -224,7 +224,8 @@ pub async fn chat_completions(State(state): State<AppState>, request: Request) -
     let caller = match &auth {
         Auth::Owner(owner) => Some(owner.name.clone()),
         Auth::ApiKey(owner, _) => Some(owner.name.clone()),
-        Auth::Guest => None,
+        // Master dashboard session and guests carry no owner identity.
+        Auth::Admin(_) | Auth::Guest => None,
     };
     let key_id = match &auth {
         Auth::ApiKey(_, id) => Some(id.clone()),
@@ -281,38 +282,34 @@ pub async fn chat_completions(State(state): State<AppState>, request: Request) -
                 "No such worker is connected to the relay."));
         }
     }
-    // Surplus-access gate (spec v1, Doug Dec 15): owners with zero credits
-    // may only draw while genuinely-idle capacity exists. Freshness + the
-    // dual-bound allowance are ledger-side; the utilization gate is live.
+    // Own-server exemption (Doug, Dec 16): an owner's own connected workers
+    // are always theirs to use — no credit, freshness, or utilization gate
+    // applies when the request would be served by their own machine. The
+    // surplus gate only governs drawing on OTHER people's capacity.
+    let own_capacity_online = {
+        let status = state.core.status();
+        status.get("workers").and_then(Value::as_array).is_some_and(|workers| {
+            workers.iter().any(|w| {
+                w.get("owner").and_then(Value::as_str) == caller.as_deref()
+                    && !w.get("paused").and_then(Value::as_bool).unwrap_or(false)
+            })
+        })
+    };
+    // Contribution gate (spec Dec 18 2026 §13; unified Dec 21 2026 §5.4):
+    // a member drawing on NETWORK capacity must either have a verified
+    // contributing node online (within the disconnect grace period) OR hold
+    // earned credits (positive canonical earned-credits number = exchange
+    // balance + contribution spendable). Owners with their own capacity
+    // online are always exempt (Doug's Dec 16 rule, kept). Availability-based
+    // admission is bounded by the scheduler's availability share; the credit
+    // class claims capacity first there.
     if let Some(caller) = caller.as_deref() {
-        if state.ledger.owner(caller).map(|o| o.spendable() <= 0.0).unwrap_or(true) {
-            let verdict = state.ledger.surplus_eligibility(caller);
-            if !verdict.fresh {
-                return error_response(RelayError::new(403, "surplus_expired",
-                    "Contribution rights expired: no token generation in the last 3 days.                      Serve a job or contribute to refresh."));
-            }
-            if verdict.allowance <= 0.0 {
-                return error_response(RelayError::new(403, "no_credits",
-                    "No credits and no surplus allowance yet: contribute tokens to                      earn credits and unlock surplus access."));
-            }
-            let (busy_fraction, queue) = state.core.utilization();
-            let util_threshold = state.ledger.surplus_util_threshold();
-            if queue > 0 || busy_fraction >= util_threshold {
-                return error_response(RelayError::new(503, "surplus_unavailable",
-                    "The network is busy right now; surplus access is paused until                      idle capacity returns. Try again later."));
-            }
-            // Record the draw against the owner's daily cap and the network
-            // solvency invariant. v1 bounds the draw by the allowance (there
-            // is no spend deduction yet); a breach refuses the request.
-            let draw = verdict.allowance.ceil() as u64;
-            if let Err(code) = state.ledger.surplus_draw(caller, draw) {
-                let (status, message) = match code {
-                    "surplus_daily_cap" => (429,
-                        "Daily surplus limit reached. It resets tomorrow; earn                          credits for unrestricted access."),
-                    _ => (503,
-                        "Surplus capacity is momentarily exhausted. Try again later."),
-                };
-                return error_response(RelayError::new(status, code, message));
+        if !own_capacity_online {
+            let contributing = state.core.availability.is_online(caller);
+            let has_credits = state.core.earned_credits(caller) > 0.0;
+            if !contributing && !has_credits {
+                return error_response(RelayError::new(403, "no_contribution_access",
+                    "Contribution required: connect a verified node or earn credits to use network capacity."));
             }
         }
     }

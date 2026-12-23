@@ -22,7 +22,9 @@ pub async fn worker_upgrade(State(state): State<AppState>, headers: HeaderMap,
     let owner = match authenticate(&state, &headers) {
         Ok(Auth::Owner(owner)) => owner,
         Ok(Auth::ApiKey(owner, _)) => owner,
-        Ok(Auth::Guest) => return unauthorized("Workers must register with an owner password or API key."),
+        Ok(Auth::Guest) | Ok(Auth::Admin(_)) => {
+            return unauthorized("Workers must register with an API key (relay-...).");
+        }
         Err(err) => return error_response(err),
     };
     ws.max_message_size(MAX_WS_MESSAGE)
@@ -75,7 +77,7 @@ fn validate_register(owner: &Owner, protocol: u32, who: &str, name: &str, slots:
 
 async fn handle_worker(mut socket: WebSocket, state: AppState, owner: Owner) {
     let Some(WorkerFrame::Register { protocol, owner: who, name, slots, models, contexts,
-                                     vision }) = recv_frame(&mut socket).await
+                                     vision, version }) = recv_frame(&mut socket).await
     else {
         return;
     };
@@ -93,8 +95,10 @@ async fn handle_worker(mut socket: WebSocket, state: AppState, owner: Owner) {
         .filter(|(model, capable)| models.contains(model) && *capable)
         .collect();
     let (cmd, mut cmd_rx) = tokio::sync::mpsc::unbounded_channel();
-    let worker = match state.core.attach(WorkerState::new(
-        name, owner.name.clone(), slots, models, contexts, vision, cmd)) {
+    let mut worker_state = WorkerState::new(
+        name, owner.name.clone(), slots, models, contexts, vision, cmd);
+    worker_state.version = version.clone();
+    let worker = match state.core.attach(worker_state) {
         Ok(worker) => worker,
         Err(err) => {
             let _ = socket.send(Message::text(err.payload().to_string())).await;
@@ -102,6 +106,13 @@ async fn handle_worker(mut socket: WebSocket, state: AppState, owner: Owner) {
         }
     };
     let worker_id = worker.id.clone();
+    tracing::info!(
+        "worker {} registered (owner {}, {} slot(s), version {})",
+        worker.name,
+        worker.owner,
+        worker.slots,
+        version.as_deref().unwrap_or("unknown")
+    );
     if !send_frame(&mut socket, &ServerFrame::Registered { id: worker_id.clone() }).await {
         state.core.close_worker(&worker);
         return;
@@ -116,6 +127,21 @@ async fn handle_worker(mut socket: WebSocket, state: AppState, owner: Owner) {
     let mut last_seen = Instant::now();
     let mut pings = tokio::time::interval(PING_INTERVAL);
     while !closed {
+        // close_worker() may have dropped this worker from the registry while
+        // its socket is still healthy (failover/reaper closing a wedged
+        // worker). Without this check the loop keeps answering the worker's
+        // pings forever: the link never dies, the worker never re-registers,
+        // and it becomes a connected-but-ignored zombie (DougieProArt,
+        // Dec 22 2026). The relay's own 25s ping tick wakes this check even
+        // on an otherwise idle connection.
+        if worker.closing.load(std::sync::atomic::Ordering::Relaxed) {
+            tracing::info!(
+                "worker {} was closed server-side; terminating its socket so it reconnects",
+                worker.name
+            );
+            let _ = socket.send(Message::Close(None)).await;
+            break;
+        }
         tokio::select! {
             incoming = socket.recv() => {
                 match incoming {

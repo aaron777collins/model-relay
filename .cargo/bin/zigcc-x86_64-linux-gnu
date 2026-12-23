@@ -1,0 +1,24 @@
+#!/bin/sh
+# zigcc-x86_64-linux-gnu — zig cc wrapper for cross-compiling to x86_64-linux-gnu
+# from ARM macOS. Strips clang/gcc flags zig's bundled ld doesn't accept,
+# rewrites --target= into zig's -target form, drops -m64 (implied by -target).
+next_is_arg=0
+args=""
+for a in "$@"; do
+  if [ $next_is_arg = 1 ]; then
+    next_is_arg=0
+    continue
+  fi
+  case "$a" in
+    -m64|-m*) ;;
+    --target=x86_64-unknown-linux-gnu) ;;
+    -target) next_is_arg=1 ;;
+    --target=*) ;;
+    -hash-style*) ;;
+    -eh-frame-hdr|-eh_frame_hdr) ;;
+    -dynamic-linker|--dynamic-linker) next_is_arg=1 ;;
+    -as-needed|--as-needed|-no-as-needed|--no-as-needed) ;;
+    *) args="$args $a" ;;
+  esac
+done
+exec zig cc -target x86_64-linux-gnu $args

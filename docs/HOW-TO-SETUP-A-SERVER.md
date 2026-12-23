@@ -80,9 +80,15 @@ Owners can be listed, deleted, or have passwords reset
 Owner passwords are stored salted+hashed (`data/owners.json`) -- there is no
 server-side recovery; keep a copy somewhere safe or re-issue.
 
+Self-signup: anyone can create their own account (name + password, no email
+verification yet) via the dashboard's **Create account** tab or
+`POST /api/signup`. Founding operator names (doug, aaron) are reserved and
+can only be created by an admin.
+
 API keys: dashboard -> **Keys & usage** -> create a key per owner (up to 8
 each). The secret (`relay-...`) is shown exactly once; only its SHA-256 hash
-is stored. A key works everywhere an owner password works.
+is stored. API keys are the ONLY machine credential: owner passwords log
+into the dashboard and never work as API/worker bearer tokens.
 
 ## 5. Attach workers, then verify
 
