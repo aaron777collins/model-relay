@@ -124,6 +124,24 @@ async fn start_server(tag: &str, owners: &[(&str, &str)]) -> Server {
 }
 
 #[allow(clippy::too_many_arguments)]
+/// `ready` fires on registration, but the relay then sends each new worker a
+/// benchmark and vision probes that briefly occupy its slots. Wait for those
+/// probes, so routing assertions do not race them. A stalling worker never
+/// answers its benchmark, so "a free slot" is the condition, not "idle".
+async fn wait_for_free_workers(server: &Server, expected: usize) {
+    for _ in 0..200 {
+        let status = server.core.status();
+        let workers = status["workers"].as_array().unwrap();
+        let settled = workers.len() == expected && workers.iter().all(|w| {
+            w["busy"].as_u64() < w["slots"].as_u64()
+                && w["vision"].as_array().unwrap().iter().all(|v| v["vision"].is_boolean())
+        });
+        if settled { return; }
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+    }
+    panic!("workers never became free: {}", server.core.status()["workers"]);
+}
+
 async fn fake_worker(url: String, bearer: String, owner: String, name: String,
                      models: Vec<String>, contexts: HashMap<String, u64>, content: String,
                      ready: mpsc::Sender<()>) {
@@ -485,6 +503,7 @@ async fn owner_requests_use_own_worker() {
         vec!["shared-model".to_string()], HashMap::new(), "bob-machine".to_string(), b_tx));
     a_rx.recv().await.unwrap();
     b_rx.recv().await.unwrap();
+    wait_for_free_workers(&server, 2).await;
 
     let alice_body = chat_completion(server.port, &alice_key, "shared-model").await;
     assert_eq!(alice_body["choices"][0]["message"]["content"], "alice-machine");
@@ -2070,6 +2089,7 @@ async fn failover_seamless_when_first_worker_stalls() {
         "healthy reply from w2".to_string(), h_tx));
     s_rx.recv().await.unwrap();
     h_rx.recv().await.unwrap();
+    wait_for_free_workers(&server, 2).await;
 
     let (status, body) = chat_status(server.port, &key, "failover-model").await;
     assert_eq!(status, 200, "seamless failover: the caller sees a full response");
@@ -2126,6 +2146,7 @@ async fn both_workers_erroring_same_query_fails_and_becomes_critical() {
         false, t2));
     r1.recv().await.unwrap();
     r2.recv().await.unwrap();
+    wait_for_free_workers(&server, 2).await;
 
     // Default budget of 2 failovers on 2 workers => 3 attempts, then the
     // final error stands (502 backend_error).
@@ -2191,6 +2212,7 @@ async fn streaming_stall_before_first_chunk_fails_over() {
         "streamed-ok".to_string(), h_tx));
     s_rx.recv().await.unwrap();
     h_rx.recv().await.unwrap();
+    wait_for_free_workers(&server, 2).await;
 
     let response = reqwest::Client::new()
         .post(format!("http://127.0.0.1:{}/v1/chat/completions", server.port))
