@@ -52,6 +52,10 @@ pub const PROBE: Duration = Duration::from_secs(60);
 pub const VISION_RETRY: Duration = Duration::from_secs(60);
 pub const MAX_WAITING: usize = 128;
 pub const MAX_WORKERS: usize = 128;
+/// Most cache keys the hub remembers a dashboard client number for. Every
+/// conversation brings a new key, so the least recently used one is dropped
+/// past this; a dropped key gets a fresh number if it comes back.
+pub const MAX_CLIENT_KEYS: usize = 4096;
 pub const CHANNEL_CAPACITY: usize = 64;
 pub const MAX_SPEED: f64 = 100_000.0;
 /// Prefix-match records older than this score zero (bounded retention).
@@ -1261,14 +1265,67 @@ pub struct Counters {
     pub benchmarks: u64,
 }
 
+/// Dashboard client numbers by cache key, bounded to `MAX_CLIENT_KEYS`.
+/// Each key remembers when it was last seen, and the least recently seen
+/// key is dropped once the map is full, so a long-running hub does not keep
+/// one entry per conversation forever.
+#[derive(Default)]
+struct ClientNumbers {
+    /// cache key -> (client number, tick it was last seen)
+    by_key: HashMap<String, (u32, u64)>,
+    /// tick last seen -> cache key, oldest first
+    by_seen: std::collections::BTreeMap<u64, String>,
+    next_number: u32,
+    tick: u64,
+}
+
+impl ClientNumbers {
+    /// The number for `key`, assigning the next one on first sight.
+    fn number(&mut self, key: &str) -> u32 {
+        self.tick += 1;
+        let tick = self.tick;
+        if let Some((number, seen)) = self.by_key.get_mut(key) {
+            self.by_seen.remove(seen);
+            *seen = tick;
+            self.by_seen.insert(tick, key.to_string());
+            return *number;
+        }
+        while self.by_key.len() >= MAX_CLIENT_KEYS {
+            let Some((_, oldest)) = self.by_seen.pop_first() else { break };
+            self.by_key.remove(&oldest);
+        }
+        self.next_number = self.next_number.saturating_add(1).max(1);
+        self.by_key.insert(key.to_string(), (self.next_number, tick));
+        self.by_seen.insert(tick, key.to_string());
+        self.next_number
+    }
+
+    /// The number already given to `key`, without marking it as seen.
+    fn get(&self, key: &str) -> Option<u32> {
+        self.by_key.get(key).map(|(number, _)| *number)
+    }
+
+    #[cfg(test)]
+    fn len(&self) -> usize {
+        self.by_key.len()
+    }
+
+    /// `(number, key)` for each of `numbers` that is still remembered.
+    fn keys_for(&self, numbers: &std::collections::HashSet<u32>) -> Vec<(u32, &str)> {
+        self.by_key.iter()
+            .filter(|(_, (number, _))| numbers.contains(number))
+            .map(|(key, (number, _))| (*number, key.as_str()))
+            .collect()
+    }
+}
+
 #[derive(Default)]
 struct Core {
     workers: HashMap<String, Arc<WorkerState>>,
     jobs: HashMap<String, Arc<Lease>>,
     /// cache key -> stable dashboard client number. Keys never leave the
     /// server; the UI shows only the number and reveals the key on hover.
-    clients: HashMap<String, u32>,
-    next_client: u32,
+    clients: ClientNumbers,
     /// probe lease id -> (worker_id, model) so responses map back
     probing: HashMap<String, (String, String)>,
     /// worker_id -> models currently being probed (dedupe)
@@ -1789,19 +1846,9 @@ impl RelayCore {
     }
 
     /// Stable 1-based client number for a cache key, assigning a new one on
-    /// first sight. Caller holds the core lock.
+    /// first sight. Takes the core lock.
     pub fn client_number(&self, key: &str) -> u32 {
-        let mut core = self.lock();
-        self.client_number_locked(key, &mut core)
-    }
-
-    fn client_number_locked(&self, key: &str, core: &mut Core) -> u32 {
-        if let Some(number) = core.clients.get(key) {
-            return *number;
-        }
-        core.next_client = core.next_client.saturating_add(1).max(1);
-        core.clients.insert(key.to_string(), core.next_client);
-        core.next_client
+        self.lock().clients.number(key)
     }
 
     fn lease_locked(&self, session: Arc<Session>, worker: &Arc<WorkerState>,
@@ -1856,7 +1903,7 @@ impl RelayCore {
             }
         }
         if let Some(key) = lease.session.cache_key.clone() {
-            let number = self.client_number_locked(&key, core);
+            let number = core.clients.number(&key);
             worker.last_client.store(number, Ordering::Relaxed);
         }
         self.changed.notify_waiters();
@@ -1898,7 +1945,7 @@ impl RelayCore {
             // walk under the core lock that stays bounded by construction.
             if lease.session.kind == JobKind::Chat {
                 let client = lease.session.cache_key.as_deref()
-                    .map(|key| self.client_number_locked(key, core));
+                    .map(|key| core.clients.number(key));
                 let reply = if lease.accumulated_too_big.load(Ordering::Relaxed) {
                     "…[reply too large]".to_string()
                 } else {
@@ -2721,7 +2768,7 @@ impl RelayCore {
         let ms = lease.started.elapsed().as_millis() as u64;
         let core = self.lock();
         let client = session.cache_key.as_deref()
-            .and_then(|key| core.clients.get(key).copied());
+            .and_then(|key| core.clients.get(key));
         core.failures.lock().unwrap_or_else(|e| e.into_inner())
             .note_failure(&session.sig, client, &session.model, &excerpt,
                           &worker.name, reason, ms);
@@ -4193,6 +4240,10 @@ impl RelayCore {
         // baseline flag. The ledger is a leaf store that never calls back into
         // the core, so reading it while holding the core lock is safe (same
         // pattern as `bar` above). Empty map until the first chat job lands.
+        let last_clients: std::collections::HashSet<u32> = workers.iter()
+            .map(|worker| worker.last_client.load(Ordering::Relaxed))
+            .filter(|number| *number != 0)
+            .collect();
         let models: serde_json::Map<String, serde_json::Value> = self.ledger.models_snapshot()
             .into_iter()
             .collect();
@@ -4206,8 +4257,10 @@ impl RelayCore {
             },
             "waiting": self.waiting.load(Ordering::Relaxed),
             "cache_entries": core.workers.values().filter(|w| w.record.lock().unwrap_or_else(|e| e.into_inner()).is_some()).count(),
-            "client_map": core.clients.iter()
-                .map(|(key, number)| serde_json::json!({"client": number, "key": key}))
+            // Only the keys behind each worker's "last client" chip: the
+            // dashboard needs nothing else from this map.
+            "client_map": core.clients.keys_for(&last_clients).into_iter()
+                .map(|(number, key)| serde_json::json!({"client": number, "key": key}))
                 .collect::<Vec<_>>(),
             "activity": activity,
             "models": models,
@@ -7796,5 +7849,47 @@ mod rank_tests {
         let _ = dispatcher.join();
         assert!(core_free, "the core lock is free while dispatch waits on the record");
         assert_eq!(lease.warm_score.load(Ordering::Relaxed), 1, "the warm score is still measured");
+    }
+}
+
+#[cfg(test)]
+mod client_number_tests {
+    use super::*;
+    use super::stats_features_tests::{attach_worker, fixture};
+
+    #[test]
+    fn client_numbers_stay_bounded_and_status_lists_only_live_ones() {
+        let core = fixture("clients-bounded");
+        let worker = attach_worker(&core, "alice", "w1");
+        for i in 0..10_000 {
+            core.client_number(&format!("key-{i}"));
+        }
+        let last = core.client_number("key-9999");
+        worker.last_client.store(last, Ordering::Relaxed);
+        assert!(core.lock().clients.len() <= MAX_CLIENT_KEYS,
+                "the cache-key map is bounded");
+        let status = core.status();
+        let map = status["client_map"].as_array().unwrap();
+        assert_eq!(map.len(), 1, "status lists only the keys workers show");
+        assert_eq!(map[0]["client"].as_u64(), Some(u64::from(last)));
+        assert_eq!(map[0]["key"].as_str(), Some("key-9999"));
+    }
+
+    #[test]
+    fn a_key_in_use_keeps_its_number_while_old_ones_are_dropped() {
+        let core = fixture("clients-lru");
+        let kept = core.client_number("busy-conversation");
+        let first_idle = core.client_number("idle-conversation");
+        for i in 0..(2 * MAX_CLIENT_KEYS) {
+            core.client_number(&format!("key-{i}"));
+            if i % 100 == 0 {
+                assert_eq!(core.client_number("busy-conversation"), kept);
+            }
+        }
+        assert_eq!(core.client_number("busy-conversation"), kept,
+                   "a key seen recently keeps its dashboard number");
+        assert_ne!(core.client_number("idle-conversation"), first_idle,
+                   "a key not seen for a long time was dropped and renumbered");
+        assert!(core.lock().clients.len() <= MAX_CLIENT_KEYS);
     }
 }
