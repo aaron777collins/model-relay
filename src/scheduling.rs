@@ -2749,14 +2749,12 @@ impl RelayCore {
             return;
         }
         core.counters.reissued += 1;
-        let command = core.workers.get(&job.worker).map(|w| w.cmd.clone());
         drop(core);
-        match command {
-            Some(cmd) => {
-                let _ = cmd.send(ServerFrame::Job { id: job.id.clone(), body: session.body.clone() });
-            }
-            None => self.fail_session(session, RelayError::new(502, "worker_disconnected",
-                "The replacement worker disconnected.")),
+        // The same path as a first attempt, so the replacement gets its warm
+        // score and its worker's least-recently-dispatched stamp.
+        if self.dispatch(&job).is_err() {
+            self.fail_session(session, RelayError::new(502, "worker_disconnected",
+                "The replacement worker disconnected."));
         }
     }
 
@@ -6400,6 +6398,53 @@ mod client_gone_tests {
             .collect();
         assert!(jobs.is_empty(), "the replacement is not sent the job: {jobs:?}");
         assert!(core.lock().jobs.is_empty(), "no slot is held for the departed client");
+    }
+
+    /// A reissued attempt gets the same dispatch bookkeeping as a first
+    /// attempt: its warm score (the dashboard's "routed warm" cache stat)
+    /// and the replacement worker's least-recently-dispatched stamp. Before,
+    /// the reissue sent a bare Job frame, so a warm replacement counted as
+    /// cold and kept ranking as if it had not just been used.
+    #[tokio::test]
+    async fn a_failover_replacement_is_dispatched_like_a_first_attempt() {
+        let core = fixture("failover-dispatch");
+        let (w1, mut cmd1) = worker_with_rx(&core, "w1");
+        let (w2, mut cmd2) = worker_with_rx(&core, "w2");
+        let messages = vec![serde_json::json!({"role": "user", "content": "hello"})];
+        *w2.record.lock().unwrap() = Some(WorkerRecord::new(
+            (Some("alice".to_string()), "m".to_string()), messages.clone(), None, 0.0));
+        let (session, mut rx) = Session::with_pin(
+            None, Some("alice".to_string()), None, 0, "fast".to_string(), None, false,
+            "m".to_string(), serde_json::json!({"messages": messages}), JobKind::Chat, false);
+        let lease = lease_on(&core, &w1, session);
+        let acker = {
+            let core = core.clone();
+            let w1_id = w1.id.clone();
+            tokio::spawn(async move {
+                while let Some(frame) = cmd1.recv().await {
+                    if let ServerFrame::Cancel { id } = frame {
+                        core.route(&w1_id, WorkerFrame::Cancelled { id }).await;
+                    }
+                }
+            })
+        };
+        core.failover(&lease, "timeout", "The worker did not respond in time.").await;
+        acker.abort();
+        let replacement = std::iter::from_fn(|| rx.try_recv().ok())
+            .find_map(|item| match item {
+                Downstream::Moved(next) => Some(next),
+                _ => None,
+            })
+            .expect("the caller is handed the replacement lease");
+        assert_eq!(replacement.worker, w2.id);
+        assert!(std::iter::from_fn(|| cmd2.try_recv().ok())
+            .any(|frame| matches!(frame, ServerFrame::Job { ref id, .. } if *id == replacement.id)),
+            "the replacement worker is sent the job");
+        assert_eq!(replacement.warm_score.load(Ordering::Relaxed), 1,
+            "the replacement's warm score is measured");
+        let dispatched = w2.record.lock().unwrap().as_ref().map(|r| r.dispatched);
+        assert!(dispatched.is_some_and(|at| at > 0.0),
+            "the replacement worker is stamped as just dispatched: {dispatched:?}");
     }
 }
 
