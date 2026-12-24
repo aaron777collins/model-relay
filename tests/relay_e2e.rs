@@ -1786,6 +1786,41 @@ async fn master_password_works_from_owner_login_form() {
 }
 
 #[tokio::test]
+async fn unverified_login_and_resend_errors_use_the_standard_error_shape() {
+    // The dashboard reads error.message. These answers used to send a bare
+    // string in "error", so the page showed "Request failed (403)." instead
+    // of the reason.
+    let server = start_server("unverified-login", &[]).await;
+    let client = reqwest::Client::new();
+    let base = format!("http://127.0.0.1:{}", server.port);
+    let response = client.post(format!("{base}/api/signup"))
+        .json(&serde_json::json!({"email": "new@example.com", "password": "new-password-123"}))
+        .send().await.unwrap();
+    assert_eq!(response.status(), 200);
+
+    // Signing in before the email is verified.
+    let response = client.post(format!("{base}/api/login-owner"))
+        .json(&serde_json::json!({"email": "new@example.com", "password": "new-password-123"}))
+        .send().await.unwrap();
+    assert_eq!(response.status(), 403);
+    let body: Value = response.json().await.unwrap();
+    assert_eq!(body["error"]["code"], "email_not_verified");
+    assert!(body["error"]["message"].as_str().unwrap_or("").starts_with("Please verify your email first"),
+        "403 carries the reason in error.message: {body}");
+
+    // This test hub has no mail set up, so a resend cannot be sent.
+    let response = client.post(format!("{base}/api/resend-verification"))
+        .json(&serde_json::json!({"email": "new@example.com"}))
+        .send().await.unwrap();
+    assert_eq!(response.status(), 503);
+    let body: Value = response.json().await.unwrap();
+    assert_eq!(body["error"]["code"], "mail_not_configured");
+    assert_eq!(body["error"]["message"], "Email sending is not configured on this server.");
+
+    let _ = std::fs::remove_file(&server.path);
+}
+
+#[tokio::test]
 async fn admin_owner_sees_network_but_user_does_not() {
     // alice is an admin owner (RELAY_ADMIN_OWNERS), bob is a plain user.
     let path = temp_path("admin-owners");

@@ -158,10 +158,8 @@ pub async fn dashboard_owner_login(State(state): State<AppState>, Json(body): Js
         }
         None => {
             if state.registry.email_needs_verification(email) {
-                return (StatusCode::FORBIDDEN, Json(json!({
-                    "ok": false,
-                    "error": "Please verify your email first — check your inbox for the verification link, or request a new one below."
-                }))).into_response();
+                return error_response(RelayError::new(403, "email_not_verified",
+                    "Please verify your email first. Check your inbox for the verification link, or request a new one below."));
             }
             unauthorized("The email or password is not correct.")
         }
@@ -860,7 +858,8 @@ pub async fn resend_verification(State(state): State<AppState>, Json(body): Json
         return neutral();
     }
     let Some(mailer) = state.mail.as_ref() else {
-        return (StatusCode::SERVICE_UNAVAILABLE, Json(json!({"ok": false, "error": "Email sending is not configured on this server."}))).into_response();
+        return error_response(RelayError::new(503, "mail_not_configured",
+            "Email sending is not configured on this server."));
     };
     match state.registry.resend_verification(&owner.name) {
         Ok((token, code, mail)) => {
@@ -872,7 +871,8 @@ pub async fn resend_verification(State(state): State<AppState>, Json(body): Json
                 Ok(()) => (StatusCode::OK, Json(json!({"ok": true, "message": "Verification email sent."}))).into_response(),
                 Err(e) => {
                     tracing::warn!(error = %e, "resend verification email failed");
-                    (StatusCode::INTERNAL_SERVER_ERROR, Json(json!({"ok": false, "error": "Could not send the email right now."}))).into_response()
+                    error_response(RelayError::new(500, "mail_send_failed",
+                        "Could not send the email right now."))
                 }
             }
         }
