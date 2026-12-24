@@ -16,6 +16,10 @@ const MAX_WORKER_NAME: usize = 64;
 const MAX_MODEL_LEN: usize = 256;
 const PING_INTERVAL: Duration = Duration::from_secs(25);
 const PING_STALL: Duration = Duration::from_secs(75);
+/// How long a connection has to answer the ping sent when another
+/// connection registers with the same name and owner. A live worker answers
+/// in milliseconds; a ghost left by a network drop never does.
+const LIVENESS_TIMEOUT: Duration = Duration::from_secs(10);
 
 pub async fn worker_upgrade(State(state): State<AppState>, headers: HeaderMap,
                             ws: WebSocketUpgrade) -> Response {
@@ -125,6 +129,8 @@ async fn handle_worker(mut socket: WebSocket, state: AppState, owner: Owner) {
     let mut outbox: Vec<ServerFrame> = Vec::new();
     let mut closed = false;
     let mut last_seen = Instant::now();
+    // Set while a liveness ping is unanswered (see LIVENESS_TIMEOUT).
+    let mut liveness_deadline: Option<Instant> = None;
     let mut pings = tokio::time::interval(PING_INTERVAL);
     while !closed {
         // close_worker() may have dropped this worker from the registry while
@@ -142,26 +148,42 @@ async fn handle_worker(mut socket: WebSocket, state: AppState, owner: Owner) {
             let _ = socket.send(Message::Close(None)).await;
             break;
         }
+        let liveness_wait = tokio::time::Instant::from_std(
+            liveness_deadline.unwrap_or_else(Instant::now));
         tokio::select! {
             incoming = socket.recv() => {
+                if let Some(Ok(_)) = incoming {
+                    last_seen = Instant::now();
+                    liveness_deadline = None;
+                }
                 match incoming {
                     Some(Ok(Message::Text(text))) => {
-                        last_seen = Instant::now();
                         if let Ok(frame) = serde_json::from_str::<WorkerFrame>(text.as_str()) {
                             state.core.route(&worker_id, frame).await;
                         }
                     }
                     Some(Ok(Message::Ping(payload))) => {
-                        last_seen = Instant::now();
                         if socket.send(Message::Pong(payload)).await.is_err() {
                             closed = true;
                         }
                     }
-                    Some(Ok(Message::Pong(_))) | Some(Ok(Message::Binary(_))) => {
-                        last_seen = Instant::now();
-                    }
+                    Some(Ok(Message::Pong(_))) | Some(Ok(Message::Binary(_))) => {}
                     Some(Ok(Message::Close(_))) | None | Some(Err(_)) => closed = true,
                 }
+            }
+            _ = worker.liveness_check.notified() => {
+                if socket.send(Message::Ping(Bytes::new())).await.is_err() {
+                    closed = true;
+                } else {
+                    liveness_deadline.get_or_insert_with(|| Instant::now() + LIVENESS_TIMEOUT);
+                }
+            }
+            _ = tokio::time::sleep_until(liveness_wait), if liveness_deadline.is_some() => {
+                tracing::info!(
+                    "worker {} reconnected on a new connection and this one did not answer a ping; closing it",
+                    worker.name
+                );
+                closed = true;
             }
             outgoing = cmd_rx.recv() => {
                 match outgoing {

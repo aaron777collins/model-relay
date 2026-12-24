@@ -746,6 +746,13 @@ pub struct WorkerState {
     pub last_client: AtomicU32,
     pub cmd: mpsc::UnboundedSender<ServerFrame>,
     pub closing: AtomicBool,
+    /// Signalled when another connection registers with this worker's name
+    /// and owner. The connection loop then pings its socket and closes it
+    /// if nothing comes back quickly: a reconnect after a network drop or
+    /// sleep otherwise leaves the old half-open socket registered, with free
+    /// slots, until the ping stall. Two live machines sharing a name both
+    /// answer and both stay.
+    pub liveness_check: Notify,
     pub paused: AtomicBool,
     pub job_count: AtomicUsize,
     /// Consecutive backend failures (worker Error frames, relay-side job
@@ -818,6 +825,7 @@ impl WorkerState {
             last_client: AtomicU32::new(0),
             cmd,
             closing: AtomicBool::new(false),
+            liveness_check: Notify::new(),
             paused: AtomicBool::new(false),
             job_count: AtomicUsize::new(0),
             failures: AtomicU32::new(0),
@@ -1740,6 +1748,10 @@ impl RelayCore {
                     "reconnecting worker {} (owner {}) inherits {} failure strikes / suspension until {} (pause + last-request state kept)",
                     worker.name, worker.owner,
                     existing.failures.load(Ordering::Relaxed), existing.suspended_until.load(Ordering::Relaxed));
+                // The older connection may be a ghost left by the drop that
+                // caused this reconnect. Make it prove it is alive now
+                // rather than at the next ping stall.
+                existing.liveness_check.notify_one();
             }
         }
         let worker = Arc::new(worker);
@@ -7349,5 +7361,41 @@ mod worker_loop_tests {
         assert_eq!(moved.worker, w2.id);
         frame_loop.abort();
         acker.abort();
+    }
+}
+
+#[cfg(test)]
+mod reconnect_tests {
+    use super::*;
+    use super::stats_features_tests::{attach_worker, fixture};
+    use futures::FutureExt;
+
+    /// True when the hub asked this connection to prove it is still alive.
+    fn asked_to_prove_alive(worker: &WorkerState) -> bool {
+        worker.liveness_check.notified().now_or_never().is_some()
+    }
+
+    /// A worker that reconnects after a network drop or sleep can leave its
+    /// old connection registered as a ghost with free slots until the 75s
+    /// ping stall closes it. A new registration under the same name and
+    /// owner must ask that older connection to answer a ping right away,
+    /// and only that one: other owners and other names are left alone.
+    #[test]
+    fn a_reconnect_asks_the_older_connection_to_prove_it_is_alive() {
+        let core = fixture("reconnect-liveness");
+        let old = attach_worker(&core, "alice", "w1");
+        let other_owner = attach_worker(&core, "bob", "w1");
+        let other_name = attach_worker(&core, "alice", "w2");
+        let new = attach_worker(&core, "alice", "w1");
+
+        assert!(asked_to_prove_alive(&old));
+        assert!(!asked_to_prove_alive(&other_owner));
+        assert!(!asked_to_prove_alive(&other_name));
+        assert!(!asked_to_prove_alive(&new));
+        // Nothing is dropped yet: two live machines may share a name, so
+        // only a connection that fails to answer is closed.
+        assert_eq!(core.lock().workers.len(), 4);
+        assert_eq!(new.generation.load(Ordering::Relaxed),
+                   old.generation.load(Ordering::Relaxed) + 1);
     }
 }

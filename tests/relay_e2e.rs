@@ -3798,3 +3798,85 @@ async fn json_error_after_headers_aborts_the_body() {
     assert!(aborted, "a truncated JSON body must not end cleanly: {text}");
     assert!(!text.contains("data: "), "no SSE event inside a JSON body: {text}");
 }
+
+/// A worker that reconnects after a network drop leaves its old socket
+/// half-open: the hub still sees it as connected, with free slots, until the
+/// 75s ping stall closes it. A request routed to that ghost used to wait up
+/// to ~100s before failing over. Now the new registration makes the hub ping
+/// the older connection with the same name and owner, and close it when it
+/// does not answer within seconds, so its request fails over to the
+/// reconnected worker.
+#[tokio::test]
+async fn a_reconnected_worker_replaces_its_silent_ghost_within_seconds() {
+    let server = start_server("ghost", &[("alice", "alice-password-123")]).await;
+    server.ledger.credit_owner_for_test("alice", 100_000.0);
+    let key = owner_api_key(server.port, "alice", "alice-password-123").await;
+    let url = format!("ws://127.0.0.1:{}/worker", server.port);
+
+    // The ghost registers, then never reads its socket again, so it never
+    // answers a ping or a job: exactly what a dropped connection looks like.
+    let mut request = url.clone().into_client_request().unwrap();
+    request.headers_mut().insert("Authorization",
+        HeaderValue::from_str(&format!("Bearer {key}")).unwrap());
+    let (mut ghost, _response) = connect_async(request).await.unwrap();
+    let register = WorkerFrame::Register { protocol: PROTOCOL, owner: "alice".to_string(),
+        name: "w1".to_string(), slots: 4, models: vec!["test-model".to_string()],
+        contexts: HashMap::new(), vision: HashMap::new(), version: Some("0.7.0-test".to_string()) };
+    ghost.send(Message::text(serde_json::to_string(&register).unwrap())).await.unwrap();
+    let ghost_id = loop {
+        if let Some(Ok(Message::Text(text))) = ghost.next().await {
+            if let Ok(ServerFrame::Registered { id }) = serde_json::from_str::<ServerFrame>(&text) {
+                break id;
+            }
+        }
+    };
+
+    // A request lands on the ghost while it is the only worker.
+    let port = server.port;
+    let chat_key = key.clone();
+    let chat = tokio::spawn(async move { chat_completion(port, &chat_key, "test-model").await });
+    tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+
+    // The same machine reconnects.
+    let (ready_tx, mut ready_rx) = mpsc::channel::<()>(1);
+    let live = tokio::spawn(fake_worker(url, key.clone(), "alice".to_string(), "w1".to_string(),
+        vec!["test-model".to_string()], HashMap::new(), "from the reconnect".to_string(), ready_tx));
+    ready_rx.recv().await.unwrap();
+
+    let body = tokio::time::timeout(std::time::Duration::from_secs(25), chat).await
+        .expect("the request stayed on the ghost").unwrap();
+    assert_eq!(body["choices"][0]["message"]["content"], "from the reconnect");
+    let workers = server.core.status()["workers"].as_array().unwrap().clone();
+    assert_eq!(workers.len(), 1, "the ghost is still registered: {workers:?}");
+    assert_ne!(workers[0]["id"], ghost_id);
+
+    live.abort();
+    drop(ghost);
+    let _ = std::fs::remove_file(&server.path);
+}
+
+/// Two live machines can share a name (two workers started on one PC
+/// without --name). Both answer the liveness ping, so a second registration
+/// must not close the first, or the pair would knock each other off forever.
+#[tokio::test]
+async fn two_live_workers_sharing_a_name_both_stay_registered() {
+    let server = start_server("twins", &[("alice", "alice-password-123")]).await;
+    let key = owner_api_key(server.port, "alice", "alice-password-123").await;
+    let url = format!("ws://127.0.0.1:{}/worker", server.port);
+    let mut twins = Vec::new();
+    for _ in 0..2 {
+        let (ready_tx, mut ready_rx) = mpsc::channel::<()>(1);
+        twins.push(tokio::spawn(fake_worker(url.clone(), key.clone(), "alice".to_string(),
+            "w1".to_string(), vec!["test-model".to_string()], HashMap::new(),
+            "ok".to_string(), ready_tx)));
+        ready_rx.recv().await.unwrap();
+    }
+    // Past the liveness timeout, both are still connected.
+    tokio::time::sleep(std::time::Duration::from_secs(12)).await;
+    assert_eq!(server.core.status()["workers"].as_array().unwrap().len(), 2);
+
+    for twin in twins {
+        twin.abort();
+    }
+    let _ = std::fs::remove_file(&server.path);
+}
