@@ -216,6 +216,15 @@ async fn detect_props_context(client: &reqwest::Client, backend: &str,
     }
 }
 
+/// The context window Ollama assumes when nothing sets num_ctx. Ollama
+/// runs a model at num_ctx and silently cuts a longer prompt, so the
+/// trained maximum in /api/show (131072 for llama3.1) must not be
+/// advertised in its place.
+const OLLAMA_DEFAULT_CONTEXT: u64 = 4096;
+
+/// The window Ollama runs `model` at: num_ctx from the Modelfile
+/// parameters, then the window of the loaded copy in /api/ps, then
+/// Ollama's default. None when the backend is not Ollama.
 async fn detect_ollama_context(client: &reqwest::Client, backend: &str,
                                model: &str) -> Option<u64> {
     let root = backend.trim_end_matches('/');
@@ -223,19 +232,68 @@ async fn detect_ollama_context(client: &reqwest::Client, backend: &str,
     let response = client.post(format!("{root}/api/show"))
         .json(&serde_json::json!({"model": model}))
         .send().await.ok()?;
+    if !response.status().is_success() {
+        return None;
+    }
+    let show: Value = response.json().await.ok()?;
+    if !show.get("model_info").is_some_and(Value::is_object) {
+        return None;
+    }
+    let configured = match ollama_num_ctx(&show) {
+        Some(tokens) => Some(tokens),
+        None => ollama_loaded_context(client, root, model).await,
+    };
+    let tokens = configured.unwrap_or_else(|| {
+        tracing::warn!("Ollama does not say the context window for {model}; assuming its \
+            default of {OLLAMA_DEFAULT_CONTEXT} tokens. Set num_ctx in the Modelfile or \
+            pass --context {model}=SIZE");
+        OLLAMA_DEFAULT_CONTEXT
+    });
+    // Ollama cuts num_ctx down to the trained maximum.
+    let tokens = match ollama_trained_context(&show) {
+        Some(trained) => tokens.min(trained),
+        None => tokens,
+    };
+    (tokens > 0 && tokens <= MAX_CONTEXT).then_some(tokens)
+}
+
+/// num_ctx from the "parameters" text of /api/show, one "name value"
+/// pair per line.
+fn ollama_num_ctx(show: &Value) -> Option<u64> {
+    let parameters = show.get("parameters")?.as_str()?;
+    parameters.lines().find_map(|line| {
+        let mut parts = line.split_whitespace();
+        (parts.next()? == "num_ctx").then(|| parts.next()?.parse().ok()).flatten()
+    })
+}
+
+/// The largest "*.context_length" in model_info: the trained maximum.
+fn ollama_trained_context(show: &Value) -> Option<u64> {
+    show.get("model_info")?.as_object()?.iter()
+        .filter(|(key, _)| key.ends_with(".context_length"))
+        .filter_map(|(_, value)| value.as_u64())
+        .max()
+}
+
+/// The window of `model` if Ollama has it loaded. This reflects
+/// OLLAMA_CONTEXT_LENGTH, which the worker cannot read otherwise.
+async fn ollama_loaded_context(client: &reqwest::Client, root: &str,
+                               model: &str) -> Option<u64> {
+    let response = client.get(format!("{root}/api/ps")).send().await.ok()?;
     let value: Value = response.json().await.ok()?;
-    let info = value.get("model_info")?.as_object()?;
-    let mut best = 0u64;
-    for (key, entry) in info {
-        if key.ends_with(".context_length") {
-            best = best.max(entry.as_u64().unwrap_or(0));
-        }
-    }
-    if best > 0 && best <= MAX_CONTEXT {
-        Some(best)
-    } else {
-        None
-    }
+    ollama_ps_context(&value, model)
+}
+
+fn ollama_ps_context(ps: &Value, model: &str) -> Option<u64> {
+    let bare = |name: &str| name.strip_suffix(":latest").unwrap_or(name).to_string();
+    let wanted = bare(model);
+    ps.get("models")?.as_array()?.iter()
+        .find(|entry| ["name", "model"].iter().any(|key| {
+            entry.get(*key).and_then(Value::as_str).is_some_and(|name| bare(name) == wanted)
+        }))
+        .and_then(|entry| entry.get("context_length"))
+        .and_then(Value::as_u64)
+        .filter(|tokens| *tokens > 0)
 }
 
 #[tokio::main]
@@ -1344,6 +1402,88 @@ mod tests {
         };
         assert_eq!(detector.refresh(&current, true).await, current);
         assert_eq!(detector.refresh(&current, false).await, current);
+    }
+
+    /// A fake Ollama: `show` on POST /api/show, `ps` on GET /api/ps, and
+    /// no llama.cpp /props. Returns the backend URL.
+    async fn ollama_backend(show: serde_json::Value, ps: serde_json::Value) -> String {
+        use axum::{routing::{get, post}, Json, Router};
+        let app = Router::new()
+            .route("/api/show", post(move || async move { Json(show) }))
+            .route("/api/ps", get(move || async move { Json(ps) }));
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let backend = format!("http://{}/v1", listener.local_addr().unwrap());
+        tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        backend
+    }
+
+    /// The context window the worker would advertise for `model`.
+    async fn ollama_window(backend: String, model: &str,
+                           pinned: &[(&str, u64)]) -> Option<u64> {
+        let detector = Detector {
+            client: reqwest::Client::new(),
+            backend,
+            models: Vec::new(),
+            contexts: pinned.iter().map(|(name, size)| (name.to_string(), *size)).collect(),
+            vision: HashMap::new(),
+        };
+        let advert = detector.advert(vec![model.to_string()], &HashMap::new(), true).await;
+        advert.contexts.get(model).copied()
+    }
+
+    fn llama31_show(parameters: Option<&str>) -> serde_json::Value {
+        let mut show = serde_json::json!({
+            "model_info": {"general.architecture": "llama", "llama.context_length": 131072},
+        });
+        if let Some(parameters) = parameters {
+            show["parameters"] = parameters.into();
+        }
+        show
+    }
+
+    #[tokio::test]
+    async fn ollama_advertises_num_ctx_not_the_trained_maximum() {
+        // W7: the worker advertised model_info's 131072, the trained
+        // maximum. Ollama runs the model at num_ctx and silently cuts a
+        // longer prompt, so the hub sent 100k-token requests to a worker
+        // that only read the first 8k.
+        let show = llama31_show(Some("num_ctx                        8192\nstop \"<|eot_id|>\""));
+        let backend = ollama_backend(show, serde_json::json!({"models": []})).await;
+        assert_eq!(ollama_window(backend, "llama3.1:latest", &[]).await, Some(8192));
+    }
+
+    #[tokio::test]
+    async fn ollama_without_num_ctx_uses_the_loaded_window_then_the_default() {
+        let loaded = serde_json::json!({"models": [
+            {"name": "other:latest", "model": "other:latest", "context_length": 65536},
+            {"name": "llama3.1:latest", "model": "llama3.1:latest", "context_length": 32768},
+        ]});
+        let backend = ollama_backend(llama31_show(None), loaded).await;
+        assert_eq!(ollama_window(backend.clone(), "llama3.1:latest", &[]).await, Some(32768));
+        assert_eq!(ollama_window(backend, "llama3.1", &[]).await, Some(32768),
+            "a name without :latest is the same model");
+
+        let backend = ollama_backend(llama31_show(None), serde_json::json!({"models": []})).await;
+        assert_eq!(ollama_window(backend, "llama3.1:latest", &[]).await, Some(4096),
+            "nothing set: Ollama's default, never the trained 131072");
+    }
+
+    #[tokio::test]
+    async fn ollama_window_is_capped_at_the_trained_maximum_and_context_wins() {
+        let show = serde_json::json!({
+            "model_info": {"llama.context_length": 2048},
+            "parameters": "num_ctx 8192",
+        });
+        let backend = ollama_backend(show, serde_json::json!({"models": []})).await;
+        assert_eq!(ollama_window(backend.clone(), "small", &[]).await, Some(2048));
+        assert_eq!(ollama_window(backend, "small", &[("small", 262144)]).await, Some(262144),
+            "--context NAME=SIZE overrides detection");
+    }
+
+    #[tokio::test]
+    async fn a_backend_without_api_show_gets_no_ollama_window() {
+        let backend = models_backend(200, "application/json", r#"{"data":[]}"#).await;
+        assert_eq!(ollama_window(backend, "m", &[]).await, None);
     }
 
     fn only_error(frames: &[WorkerFrame]) -> Option<&str> {

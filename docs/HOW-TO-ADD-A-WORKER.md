@@ -140,7 +140,7 @@ placement, tuned flags, benchmarking, and a pre-flight checklist.
 | `--models` | auto-detect | Comma-separated model IDs to advertise instead of auto-detecting |
 | `--name` | hostname | Friendly machine name on the dashboard |
 | `--slots` | `1` | Max simultaneous jobs (1-8) |
-| `--context` | auto-detect | Pin a context window as `NAME=SIZE` (e.g. `qwen4=1m` or `my-model=262144`); comma-separate for several. Auto-detection covers llama.cpp/llama-swap and Ollama backends |
+| `--context` | auto-detect | Pin a context window as `NAME=SIZE` (e.g. `qwen4=1m` or `my-model=262144`); comma-separate for several. Auto-detection covers llama.cpp/llama-swap and Ollama backends. On Ollama it reads `num_ctx` from the Modelfile, then the loaded model in `ollama ps`, and otherwise assumes Ollama's default of 4096, so pin it if you raised `OLLAMA_CONTEXT_LENGTH` |
 | `--no-auto-update` | off | Disable self-update polling (`RELAY_WORKER_AUTOUPDATE=0` also disables it) |
 | `--update-interval-minutes` | `60` | Minutes between release-manifest checks (env `RELAY_WORKER_UPDATE_INTERVAL_MINUTES`) |
 
