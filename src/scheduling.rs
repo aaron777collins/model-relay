@@ -2629,27 +2629,36 @@ impl RelayCore {
         self.clear_record(&lease.worker);
         match Box::pin(self.reserve(session.clone(), false, REISSUE_WAIT,
                                     Some(lease.worker.clone()))).await {
-            Ok(job) => {
-                {
-                    let mut core = self.lock();
-                    core.counters.reissued += 1;
-                }
-                // Before the job is sent, so it reaches the caller ahead of
-                // anything the replacement worker produces.
-                let _ = session.tx.try_send(Downstream::Moved(job.clone()));
-                let command = {
-                    let core = self.lock();
-                    core.workers.get(&job.worker).map(|w| w.cmd.clone())
-                };
-                match command {
-                    Some(cmd) => {
-                        let _ = cmd.send(ServerFrame::Job { id: job.id.clone(), body: session.body.clone() });
-                    }
-                    None => self.fail_session(&session, RelayError::new(502, "worker_disconnected",
-                        "The replacement worker disconnected.")),
-                }
-            }
+            Ok(job) => self.hand_over(&session, job),
             Err(_) => self.fail_or_deliver(&session, RelayError::new(status, code, message), held),
+        }
+    }
+
+    /// Start a reissued attempt (failover or owner recall) on `job`, the
+    /// replacement lease: tell the caller first, then send the job. A
+    /// client that left while the replacement was being found gets nothing:
+    /// the lease is dropped unsent, so no worker generates for nobody.
+    fn hand_over(&self, session: &Arc<Session>, job: Arc<Lease>) {
+        // Before the job is sent, so it reaches the caller ahead of anything
+        // the replacement worker produces.
+        let moved = session.tx.try_send(Downstream::Moved(job.clone()));
+        let mut core = self.lock();
+        if matches!(moved, Err(mpsc::error::TrySendError::Closed(_))) {
+            self.set_outcome(&job, "client_gone");
+            self.drop_lease(&job, &mut core);
+            drop(core);
+            self.changed.notify_waiters();
+            return;
+        }
+        core.counters.reissued += 1;
+        let command = core.workers.get(&job.worker).map(|w| w.cmd.clone());
+        drop(core);
+        match command {
+            Some(cmd) => {
+                let _ = cmd.send(ServerFrame::Job { id: job.id.clone(), body: session.body.clone() });
+            }
+            None => self.fail_session(session, RelayError::new(502, "worker_disconnected",
+                "The replacement worker disconnected.")),
         }
     }
 
@@ -2953,24 +2962,7 @@ impl RelayCore {
         }
         match Box::pin(self.reserve(session.clone(), false, REISSUE_WAIT,
                                     Some(lease.worker.clone()))).await {
-            Ok(job) => {
-                {
-                    let mut core = self.lock();
-                    core.counters.reissued += 1;
-                }
-                let _ = session.tx.try_send(Downstream::Moved(job.clone()));
-                let command = {
-                    let core = self.lock();
-                    core.workers.get(&job.worker).map(|w| w.cmd.clone())
-                };
-                match command {
-                    Some(cmd) => {
-                        let _ = cmd.send(ServerFrame::Job { id: job.id.clone(), body: session.body.clone() });
-                    }
-                    None => self.fail_session(&session, RelayError::new(502, "worker_disconnected",
-                        "The replacement worker disconnected.")),
-                }
-            }
+            Ok(job) => self.hand_over(&session, job),
             Err(_) => self.fail_session(&session, RelayError::new(503, "preempted",
                 "Preempted by the machine's owner and no other worker slot became free.")),
         }
@@ -6124,5 +6116,41 @@ mod client_gone_tests {
         assert_eq!(cancels(&mut cmd, &lease), 1, "the worker is told to stop");
         stream_chunk(&core, &worker, &lease).await;
         assert_eq!(cancels(&mut cmd, &lease), 0, "and only once");
+    }
+
+    /// A client that leaves while a failover is finding a replacement must
+    /// not get one: before, the replacement was reserved and sent the job
+    /// anyway, and generated for nobody until the reaper (315s).
+    #[tokio::test]
+    async fn a_failover_for_a_departed_client_sends_no_job() {
+        let core = fixture("client-gone-failover");
+        let (w1, mut cmd1) = worker_with_rx(&core, "w1");
+        let (_w2, mut cmd2) = worker_with_rx(&core, "w2");
+        let (session, rx) = chat_session(false);
+        let lease = lease_on(&core, &w1, session);
+        // The client leaves before the failover hands over.
+        drop(rx);
+        // w1 acknowledges the failover's Cancel, as a live worker does.
+        let acker = {
+            let core = core.clone();
+            let w1_id = w1.id.clone();
+            tokio::spawn(async move {
+                while let Some(frame) = cmd1.recv().await {
+                    if let ServerFrame::Cancel { id } = frame {
+                        core.route(&w1_id, WorkerFrame::Cancelled { id }).await;
+                    }
+                }
+            })
+        };
+        core.failover(&lease, "timeout", "The worker did not respond in time.").await;
+        acker.abort();
+        let jobs: Vec<String> = std::iter::from_fn(|| cmd2.try_recv().ok())
+            .filter_map(|frame| match frame {
+                ServerFrame::Job { id, .. } => Some(id),
+                _ => None,
+            })
+            .collect();
+        assert!(jobs.is_empty(), "the replacement is not sent the job: {jobs:?}");
+        assert!(core.lock().jobs.is_empty(), "no slot is held for the departed client");
     }
 }
