@@ -4604,3 +4604,41 @@ async fn event_stream_answers_ask_proxies_not_to_buffer() {
 
     let _ = std::fs::remove_file(&server.path);
 }
+
+/// W5: a worker started with the wrong --owner logged only "connection
+/// reset" on every retry. It now logs the hub's reason.
+#[tokio::test]
+async fn real_worker_logs_why_the_hub_rejected_it() {
+    use tokio::io::{AsyncBufReadExt, BufReader};
+    let server = start_server("wrong-owner", &[("alice", "alice-password-1")]).await;
+    let key = owner_api_key(server.port, "alice", "alice-password-1").await;
+    let mut worker = tokio::process::Command::new(env!("CARGO_BIN_EXE_relay-worker"))
+        .args(["--server", &format!("ws://127.0.0.1:{}/worker", server.port),
+               "--owner", "bob", "--name", "w-wrong-owner", "--models", "m",
+               "--no-auto-update"])
+        .env("RELAY_OWNER_PASSWORD", &key)
+        .env("RUST_LOG", "info")
+        .env("NO_COLOR", "1")
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .kill_on_drop(true)
+        .spawn().unwrap();
+    let mut out = BufReader::new(worker.stdout.take().unwrap()).lines();
+    let mut err = BufReader::new(worker.stderr.take().unwrap()).lines();
+    let found = tokio::time::timeout(std::time::Duration::from_secs(15), async {
+        loop {
+            let line = tokio::select! {
+                Ok(Some(line)) = out.next_line() => line,
+                Ok(Some(line)) = err.next_line() => line,
+                else => return None,
+            };
+            if line.contains("rejected") {
+                return Some(line);
+            }
+        }
+    }).await.ok().flatten();
+    let line = found.expect("the worker logs the rejection");
+    assert!(line.contains("forbidden"), "{line}");
+    assert!(line.contains("not registered to that owner"), "{line}");
+    let _ = std::fs::remove_file(&server.path);
+}

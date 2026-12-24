@@ -12,6 +12,7 @@ use tokio::task::JoinHandle;
 use tokio_tungstenite::tungstenite::client::IntoClientRequest;
 use tokio_tungstenite::tungstenite::http::HeaderValue;
 use tokio_tungstenite::tungstenite::protocol::WebSocketConfig;
+use tokio_tungstenite::tungstenite;
 use tokio_tungstenite::{connect_async_with_config, tungstenite::Message};
 
 use relay::protocol::{
@@ -338,14 +339,26 @@ async fn main() -> Result<()> {
                 backoff = Duration::from_secs(1);
                 Some(backoff)
             }
-            Err(err) => {
-                tracing::warn!("relay connection failed: {err:#}");
-                Some(backoff)
-            }
+            Err(err) => match err.downcast_ref::<Rejected>() {
+                Some(rejected) => {
+                    match rejected.hint() {
+                        Some(hint) => tracing::error!("{rejected} ({hint})"),
+                        None => tracing::error!("{rejected}"),
+                    }
+                    if rejected.is_permanent() {
+                        backoff = MAX_BACKOFF;
+                    }
+                    Some(backoff)
+                }
+                None => {
+                    tracing::warn!("relay connection failed: {err:#}");
+                    Some(backoff)
+                }
+            },
         };
         if let Some(pause) = pause {
             tokio::time::sleep(pause).await;
-            backoff = (backoff * 2).min(Duration::from_secs(30));
+            backoff = (backoff * 2).min(MAX_BACKOFF);
         }
         // Every (re)connect registers what the backend serves now, so a
         // model pulled or swapped while the relay was away is not missed.
@@ -519,6 +532,81 @@ enum Ended {
     BackendChanged,
 }
 
+/// The longest pause between attempts to reach the relay.
+const MAX_BACKOFF: Duration = Duration::from_secs(30);
+
+/// How long the worker waits for the hub to answer its registration.
+const REGISTER_TIMEOUT: Duration = Duration::from_secs(20);
+
+/// The hub refused the registration with `{"error":{"code","message"}}`.
+#[derive(Debug)]
+struct Rejected {
+    code: String,
+    message: String,
+}
+
+impl Rejected {
+    /// Reads a hub error frame, or None when the text is something else.
+    fn parse(text: &str) -> Option<Self> {
+        let value: Value = serde_json::from_str(text).ok()?;
+        let error = value.get("error")?;
+        let field = |key| error.get(key).and_then(Value::as_str).unwrap_or_default().to_string();
+        Some(Self { code: field("code"), message: field("message") })
+    }
+
+    /// A setup mistake that a quick retry will not fix. Only a full relay
+    /// can clear by itself.
+    fn is_permanent(&self) -> bool {
+        self.code != "relay_full"
+    }
+
+    /// What the owner should change, for the common mistakes.
+    fn hint(&self) -> Option<&'static str> {
+        match self.code.as_str() {
+            "forbidden" => Some("check that --owner is the owner name the API key belongs to"),
+            "bad_protocol" => Some("this relay-worker does not match the hub's version; update it"),
+            "bad_name" => Some("pass a shorter --name"),
+            _ => None,
+        }
+    }
+}
+
+impl std::fmt::Display for Rejected {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "relay rejected registration: {}: {}", self.code, self.message)
+    }
+}
+
+impl std::error::Error for Rejected {}
+
+/// Waits up to `wait` for the hub to confirm the registration and returns
+/// the worker id. A refusal comes back as a [`Rejected`] error.
+async fn await_registration<S>(ws: &mut S, wait: Duration) -> Result<String>
+where S: futures::Stream<Item = Result<Message, tungstenite::Error>> + Unpin {
+    let confirmed = async {
+        loop {
+            match ws.next().await {
+                Some(Ok(Message::Text(text))) => {
+                    if let Ok(ServerFrame::Registered { id }) = serde_json::from_str::<ServerFrame>(&text) {
+                        return Ok(id);
+                    }
+                    if let Some(rejected) = Rejected::parse(&text) {
+                        return Err(rejected.into());
+                    }
+                }
+                Some(Ok(Message::Close(_))) | None => {
+                    bail!("the relay closed the connection before confirming registration");
+                }
+                Some(Ok(_)) => {}
+                Some(Err(err)) => return Err(err.into()),
+            }
+        }
+    };
+    tokio::time::timeout(wait, confirmed).await.unwrap_or_else(|_| {
+        bail!("the relay did not confirm registration within {}s", wait.as_secs())
+    })
+}
+
 #[allow(clippy::too_many_arguments)]
 async fn run_connection(endpoint: &str, cli: &Cli, password: &str, name: &str, slots: u32,
                         advert: &Advert, detector: &Arc<Detector>,
@@ -546,20 +634,7 @@ async fn run_connection(endpoint: &str, cli: &Cli, password: &str, name: &str, s
         bail!("could not send the registration frame");
     }
 
-    let worker_id = loop {
-        match ws.next().await {
-            Some(Ok(Message::Text(text))) => {
-                if let Ok(ServerFrame::Registered { id }) = serde_json::from_str::<ServerFrame>(&text) {
-                    break id;
-                }
-            }
-            Some(Ok(Message::Close(_))) | None => {
-                bail!("the relay closed the connection before confirming registration");
-            }
-            Some(Ok(_)) => {}
-            Some(Err(err)) => return Err(err.into()),
-        }
-    };
+    let worker_id = await_registration(&mut ws, REGISTER_TIMEOUT).await?;
     tracing::info!("registered worker {worker_id} as {name} ({slots} slot(s))");
 
     let (frame_tx, mut frame_rx) = mpsc::unbounded_channel::<WorkerFrame>();
@@ -1062,9 +1137,11 @@ fn tool_call_has_text(call: &Value) -> bool {
 
 #[cfg(test)]
 mod tests {
-    use super::{clean_hostname, delta_tokens, detect_models, parse_decode_idle_secs, proxy_job,
-                resolve_hostname, valid_server, worker_endpoint, Advert, Detector,
-                StreamUsage, UsageTailFilter};
+    use super::{await_registration, clean_hostname, delta_tokens, detect_models,
+                parse_decode_idle_secs, proxy_job, resolve_hostname, valid_server,
+                worker_endpoint, Advert, Detector, Rejected, StreamUsage, UsageTailFilter};
+    use std::time::Duration;
+    use tokio_tungstenite::tungstenite::{self, Message};
     use std::collections::HashMap;
     use relay::protocol::WorkerFrame;
     use tokio::sync::mpsc;
@@ -1097,6 +1174,49 @@ mod tests {
             |key| env.iter().find(|(k, _)| *k == key).map(|(_, v)| v.to_string()),
             || os.map(str::to_string),
             || id.map(str::to_string))
+    }
+
+    /// The frames a hub sends during registration, as the worker reads them.
+    fn hub_says(texts: &[&str]) -> impl futures::Stream<Item = Result<Message, tungstenite::Error>> + Unpin {
+        let frames: Vec<_> = texts.iter().map(|text| Ok(Message::text(text.to_string()))).collect();
+        futures::stream::iter(frames)
+    }
+
+    #[tokio::test]
+    async fn registration_returns_the_worker_id() {
+        let mut hub = hub_says(&[r#"{"type":"registered","id":"w-7"}"#]);
+        let id = await_registration(&mut hub, Duration::from_secs(20)).await.unwrap();
+        assert_eq!(id, "w-7");
+    }
+
+    /// W5: a rejected registration was dropped silently, so the owner only
+    /// saw "connection reset" forever with no hint of the wrong owner name.
+    #[tokio::test]
+    async fn a_rejected_registration_reports_the_hubs_code_and_message() {
+        let mut hub = hub_says(&[r#"{"error":{"message":"This worker is not registered to that owner.","type":"invalid_request_error","code":"forbidden"}}"#]);
+        let err = await_registration(&mut hub, Duration::from_secs(20)).await.unwrap_err();
+        let text = format!("{err:#}");
+        assert!(text.contains("forbidden"), "{text}");
+        assert!(text.contains("This worker is not registered to that owner."), "{text}");
+        let rejected = err.downcast_ref::<Rejected>().expect("a typed rejection");
+        assert!(rejected.is_permanent());
+        assert!(rejected.hint().is_some_and(|hint| hint.contains("--owner")));
+    }
+
+    #[tokio::test]
+    async fn a_full_relay_is_worth_retrying_soon() {
+        let mut hub = hub_says(&[r#"{"error":{"message":"The relay already has the maximum number of workers.","type":"server_error","code":"relay_full"}}"#]);
+        let err = await_registration(&mut hub, Duration::from_secs(20)).await.unwrap_err();
+        assert!(!err.downcast_ref::<Rejected>().unwrap().is_permanent());
+    }
+
+    /// W5: a hub that accepted the socket and never answered hung the
+    /// worker forever.
+    #[tokio::test(start_paused = true)]
+    async fn a_silent_hub_times_out() {
+        let mut hub = futures::stream::pending::<Result<Message, tungstenite::Error>>();
+        let err = await_registration(&mut hub, Duration::from_secs(20)).await.unwrap_err();
+        assert!(format!("{err:#}").contains("20s"), "{err:#}");
     }
 
     #[test]
