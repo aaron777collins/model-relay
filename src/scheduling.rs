@@ -1587,14 +1587,20 @@ impl RelayCore {
                 }
                 actions
             };
-            let now = epoch();
-            for (owner, name, tps, action) in actions {
-                match action {
-                    AvailTick::Begin => self.availability.begin(&owner, &name, tps, now),
-                    AvailTick::End => self.availability.end(&owner, &name, now),
-                    AvailTick::Rebase => self.availability.tick(&owner, &name, tps, now),
+            // begin/end write the store file synchronously, so apply the
+            // actions on a blocking thread instead of stalling the runtime.
+            let availability = self.availability.clone();
+            let applied = tokio::task::spawn_blocking(move || {
+                let now = epoch();
+                for (owner, name, tps, action) in actions {
+                    match action {
+                        AvailTick::Begin => availability.begin(&owner, &name, tps, now),
+                        AvailTick::End => availability.end(&owner, &name, now),
+                        AvailTick::Rebase => availability.tick(&owner, &name, tps, now),
+                    }
                 }
-            }
+            });
+            let _ = applied.await;
         }
     }
 
