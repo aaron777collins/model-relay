@@ -41,10 +41,31 @@ function loggedOut() {
   sessionEpoch += 1;
   mySession = null;
   generation?.abort();
+  clearSessionViews();
   // Stay on the public landing page; the signin view opens only via the Log in buttons.
   byId('console').hidden = true;
   byId('signin').hidden = true;
   byId('landing').hidden = false;
+}
+
+// What one account saw must not show to the next one signed in to this tab:
+// a new key's secret and its snippets, the playground's key and answer, and
+// the admin communication log (it loads fresh the next time it is opened).
+function clearSessionViews() {
+  for (const id of ['key-secret', 'key-getstarted', 'completion']) {
+    const element = byId(id);
+    if (element) element.hidden = true;
+  }
+  for (const id of ['key-secret-value', 'key-snippet-pi', 'key-snippet-hermes',
+    'key-snippet-generic', 'key-feedback', 'completion', 'comms-error', 'comms-note']) {
+    const element = byId(id);
+    if (element) element.textContent = '';
+  }
+  const bearer = byId('bearer');
+  if (bearer) bearer.value = '';
+  byId('comms-rows')?.replaceChildren();
+  setCommsOpen(false);
+  commsOpened = false;
 }
 
 // Landing page: the dashboard front door. Log in buttons reveal the signin

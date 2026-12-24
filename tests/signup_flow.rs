@@ -68,6 +68,8 @@ const document = {
 function setText(id, value) { byId(id).textContent = value; }
 function applyRole(role, owner) { mySession = { role, owner }; }
 function render() {}
+// Covered by tests/session_change.rs.
+function clearSessionViews() {}
 function showLanding() {}
 let bodies = {};
 globalThis.fetch = async (path, options) => {
