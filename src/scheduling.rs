@@ -253,6 +253,15 @@ enum TerminalKind {
     Cancelled,
 }
 
+/// True when a member using `used` slots is still under its fair `share`.
+/// Shares are float fractions of capacity, so a share that is a whole
+/// number in exact maths can come out a hair above it (a third of 9 as
+/// 3.0000000000000004); the margin stops that admitting a member already
+/// at its share.
+fn below_share(used: usize, share: f64) -> bool {
+    (used as f64) + 1e-9 < share
+}
+
 /// One place in the relay's wait queue, counted in `RelayCore::waiting`.
 /// Dropping it gives the place back, so a queued request that wakes up,
 /// times out, or is dropped because its client disconnected leaves the
@@ -2890,7 +2899,7 @@ impl RelayCore {
                 effective += (entitlement(member) - load.credit as f64).max(0.0);
             }
             let load = core.caller_load.get(caller).copied().unwrap_or_default();
-            if (load.credit as f64) < effective {
+            if below_share(load.credit, effective) {
                 let est = estimate_request_credits(session);
                 // Spend check keys off the single canonical earned-credits
                 // number (design §5.3), with the contribution-ledger
@@ -2932,7 +2941,7 @@ impl RelayCore {
             effective += (entitlement(member) - load.avail as f64).max(0.0);
         }
         let load = core.caller_load.get(caller).copied().unwrap_or_default();
-        if (load.avail as f64) < effective {
+        if below_share(load.avail, effective) {
             return Admit::Avail;
         }
         Admit::Wait
@@ -6764,6 +6773,23 @@ mod probe_tests {
         assert_eq!(vision(&worker), Some(true));
         core.discover_all_vision(false);
         assert!(next_probe(&mut cmd).await.is_none(), "a known model is left alone");
+    }
+}
+
+#[cfg(test)]
+mod share_tests {
+    use super::*;
+
+    #[test]
+    fn a_member_at_a_whole_share_is_not_under_it() {
+        // Scores 1:2 on 9 slots. In floats this share is 3.0000000000000004.
+        let score = 71838178614.55016_f64;
+        let share = score / (score + 2.0 * score) * 9.0;
+        assert!(!below_share(3, share), "at 3 of a share of 3: {share}");
+        assert!(below_share(2, share));
+        let share = 2.0 * score / (score + 2.0 * score) * 9.0;
+        assert!(!below_share(6, share), "at 6 of a share of 6: {share}");
+        assert!(below_share(5, share));
     }
 }
 
