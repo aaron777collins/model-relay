@@ -12,12 +12,20 @@ let loginMode = 'owner';
 
 function setText(id, value) { byId(id).textContent = value; }
 
+// The text of a failed hub answer: {"error": {"message": ...}}, or a bare
+// string in "error" from an older hub. Falls back when there is neither.
+function errorMessage(body, fallback) {
+  const error = body?.error;
+  return (typeof error === 'string' ? error : error?.message) || fallback;
+}
+
 async function api(path, options) {
   const response = await fetch(path, options);
   if (!response.ok) {
     const body = await response.json().catch(() => null);
-    const error = new Error(body?.error?.message || `Request failed (${response.status}).`);
+    const error = new Error(errorMessage(body, `Request failed (${response.status}).`));
     error.status = response.status;
+    error.code = body?.error?.code;
     throw error;
   }
   return response;
@@ -1718,7 +1726,7 @@ byId('playground-form').addEventListener('submit', async event => {
         messages: [{ role: 'user', content: byId('prompt').value }] }),
     });
     const body = await response.json().catch(() => null);
-    if (!response.ok) throw new Error(body?.error?.message || `Request failed (${response.status}).`);
+    if (!response.ok) throw new Error(errorMessage(body, `Request failed (${response.status}).`));
     if (epoch === sessionEpoch) {
       setText('completion', body?.choices?.[0]?.message?.content || '(Empty response)');
     }

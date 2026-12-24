@@ -72,11 +72,18 @@
       byId('cache-strip').hidden = false;
     }
 
+    // The text of a failed hub answer: {"error": {"message": ...}}, or a bare
+    // string in "error" from an older hub. Falls back when there is neither.
+    function errorMessage(body, fallback) {
+      const error = body?.error;
+      return (typeof error === 'string' ? error : error?.message) || fallback;
+    }
+
     async function api(path, options) {
       const response = await fetch(path, options);
       if (!response.ok) {
         const body = await response.json().catch(() => null);
-        const error = new Error(body?.error?.message || `Request failed (${response.status}).`);
+        const error = new Error(errorMessage(body, `Request failed (${response.status}).`));
         error.status = response.status;
         throw error;
       }
@@ -284,7 +291,7 @@
         });
         if (!response.ok) {
           const body = await response.json().catch(() => null);
-          throw new Error(body?.error?.message || `Request failed (${response.status}).`);
+          throw new Error(errorMessage(body, `Request failed (${response.status}).`));
         }
         lastTurn = { status: response.status, ms: 0 };
         await readAnswer(response.body.getReader(), event => {

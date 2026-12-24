@@ -24,6 +24,7 @@ fn lift(start: &str, close: &str) -> &'static str {
 fn page_source() -> String {
     let polling_on = RELAY_JS.find("\nfunction startPolling(").expect("relay.js has startPolling");
     [
+        lift("function errorMessage(", "\n}\n"),
         lift("async function api(", "\n}\n"),
         lift("function showSignin(", "\n}\n"),
         lift("function loggedOut(", "\n}\n"),

@@ -23,6 +23,7 @@ fn lift(start: &str, close: &str) -> &'static str {
 
 fn page_source() -> String {
     [
+        lift("function errorMessage(", "\n}\n"),
         lift("async function api(", "\n}\n"),
         lift("function loggedOut(", "\n}\n"),
         lift("function refresh(", "\n}\n"),
