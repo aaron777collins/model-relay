@@ -43,7 +43,8 @@ struct Cli {
     /// Maximum concurrent jobs
     #[arg(long, default_value_t = 1)]
     slots: u32,
-    /// Models to advertise; auto-detected from the backend when omitted
+    /// Models to advertise; when omitted, the backend's chat models are
+    /// detected (embedding and reranking models are left out)
     #[arg(long, value_delimiter = ',')]
     models: Vec<String>,
     /// Declare a context window as NAME=SIZE (e.g. qwen4=1m or my-model=262144);
@@ -194,13 +195,62 @@ async fn detect_models(client: &reqwest::Client, backend: &str) -> Result<Vec<St
     }
     models.sort();
     models.dedup();
-    Ok(models)
+    // The hub sends chat requests only. An embedding model it was told
+    // about gets the registration benchmark and a vision probe it can only
+    // refuse, so keep the models that can chat.
+    let checks = models.iter().map(|model| can_chat(client, backend, model));
+    let chat = futures::future::join_all(checks).await;
+    let (keep, skipped): (Vec<_>, Vec<_>) = models.into_iter().zip(chat)
+        .partition(|(_, chat)| *chat);
+    if !skipped.is_empty() {
+        let names: Vec<_> = skipped.into_iter().map(|(model, _)| model).collect();
+        tracing::debug!("not advertising {}: they cannot chat", names.join(", "));
+    }
+    Ok(keep.into_iter().map(|(model, _)| model).collect())
+}
+
+/// The backend's root URL: `backend` without a trailing /v1.
+fn backend_root(backend: &str) -> &str {
+    let root = backend.trim_end_matches('/');
+    root.strip_suffix("/v1").unwrap_or(root)
+}
+
+/// Name fragments of models that embed or rerank text and cannot chat.
+const NON_CHAT_NAMES: [&str; 4] = ["embed", "bge", "minilm", "rerank"];
+
+/// Whether `model` can answer a chat request. Ollama says so in the
+/// capabilities of /api/show ("completion"); for a backend that does not
+/// (an older Ollama, llama-server, LM Studio), embedding and reranking
+/// models are known by their names.
+async fn can_chat(client: &reqwest::Client, backend: &str, model: &str) -> bool {
+    match ollama_capabilities(client, backend, model).await {
+        Some(capabilities) => capabilities.iter().any(|c| c == "completion"),
+        None => {
+            let name = model.to_lowercase();
+            !NON_CHAT_NAMES.iter().any(|fragment| name.contains(fragment))
+        }
+    }
+}
+
+/// The capabilities Ollama lists for `model` in /api/show, or None when
+/// the backend does not list any.
+async fn ollama_capabilities(client: &reqwest::Client, backend: &str,
+                             model: &str) -> Option<Vec<String>> {
+    let response = client.post(format!("{}/api/show", backend_root(backend)))
+        .json(&serde_json::json!({"model": model}))
+        .send().await.ok()?;
+    if !response.status().is_success() {
+        return None;
+    }
+    let show: Value = response.json().await.ok()?;
+    let list: Vec<String> = show.get("capabilities")?.as_array()?.iter()
+        .filter_map(Value::as_str).map(str::to_string).collect();
+    (!list.is_empty()).then_some(list)
 }
 
 async fn detect_props_context(client: &reqwest::Client, backend: &str,
                               model: &str) -> Option<u64> {
-    let root = backend.trim_end_matches('/');
-    let root = root.strip_suffix("/v1").unwrap_or(root);
+    let root = backend_root(backend);
     let mut url = url::Url::parse(&format!("{root}/props")).ok()?;
     url.query_pairs_mut().append_pair("model", model);
     let response = client.get(url.as_str()).send().await.ok()?;
@@ -227,8 +277,7 @@ const OLLAMA_DEFAULT_CONTEXT: u64 = 4096;
 /// Ollama's default. None when the backend is not Ollama.
 async fn detect_ollama_context(client: &reqwest::Client, backend: &str,
                                model: &str) -> Option<u64> {
-    let root = backend.trim_end_matches('/');
-    let root = root.strip_suffix("/v1").unwrap_or(root);
+    let root = backend_root(backend);
     let response = client.post(format!("{root}/api/show"))
         .json(&serde_json::json!({"model": model}))
         .send().await.ok()?;
@@ -504,7 +553,7 @@ impl Detector {
             match detect_models(&self.client, &self.backend).await {
                 Ok(models) if !models.is_empty() => return models,
                 Ok(_) => tracing::warn!(
-                    "the backend at {} lists no models yet; retrying in {}s (or pass --models)",
+                    "the backend at {} lists no chat models yet; retrying in {}s (or pass --models)",
                     self.backend, backoff.as_secs()),
                 Err(err) => tracing::warn!("{err:#}; retrying in {}s", backoff.as_secs()),
             }
@@ -547,7 +596,7 @@ impl Detector {
             match detect_models(&self.client, &self.backend).await {
                 Ok(models) if !models.is_empty() => models,
                 Ok(_) => {
-                    tracing::warn!("the backend at {} lists no models; keeping {}",
+                    tracing::warn!("the backend at {} lists no chat models; keeping {}",
                         self.backend, current.models.join(", "));
                     current.models.clone()
                 }
@@ -1379,6 +1428,62 @@ mod tests {
         let backend = models_backend(200, "application/json",
             r#"{"data":[{"id":"b"},{"id":"a"},{"id":"b"}]}"#).await;
         assert_eq!(detect_models(&reqwest::Client::new(), &backend).await.unwrap(), ["a", "b"]);
+    }
+
+    /// A fake Ollama with `models` on /v1/models; /api/show answers with
+    /// the capabilities in `capabilities`, or 404 for a model not in it.
+    async fn ollama_models_backend(models: &[&str], capabilities: &[(&str, &[&str])]) -> String {
+        use axum::{http::StatusCode, routing::{get, post}, Json, Router};
+        let list = serde_json::json!({
+            "data": models.iter().map(|id| serde_json::json!({"id": id})).collect::<Vec<_>>(),
+        });
+        let capabilities: HashMap<String, Vec<String>> = capabilities.iter()
+            .map(|(model, caps)| (model.to_string(), caps.iter().map(|c| c.to_string()).collect()))
+            .collect();
+        let app = Router::new()
+            .route("/v1/models", get(move || async move { Json(list) }))
+            .route("/api/show", post(move |Json(body): Json<serde_json::Value>| async move {
+                let model = body["model"].as_str().unwrap_or_default();
+                match capabilities.get(model) {
+                    Some(caps) => (StatusCode::OK, Json(serde_json::json!({
+                        "model_info": {}, "capabilities": caps }))),
+                    None => (StatusCode::NOT_FOUND, Json(serde_json::json!({"error": "not found"}))),
+                }
+            }));
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let backend = format!("http://{}/v1", listener.local_addr().unwrap());
+        tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        backend
+    }
+
+    #[tokio::test]
+    async fn embedding_models_are_not_advertised() {
+        // W8: every id on /v1/models was advertised. On Ollama that
+        // includes embedding models, and the alphabetically first one
+        // (all-minilm) got the hub's registration benchmark, a chat
+        // request it can only refuse, so no speed was ever measured.
+        let backend = ollama_models_backend(
+            &["qwen3:latest", "all-minilm:latest", "bge-m3:latest", "nomic-embed-text:latest",
+              "llava:latest"],
+            &[("qwen3:latest", &["completion", "tools"]),
+              ("all-minilm:latest", &["embedding"]),
+              ("bge-m3:latest", &["embedding"]),
+              ("nomic-embed-text:latest", &["embedding"]),
+              ("llava:latest", &["completion", "vision"])]).await;
+        assert_eq!(detect_models(&reqwest::Client::new(), &backend).await.unwrap(),
+                   ["llava:latest", "qwen3:latest"]);
+    }
+
+    #[tokio::test]
+    async fn without_capabilities_embedding_models_are_known_by_name() {
+        // An older Ollama, or a backend with no /api/show (LM Studio,
+        // llama-server): fall back to the names embedding and reranking
+        // models carry.
+        let backend = ollama_models_backend(
+            &["text-embedding-nomic-embed-text-v1.5", "bge-reranker-v2-m3", "all-MiniLM-L6-v2",
+              "qwen3-8b", "jina-reranker-v2"],
+            &[]).await;
+        assert_eq!(detect_models(&reqwest::Client::new(), &backend).await.unwrap(), ["qwen3-8b"]);
     }
 
     #[tokio::test]
