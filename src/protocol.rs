@@ -12,7 +12,10 @@ pub const MAX_REQUEST: usize = 16 * 1024 * 1024;
 /// one serialized request body plus envelope, so it must exceed MAX_REQUEST.
 pub const MAX_WS_MESSAGE: usize = 2 * MAX_REQUEST;
 pub const MAX_RESPONSE: usize = 8 * 1024 * 1024;
+/// Largest decoded Chunk the hub accepts. Old workers send a whole
+/// non-streaming reply as one Chunk, so this is well above CHUNK_SIZE.
 pub const MAX_FRAME: usize = 3 * 1024 * 1024;
+/// Size workers split response bytes into before sending them as Chunks.
 pub const CHUNK_SIZE: usize = 64 * 1024;
 pub const MAX_SLOTS: u32 = 16;
 pub const MAX_MODELS: usize = 128;

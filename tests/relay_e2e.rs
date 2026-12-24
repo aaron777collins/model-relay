@@ -2933,6 +2933,18 @@ async fn http_error_worker(url: String, bearer: String, owner: String, name: Str
                            model: String, status: u16, payload: String,
                            jobs: Arc<std::sync::atomic::AtomicUsize>,
                            ready: mpsc::Sender<()>) {
+    scripted_reply_worker(url, bearer, owner, name, model, status, payload,
+        relay::protocol::CHUNK_SIZE, jobs, ready).await
+}
+
+/// Same as `http_error_worker`, but the reply body is sent in Chunk frames
+/// of `piece` bytes. A `piece` larger than the body sends it as one frame,
+/// which is what relay-worker 0.8.7 and older did for non-streaming replies.
+#[allow(clippy::too_many_arguments)]
+async fn scripted_reply_worker(url: String, bearer: String, owner: String, name: String,
+                               model: String, status: u16, payload: String, piece: usize,
+                               jobs: Arc<std::sync::atomic::AtomicUsize>,
+                               ready: mpsc::Sender<()>) {
     let mut request = url.into_client_request().unwrap();
     request.headers_mut().insert("Authorization",
         HeaderValue::from_str(&format!("Bearer {bearer}")).unwrap());
@@ -2981,9 +2993,9 @@ async fn http_error_worker(url: String, bearer: String, owner: String, name: Str
                     jobs.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
                     let mut frames = vec![WorkerFrame::Headers { id: id.clone(), status,
                         content_type: "application/json".to_string() }];
-                    for piece in payload.as_bytes().chunks(relay::protocol::CHUNK_SIZE) {
+                    for part in payload.as_bytes().chunks(piece) {
                         frames.push(WorkerFrame::Chunk { id: id.clone(),
-                            data: STANDARD.encode(piece) });
+                            data: STANDARD.encode(part) });
                     }
                     frames.push(WorkerFrame::End { id });
                     frames
@@ -3878,5 +3890,118 @@ async fn two_live_workers_sharing_a_name_both_stay_registered() {
     for twin in twins {
         twin.abort();
     }
+    let _ = std::fs::remove_file(&server.path);
+}
+
+/// A plain completion body whose answer is `content`.
+fn completion_body(content: &str) -> Value {
+    serde_json::json!({
+        "id": "chatcmpl-big",
+        "object": "chat.completion",
+        "model": "big-model",
+        "choices": [{ "index": 0,
+            "message": { "role": "assistant", "content": content },
+            "finish_reason": "stop" }],
+        "usage": { "prompt_tokens": 5, "completion_tokens": 10, "total_tokens": 15 },
+    })
+}
+
+/// SSE-1, hub side: workers up to 0.8.7 send a whole non-streaming reply
+/// as one Chunk frame. The hub used to reject any decoded chunk over
+/// CHUNK_SIZE (64 KiB) as bad_chunk, so a long answer failed with a 502
+/// and a hang strike on a healthy worker. Already-deployed workers still
+/// send it that way, so the hub accepts a chunk up to MAX_FRAME.
+#[tokio::test]
+async fn old_worker_single_chunk_large_reply_is_delivered() {
+    let server = start_server("big-one-chunk", &[("alice", "alice-password-1")]).await;
+    server.ledger.credit_owner_for_test("alice", 100_000.0);
+    let key = owner_api_key(server.port, "alice", "alice-password-1").await;
+    let jobs = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let answer = "y".repeat(100 * 1024);
+    let payload = completion_body(&answer).to_string();
+    let (ready_tx, mut ready_rx) = mpsc::channel::<()>(1);
+    let w1 = tokio::spawn(scripted_reply_worker(
+        format!("ws://127.0.0.1:{}/worker", server.port), key.clone(),
+        "alice".to_string(), "w1-old".to_string(), "big-model".to_string(),
+        200, payload, usize::MAX, jobs.clone(), ready_tx));
+    ready_rx.recv().await.unwrap();
+    wait_for_free_workers(&server, 1).await;
+
+    let (status, body) = chat_status(server.port, &key, "big-model").await;
+    assert_eq!(status, 200, "a 100 KB reply in one frame is delivered: {body}");
+    assert_eq!(body["choices"][0]["message"]["content"].as_str().map(str::len),
+        Some(answer.len()));
+    assert_eq!(jobs.load(std::sync::atomic::Ordering::SeqCst), 1);
+    let worker = worker_status(&server, "w1-old");
+    assert_eq!(worker["hang_failures"].as_u64(), Some(0), "no strike: {worker}");
+
+    w1.abort();
+    let _ = std::fs::remove_file(&server.path);
+}
+
+/// Mock OpenAI backend for the real relay-worker binary. The vision probe
+/// (max_tokens 8) gets a text-only 400, the streaming benchmark gets a
+/// short SSE answer, and every other request gets `answer` as one plain
+/// JSON completion.
+async fn start_mock_backend(answer: String) -> u16 {
+    use axum::response::IntoResponse;
+    let handler = move |axum::Json(body): axum::Json<Value>| {
+        let answer = answer.clone();
+        async move {
+            if body["max_tokens"].as_u64() == Some(8) {
+                let error = serde_json::json!({ "error": {
+                    "message": "model does not support image inputs",
+                    "type": "invalid_request_error" } });
+                return (axum::http::StatusCode::BAD_REQUEST, axum::Json(error)).into_response();
+            }
+            if body["stream"].as_bool() == Some(true) {
+                let delta = serde_json::json!({ "choices": [{ "index": 0,
+                    "delta": { "content": "ok" } }] });
+                let sse = format!("data: {delta}\n\ndata: [DONE]\n\n");
+                return ([(axum::http::header::CONTENT_TYPE, "text/event-stream")], sse)
+                    .into_response();
+            }
+            axum::Json(completion_body(&answer)).into_response()
+        }
+    };
+    let app = axum::Router::new()
+        .route("/v1/chat/completions", axum::routing::post(handler));
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+    port
+}
+
+/// SSE-1, worker side: the real relay-worker binary used to forward a
+/// non-streaming backend reply as one Chunk frame, which the hub refused
+/// once it passed 64 KiB. It now splits the reply at CHUNK_SIZE like a
+/// streamed one, so a 200 KB answer reaches the client whole.
+#[tokio::test]
+async fn real_worker_delivers_a_large_non_streaming_reply() {
+    let server = start_server("big-real-worker", &[("alice", "alice-password-1")]).await;
+    server.ledger.credit_owner_for_test("alice", 100_000.0);
+    let key = owner_api_key(server.port, "alice", "alice-password-1").await;
+    let answer = "z".repeat(200 * 1024);
+    let backend = start_mock_backend(answer.clone()).await;
+    let _worker = tokio::process::Command::new(env!("CARGO_BIN_EXE_relay-worker"))
+        .args(["--server", &format!("ws://127.0.0.1:{}/worker", server.port),
+               "--owner", "alice", "--name", "w-real",
+               "--backend", &format!("http://127.0.0.1:{backend}/v1"),
+               "--models", "big-model", "--context", "big-model=8k",
+               "--no-auto-update"])
+        .env("RELAY_OWNER_PASSWORD", &key)
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .kill_on_drop(true)
+        .spawn().unwrap();
+    wait_for_free_workers(&server, 1).await;
+
+    let (status, body) = chat_status(server.port, &key, "big-model").await;
+    assert_eq!(status, 200, "a 200 KB non-streaming reply is delivered: {body}");
+    assert_eq!(body["choices"][0]["message"]["content"].as_str().map(str::len),
+        Some(answer.len()));
+    let worker = worker_status(&server, "w-real");
+    assert_eq!(worker["hang_failures"].as_u64(), Some(0), "no strike: {worker}");
+
     let _ = std::fs::remove_file(&server.path);
 }

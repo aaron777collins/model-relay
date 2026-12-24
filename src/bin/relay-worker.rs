@@ -553,12 +553,7 @@ async fn proxy_job(id: String, body: Value, backend: String, client: reqwest::Cl
                 decoding = true;
             }
             tokens += added;
-            for piece in chunk.chunks(CHUNK_SIZE) {
-                let _ = tx.send(WorkerFrame::Chunk {
-                    id: id.clone(),
-                    data: STANDARD.encode(piece),
-                });
-            }
+            send_chunks(&id, &chunk, &tx);
         }
     } else {
         match response.text().await {
@@ -569,10 +564,7 @@ async fn proxy_job(id: String, body: Value, backend: String, client: reqwest::Cl
                     }
                 }
                 tokens = usage.completion.unwrap_or(0);
-                let _ = tx.send(WorkerFrame::Chunk {
-                    id: id.clone(),
-                    data: STANDARD.encode(text.as_bytes()),
-                });
+                send_chunks(&id, text.as_bytes(), &tx);
             }
             Err(e) => {
                 let reason = if e.is_timeout() { "timeout" } else { "stall" };
@@ -600,6 +592,16 @@ async fn proxy_job(id: String, body: Value, backend: String, client: reqwest::Cl
         });
     }
     let _ = tx.send(WorkerFrame::End { id });
+}
+
+/// Forwards response bytes as Chunk frames of at most CHUNK_SIZE bytes, the
+/// largest piece the hub promises to accept. Streamed and non-streamed
+/// replies both go through here: a long non-streaming answer sent as one
+/// frame was refused by hubs up to 0.8.7 as a bad chunk.
+fn send_chunks(id: &str, bytes: &[u8], tx: &mpsc::UnboundedSender<WorkerFrame>) {
+    for piece in bytes.chunks(CHUNK_SIZE) {
+        let _ = tx.send(WorkerFrame::Chunk { id: id.to_string(), data: STANDARD.encode(piece) });
+    }
 }
 
 #[derive(Default)]

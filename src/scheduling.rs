@@ -8,7 +8,7 @@ use tokio::sync::{mpsc, Notify};
 use base64::{engine::general_purpose::STANDARD, Engine as _};
 
 use crate::protocol::{
-    BENCHMARK_TOKENS, CHUNK_SIZE, OWNER_SAMPLES, RelayError, SPEED_FASTEST, ServerFrame,
+    BENCHMARK_TOKENS, MAX_FRAME, OWNER_SAMPLES, RelayError, SPEED_FASTEST, ServerFrame,
     WorkerFrame,
 };
 use crate::comms;
@@ -3627,8 +3627,11 @@ impl RelayCore {
             WorkerFrame::Chunk { id, data } => {
                 let Some(lease) = self.lookup(worker_id, &id) else { return };
                 lease.touch();
+                // Workers split replies at CHUNK_SIZE, but relay-worker
+                // 0.8.7 and older send a whole non-streaming reply as one
+                // chunk, so accept anything up to MAX_FRAME.
                 match STANDARD.decode(data.as_bytes()) {
-                    Ok(bytes) if !bytes.is_empty() && bytes.len() <= CHUNK_SIZE => {
+                    Ok(bytes) if !bytes.is_empty() && bytes.len() <= MAX_FRAME => {
                         if self.hold_error_chunk(&lease, &bytes) {
                             return;
                         }
