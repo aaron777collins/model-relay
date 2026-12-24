@@ -1923,9 +1923,8 @@ impl RelayCore {
     /// worker, does hang bookkeeping, drops every lease on it, and fails
     /// every session that is NOT being failed over. Returns the
     /// failover-eligible leases (already dropped, outcome set) whose
-    /// sessions should be reissued by the caller — either detached
-    /// (close_worker) or awaited (failover/cancel_for_preempt timeout
-    /// paths, which only hold `&self`).
+    /// sessions the caller should reissue ([`RelayCore::close_worker`]
+    /// spawns their failovers).
     fn close_worker_sync(&self, worker: &Arc<WorkerState>) -> Vec<Arc<Lease>> {
         worker.closing.store(true, Ordering::Relaxed);
         let doomed: Vec<Arc<Lease>> = {
@@ -2246,7 +2245,7 @@ impl RelayCore {
             .ok_or_else(|| RelayError::new(503, "queue_full", "The relay request queue is full."))
     }
 
-    pub async fn reserve(&self, session: Arc<Session>, allow_preempt: bool, wait: Duration,
+    pub async fn reserve(self: &Arc<Self>, session: Arc<Session>, allow_preempt: bool, wait: Duration,
                          exclude: Option<String>) -> Result<Arc<Lease>, RelayError> {
         let deadline = tokio::time::Instant::now() + wait;
         // Feature D selection timing: find_start is request acceptance into
@@ -2567,7 +2566,9 @@ impl RelayCore {
             match choice {
                 Choice::Lease(job) => return Ok(job),
                 Choice::Preempt(job) => {
-                    self.kill(&job).await;
+                    // Returns once the slot is free; the victim's reissue
+                    // carries on without us, so re-scan now, inside the hold.
+                    let _reissue = self.kill(&job).await;
                 }
                 Choice::Bump(job) => {
                     self.bump(&job).await;
@@ -2669,14 +2670,14 @@ impl RelayCore {
     ///
     /// Like kill(), the core lock is never held across an await: guards are
     /// dropped before reserve()/wait_release() run.
-    pub async fn failover(&self, lease: &Arc<Lease>, code: &'static str, message: &str) {
+    pub async fn failover(self: &Arc<Self>, lease: &Arc<Lease>, code: &'static str, message: &str) {
         self.failover_with(lease, code, message, None).await
     }
 
     /// [`RelayCore::failover`] for an attempt that ended in a worker's own
     /// HTTP error response (error-hold): when no replacement can serve the
     /// request, `held` is delivered instead of the generic error.
-    async fn failover_with(&self, lease: &Arc<Lease>, code: &'static str, message: &str,
+    async fn failover_with(self: &Arc<Self>, lease: &Arc<Lease>, code: &'static str, message: &str,
                            held: Option<HeldResponse>) {
         let session = lease.session.clone();
         // Exactly one failover attempt per lease, even when two terminal
@@ -2712,17 +2713,12 @@ impl RelayCore {
         }
         if !self.wait_release(lease).await {
             // The worker would not even acknowledge the cancel: tear it down
-            // (its other leases are resolved by close_worker_sync — this
-            // lease is already guarded by failovering and will not be failed
-            // there) and continue: the reissue below only needs a slot
-            // elsewhere. The other eligible leases fail over here because
-            // this path only holds `&self` (no Arc to spawn detached).
+            // with close_worker, which fails over its other leases detached
+            // (this lease is already guarded by failovering and will not be
+            // failed there), and continue: the reissue below only needs a
+            // slot elsewhere.
             if let Some(worker) = worker {
-                for dead in self.close_worker_sync(&worker) {
-                    Box::pin(self.failover(&dead, "worker_disconnected",
-                        "The worker disconnected.")).await;
-                }
-                self.changed.notify_waiters();
+                self.close_worker(&worker);
             }
         }
         // Cancellation mid-flight: the worker's KV cache may hold a partial
@@ -3009,7 +3005,7 @@ impl RelayCore {
     /// a job preempted once is never preempted again, even when reissued).
     /// Returns false when the worker failed to acknowledge the cancel in
     /// time and had to be closed (its leases are failed by close_worker).
-    async fn cancel_for_preempt(&self, lease: &Arc<Lease>) -> bool {
+    async fn cancel_for_preempt(self: &Arc<Self>, lease: &Arc<Lease>) -> bool {
         lease.preempted.store(true, Ordering::Relaxed);
         lease.session.preempted.store(true, Ordering::Relaxed);
         lease.abandoned.store(true, Ordering::Relaxed);
@@ -3024,14 +3020,9 @@ impl RelayCore {
         }
         if !self.wait_release(lease).await {
             if let Some(worker) = worker {
-                // Same teardown as close_worker, awaited inline: this path
-                // only holds `&self`, so the other eligible leases' failovers
-                // run here instead of detached.
-                for dead in self.close_worker_sync(&worker) {
-                    Box::pin(self.failover(&dead, "worker_disconnected",
-                        "The worker disconnected.")).await;
-                }
-                self.changed.notify_waiters();
+                // The other leases' failovers run detached, so the
+                // preemptor is not held up by their reissues.
+                self.close_worker(&worker);
             }
             return false;
         }
@@ -3045,26 +3036,41 @@ impl RelayCore {
         true
     }
 
-    /// Owner-recall preemption (existing machinery): cancel the victim and
-    /// reissue its request elsewhere, failing it with 503 preempted when the
-    /// response had already begun or no other slot became free.
-    pub async fn kill(&self, lease: &Arc<Lease>) {
+    /// Owner-recall preemption: cancel the victim, then reissue its request
+    /// elsewhere, failing it with 503 preempted when the response had
+    /// already begun or no other slot became free within REISSUE_WAIT.
+    ///
+    /// Returns once the victim's slot is released. The reissue runs on its
+    /// own task (returned, for tests that want to wait on it), so the
+    /// preemptor takes the freed slot straight away instead of waiting up
+    /// to REISSUE_WAIT, past its slot-hold, for the victim to find a home.
+    pub async fn kill(self: &Arc<Self>, lease: &Arc<Lease>) -> Option<tokio::task::JoinHandle<()>> {
         let session = lease.session.clone();
         let clean = !session.response_started.load(Ordering::Relaxed);
         if !self.cancel_for_preempt(lease).await {
-            return;
+            return None;
         }
         if !clean {
             self.fail_session(&session, RelayError::new(503, "preempted",
                 "The machine owner recalled this machine and its response had already begun."));
-            return;
+            return None;
         }
-        match Box::pin(self.reserve(session.clone(), false, REISSUE_WAIT,
-                                    Some(lease.worker.clone()))).await {
-            Ok(job) => self.hand_over(&session, job),
-            Err(_) => self.fail_session(&session, RelayError::new(503, "preempted",
-                "Preempted by the machine's owner and no other worker slot became free.")),
-        }
+        Some(self.reissue_recalled(session, lease.worker.clone()))
+    }
+
+    /// The detached half of [`RelayCore::kill`]: find the recalled session
+    /// a slot off `recalled` and hand it over. A plain fn, not async, so
+    /// the spawned future does not sit inside reserve's own future type.
+    fn reissue_recalled(self: &Arc<Self>, session: Arc<Session>, recalled: String)
+        -> tokio::task::JoinHandle<()> {
+        let core = self.clone();
+        tokio::spawn(async move {
+            match core.reserve(session.clone(), false, REISSUE_WAIT, Some(recalled)).await {
+                Ok(job) => core.hand_over(&session, job),
+                Err(_) => core.fail_session(&session, RelayError::new(503, "preempted",
+                    "Preempted by the machine's owner and no other worker slot became free.")),
+            }
+        })
     }
 
     /// Earned-credit bump preemption (§5.2): cancel one in-flight general job
@@ -3072,7 +3078,7 @@ impl RelayCore {
     /// anywhere (that is the bump trigger), so the bumped caller receives a
     /// retryable 503 "preempted" (same error shape as owner recall) and the
     /// freed slot is granted to the arriving credit request on the next pass.
-    async fn bump(&self, lease: &Arc<Lease>) {
+    async fn bump(self: &Arc<Self>, lease: &Arc<Lease>) {
         let session = lease.session.clone();
         if !self.cancel_for_preempt(lease).await {
             return;
@@ -5464,6 +5470,67 @@ mod contribution_tests {
             "a different session cannot take the held slot");
     }
 
+    /// Owner recall with the rest of the network full: the owner gets the
+    /// freed slot as soon as the victim's cancel is acknowledged. The
+    /// victim's reissue runs on its own and does not hold the owner back
+    /// for REISSUE_WAIT (8s), which outlasted the 5s slot-hold and let a
+    /// queued waiter take the owner's slot.
+    #[tokio::test]
+    async fn owner_recall_does_not_wait_for_the_victims_reissue() {
+        let _env = env_lock();
+        let f = fixture("preempt-no-reissue-wait");
+        let (bob_w, mut bob_cmd) = add_worker_with_rx(&f, "bob", "recall-bob", 1);
+        let (other_w, mut other_cmd) = add_worker_with_rx(&f, "carol", "recall-other", 1);
+        // alice's borrowed job holds bob's only slot; dave fills the rest.
+        let (s_alice, mut alice_rx) = session_with_rx("alice");
+        let victim = lease_on(&f.core, &bob_w, s_alice, Allocation::Avail);
+        let (s_dave, _rd) = session_with_rx("dave");
+        let dave = lease_on(&f.core, &other_w, s_dave, Allocation::Avail);
+        let acker = {
+            let core = f.core.clone();
+            let bob_id = bob_w.id.clone();
+            tokio::spawn(async move {
+                while let Some(frame) = bob_cmd.recv().await {
+                    if let ServerFrame::Cancel { id } = frame {
+                        core.route(&bob_id, WorkerFrame::Cancelled { id }).await;
+                    }
+                }
+            })
+        };
+        let (s_bob, _rb) = session_with_rx("bob");
+        let started = Instant::now();
+        let lease = tokio::time::timeout(Duration::from_secs(20),
+            f.core.reserve(s_bob, true, Duration::from_secs(20), None)).await
+            .expect("reserve returns")
+            .expect("the owner gets the freed slot");
+        let elapsed = started.elapsed();
+        assert_eq!(lease.worker, bob_w.id);
+        assert!(victim.preempted.load(Ordering::Relaxed), "alice's job was recalled");
+        assert!(elapsed < Duration::from_secs(2),
+            "the owner waited {elapsed:?} for the victim's reissue");
+        // The victim's reissue still runs: once a slot frees elsewhere,
+        // alice is moved onto it.
+        {
+            let mut c = f.core.lock();
+            f.core.drop_lease(&dave, &mut c);
+        }
+        f.core.changed.notify_waiters();
+        let moved = tokio::time::timeout(Duration::from_secs(5), async {
+            loop {
+                match alice_rx.recv().await {
+                    Some(Downstream::Moved(next)) => return next,
+                    Some(_) => continue,
+                    None => panic!("alice's channel closed without a replacement"),
+                }
+            }
+        }).await.expect("alice is reissued");
+        assert_eq!(moved.worker, other_w.id, "alice moves to the freed worker");
+        assert!(std::iter::from_fn(|| other_cmd.try_recv().ok())
+            .any(|frame| matches!(frame, ServerFrame::Job { ref id, .. } if *id == moved.id)),
+            "the replacement worker is sent alice's job");
+        acker.abort();
+    }
+
     /// Feature 3: the preempt loop is bounded by the request's wait
     /// deadline. The slot-hold is disabled (RELAY_PREEMPT_HOLD_SECS=0) so
     /// freed slots really are stolen by parked guests — the pre-fix
@@ -6485,7 +6552,8 @@ mod client_gone_tests {
                 }
             })
         };
-        core.kill(&borrowed).await;
+        core.kill(&borrowed).await.expect("the recalled job is reissued")
+            .await.expect("reissue task");
         acker.abort();
         let replacement = std::iter::from_fn(|| rx.try_recv().ok())
             .find_map(|item| match item {
