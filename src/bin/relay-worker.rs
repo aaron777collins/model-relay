@@ -362,6 +362,9 @@ async fn main() -> Result<()> {
     rustls::crypto::ring::default_provider()
         .install_default()
         .map_err(|e| anyhow::anyhow!("install rustls crypto provider: {e:?}"))?;
+    // Parse first: the auto-updater smoke-tests a staged build by running it
+    // with --version, and that must exit here, before anything below (such
+    // as promoting a staged update) touches the install.
     let cli = Cli::parse();
     if !valid_server(&cli.server) {
         bail!("--server must be a wss:// URL, or ws:// to a loopback address");

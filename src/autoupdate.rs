@@ -11,10 +11,13 @@
 //!    into `<exe>.new`, hashing while it streams;
 //! 3. verifies the SHA-256 against the manifest BEFORE touching anything —
 //!    a mismatch deletes only the staged file and keeps the running binary;
-//! 4. re-checks the idle gate (a job may have arrived during the download);
-//! 5. atomically swaps: current binary -> `<exe>.prev` (rollback copy),
+//! 4. runs the staged file with `--version` and checks that it starts and
+//!    reports the advertised version; a build that cannot run on this
+//!    machine is deleted and the running binary is kept;
+//! 5. re-checks the idle gate (a job may have arrived during the download);
+//! 6. atomically swaps: current binary -> `<exe>.prev` (rollback copy),
 //!    staged file -> `<exe>`;
-//! 6. re-executes itself with the original argv.
+//! 7. re-executes itself with the original argv.
 //!
 //! Platform behavior:
 //! - Unix (Linux/macOS): the running binary may be renamed/overwritten in
@@ -303,6 +306,82 @@ pub async fn download_and_verify(client: &reqwest::Client, url: &str, dest: &Pat
     Ok(written)
 }
 
+/// How long a downloaded build gets to answer `--version` before the update
+/// is abandoned.
+pub const SMOKE_TEST_TIMEOUT: Duration = Duration::from_secs(10);
+
+/// Runs a staged build with `--version` before it replaces anything. A
+/// matching hash only proves the download is the published file, not that
+/// it starts here: a build linked against a newer glibc, missing a shared
+/// library or built for the wrong architecture would otherwise be swapped
+/// in, exec'd, die at once and leave the machine offline. On any failure the
+/// staged file is deleted and the running binary is left alone.
+pub async fn smoke_test_staged(staged: &Path, expected_version: &str,
+                               timeout: Duration) -> Result<(), String> {
+    let result = run_version_check(staged, expected_version, timeout).await;
+    if result.is_err() {
+        let _ = fs::remove_file(staged);
+    }
+    result
+}
+
+async fn run_version_check(binary: &Path, expected_version: &str,
+                           timeout: Duration) -> Result<(), String> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(binary, fs::Permissions::from_mode(0o755))
+            .map_err(|err| format!("cannot mark {} executable: {err}", binary.display()))?;
+    }
+    let output = tokio::time::timeout(timeout, version_output(binary))
+        .await
+        .map_err(|_| format!(
+            "{} --version did not exit within {}s", binary.display(), timeout.as_secs()))?
+        .map_err(|err| format!("cannot run {} --version: {err}", binary.display()))?;
+    if !output.status.success() {
+        return Err(format!(
+            "{} --version failed ({}): {}",
+            binary.display(),
+            output.status,
+            String::from_utf8_lossy(&output.stderr).trim()
+        ));
+    }
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    let reports_expected = stdout
+        .split_whitespace()
+        .any(|word| compare_versions(word, expected_version) == Some(Ordering::Equal));
+    if !reports_expected {
+        return Err(format!(
+            "{} --version printed {:?}, expected version {expected_version}",
+            binary.display(),
+            stdout.trim()
+        ));
+    }
+    Ok(())
+}
+
+/// `<binary> --version`, retried briefly while Linux reports the file as
+/// busy: a file that was just written can be "text file busy" for a moment
+/// if another thread forked while it was still open for writing.
+async fn version_output(binary: &Path) -> std::io::Result<std::process::Output> {
+    let mut attempts = 0;
+    loop {
+        let result = tokio::process::Command::new(binary)
+            .arg("--version")
+            .stdin(std::process::Stdio::null())
+            .kill_on_drop(true)
+            .output()
+            .await;
+        match result {
+            Err(err) if err.kind() == std::io::ErrorKind::ExecutableFileBusy && attempts < 5 => {
+                attempts += 1;
+                tokio::time::sleep(Duration::from_millis(100)).await;
+            }
+            other => return other,
+        }
+    }
+}
+
 /// Re-launch the (already swapped) binary with the original arguments.
 /// On Unix this exec-replaces the process and therefore never returns on
 /// success. On Windows it spawns the new process and exits; returns the
@@ -453,6 +532,11 @@ pub async fn check_once(client: &reqwest::Client, cfg: &UpdateConfig,
         let bytes = download_and_verify(client, url.as_str(), &staged, &target.sha256).await?;
         tracing::info!("release check: downloaded {} bytes; sha256 verified ({})", bytes, target.sha256);
     }
+
+    smoke_test_staged(&staged, &target.version, SMOKE_TEST_TIMEOUT)
+        .await
+        .map_err(|err| format!("downloaded build does not run here, keeping the current binary: {err}"))?;
+    tracing::info!("release check: {} answers --version", staged.display());
 
     // A job may have arrived while we were downloading: never swap under it.
     if let Err(busy_jobs) = idle_gate(busy.load()) {
@@ -796,6 +880,121 @@ mod tests {
         assert_eq!(fs::read(&canonical).unwrap(), b"current-build");
         assert_eq!(fs::read(prev_path(&canonical)).unwrap(), b"stale-build");
         assert!(!running.exists());
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// A staged "build" that is really a shell script, for smoke tests.
+    #[cfg(unix)]
+    fn stage_script(dir: &Path, body: &str) -> PathBuf {
+        let staged = staged_path(&dir.join("relay-worker"));
+        fs::write(&staged, format!("#!/bin/sh\n{body}\n")).unwrap();
+        staged
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn smoke_test_accepts_a_build_that_reports_the_expected_version() {
+        let dir = temp_dir("smoke-ok");
+        let staged = stage_script(&dir, "echo 'relay-worker 9.9.9'");
+        smoke_test_staged(&staged, "9.9.9", SMOKE_TEST_TIMEOUT).await.unwrap();
+        assert!(staged.exists(), "a build that runs stays staged for the swap");
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn smoke_test_rejects_and_deletes_a_build_that_cannot_start() {
+        let dir = temp_dir("smoke-crash");
+        let staged = stage_script(
+            &dir, "echo 'GLIBC_2.39 not found (required by relay-worker)' >&2; exit 1");
+        let err = smoke_test_staged(&staged, "9.9.9", SMOKE_TEST_TIMEOUT).await.unwrap_err();
+        assert!(err.contains("GLIBC_2.39"), "the reason names the loader error: {err}");
+        assert!(!staged.exists(), "a build that cannot start is deleted");
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn smoke_test_rejects_a_build_reporting_another_version() {
+        let dir = temp_dir("smoke-version");
+        let staged = stage_script(&dir, "echo 'relay-worker 9.9.8'");
+        let err = smoke_test_staged(&staged, "9.9.9", SMOKE_TEST_TIMEOUT).await.unwrap_err();
+        assert!(err.contains("expected version 9.9.9"), "{err}");
+        assert!(!staged.exists());
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn smoke_test_gives_up_on_a_build_that_hangs() {
+        let dir = temp_dir("smoke-hang");
+        let staged = stage_script(&dir, "exec sleep 30");
+        let started = std::time::Instant::now();
+        let err = smoke_test_staged(&staged, "9.9.9", Duration::from_millis(300)).await.unwrap_err();
+        assert!(err.contains("did not exit"), "{err}");
+        assert!(started.elapsed() < Duration::from_secs(5));
+        assert!(!staged.exists());
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// Serves a one-target manifest for this platform and the build itself,
+    /// and returns the manifest URL.
+    async fn serve_release(version: &str, payload: Vec<u8>) -> url::Url {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let platform = platform_key();
+        let path = format!("/releases/relay-worker-{version}-{platform}");
+        let manifest = ReleaseManifest {
+            schema: MANIFEST_SCHEMA,
+            latest: version.to_string(),
+            protocol: PROTOCOL,
+            targets: vec![ReleaseTarget {
+                platform,
+                version: version.to_string(),
+                sha256: sha256_hex(&payload),
+                url: path.clone(),
+                notes: String::new(),
+                min_protocol: PROTOCOL,
+            }],
+        };
+        let app = axum::Router::new()
+            .route(MANIFEST_PATH, axum::routing::get(move || {
+                let manifest = manifest.clone();
+                async move { axum::Json(manifest) }
+            }))
+            .route(&path, axum::routing::get(move || {
+                let payload = payload.clone();
+                async move { payload }
+            }));
+        tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        url::Url::parse(&format!("http://127.0.0.1:{port}{MANIFEST_PATH}")).unwrap()
+    }
+
+    /// W12: a release the fleet cannot run (here a loader error) used to be
+    /// swapped in and exec'd, taking the worker offline. It is now rejected
+    /// before the swap and the installed binaries are left as they were.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn check_once_keeps_the_current_binary_when_the_new_build_cannot_start() {
+        let dir = temp_dir("check-once-bad-build");
+        let exe = dir.join("relay-worker");
+        fs::write(&exe, b"good-build").unwrap();
+        fs::write(prev_path(&exe), b"older-good-build").unwrap();
+        let payload = b"#!/bin/sh\necho 'error while loading shared libraries' >&2\nexit 127\n";
+        let cfg = UpdateConfig {
+            manifest_url: serve_release("99.0.0", payload.to_vec()).await,
+            interval: Duration::from_secs(3600),
+            exe: exe.clone(),
+            args: Vec::new(),
+            current_version: "0.0.1".to_string(),
+        };
+        let err = check_once(&reqwest::Client::new(), &cfg, &BusyCounter::new())
+            .await
+            .unwrap_err();
+        assert!(err.contains("does not run here"), "{err}");
+        assert!(!staged_path(&exe).exists(), "the bad build is deleted");
+        assert_eq!(fs::read(&exe).unwrap(), b"good-build");
+        assert_eq!(fs::read(prev_path(&exe)).unwrap(), b"older-good-build");
         let _ = fs::remove_dir_all(&dir);
     }
 }
