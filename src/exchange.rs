@@ -46,11 +46,22 @@
 //! Reservations for jobs that never completed are released (`release`), and
 //! anything older than RESERVATION_TTL_SECS is pruned on `open()` and on
 //! every `reserve()` (crash safety; relay jobs are capped at 300s).
+//!
+//! # Persistence
+//!
+//! Mutations change memory only and mark the store dirty. A background
+//! saver ([`ExchangeStore::spawn_saver`]) writes the whole ledger as compact
+//! JSON every few seconds, off the async runtime, and dropping the store
+//! writes anything still pending. The file holds up to EXCHANGE_MAX_ENTRIES
+//! entries (tens of MB), so rewriting it on every request stalled the
+//! scheduler and the worker socket loops. A hard crash can lose the last few
+//! seconds of records.
 
 use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::sync::Mutex;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use serde::{Deserialize, Serialize};
@@ -136,7 +147,7 @@ pub struct ExchangeStats {
     pub invalid_count: u64,
 }
 
-#[derive(Default, Serialize, Deserialize)]
+#[derive(Clone, Default, Serialize, Deserialize)]
 struct ExchangeData {
     #[serde(default)]
     entries: Vec<ExchangeEntry>,
@@ -159,6 +170,7 @@ struct ExchangeData {
 #[derive(Default)]
 struct Inner {
     data: ExchangeData,
+    /// Set by every mutation; cleared when a flush takes its snapshot.
     dirty: bool,
     /// Recent exchange ids for dedupe. Not persisted; reseeded from entries
     /// on open. Bounded: when it exceeds EXCHANGE_MAX_ENTRIES it is cleared
@@ -180,6 +192,11 @@ pub struct ExchangeStore {
     path: PathBuf,
     max_entries: usize,
     inner: Mutex<Inner>,
+    /// Held for a whole flush (snapshot through rename) so two flushes can
+    /// neither share the temporary file nor land an older snapshot last.
+    write_lock: Mutex<()>,
+    /// Completed file writes, for tests and diagnostics.
+    disk_writes: AtomicU64,
 }
 
 impl ExchangeStore {
@@ -201,6 +218,8 @@ impl ExchangeStore {
             path: path.clone(),
             max_entries,
             inner: Mutex::new(Inner::default()),
+            write_lock: Mutex::new(()),
+            disk_writes: AtomicU64::new(0),
         };
         if path.exists() {
             let text = fs::read_to_string(&path)?;
@@ -235,15 +254,14 @@ impl ExchangeStore {
                 .iter()
                 .map(|e| e.exchange_id.clone())
                 .collect();
-            let inner = Inner {
+            *store.lock() = Inner {
                 data,
-                dirty: false,
+                dirty: pruned,
                 seen_ids,
             };
             if pruned {
-                let _ = store.save(&inner);
+                let _ = store.flush();
             }
-            *store.lock() = inner;
         }
         Ok(store)
     }
@@ -252,13 +270,61 @@ impl ExchangeStore {
         self.inner.lock().unwrap_or_else(|e| e.into_inner())
     }
 
-    fn save(&self, inner: &Inner) -> Result<(), std::io::Error> {
+    /// Write the ledger to disk if anything changed since the last flush.
+    /// Atomic (temporary file + rename). The store lock is held only long
+    /// enough to copy the data, so callers are not blocked by the write.
+    /// On failure the store stays dirty and the next flush tries again.
+    pub fn flush(&self) -> Result<(), std::io::Error> {
+        let _writing = self.write_lock.lock().unwrap_or_else(|e| e.into_inner());
+        let snapshot = {
+            let mut inner = self.lock();
+            if !inner.dirty {
+                return Ok(());
+            }
+            inner.dirty = false;
+            inner.data.clone()
+        };
+        let written = self.write_file(&snapshot);
+        if written.is_err() {
+            self.lock().dirty = true;
+        } else {
+            self.disk_writes.fetch_add(1, Ordering::Relaxed);
+        }
+        written
+    }
+
+    /// Spawn a task that flushes every `every` on the blocking pool. Errors
+    /// are logged and retried on the next tick. Aborting the task never
+    /// leaves a partial file, because each write is atomic.
+    pub fn spawn_saver(self: &Arc<Self>, every: std::time::Duration) -> tokio::task::JoinHandle<()> {
+        let store = Arc::clone(self);
+        tokio::spawn(async move {
+            let mut tick = tokio::time::interval(every);
+            tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+            loop {
+                tick.tick().await;
+                let flushing = Arc::clone(&store);
+                match tokio::task::spawn_blocking(move || flushing.flush()).await {
+                    Ok(Ok(())) => {}
+                    Ok(Err(e)) => tracing::warn!("exchange ledger flush failed: {e}"),
+                    Err(e) => tracing::warn!("exchange ledger flush task failed: {e}"),
+                }
+            }
+        })
+    }
+
+    /// Completed file writes since open.
+    pub fn disk_writes(&self) -> u64 {
+        self.disk_writes.load(Ordering::Relaxed)
+    }
+
+    fn write_file(&self, data: &ExchangeData) -> Result<(), std::io::Error> {
         if let Some(parent) = self.path.parent() {
             fs::create_dir_all(parent)?;
         }
-        let text = serde_json::to_string_pretty(&inner.data)?;
+        let raw = serde_json::to_vec(data)?;
         let temporary = self.path.with_extension("tmp");
-        fs::write(&temporary, text.as_bytes())?;
+        fs::write(&temporary, raw)?;
         #[cfg(unix)]
         {
             use std::os::unix::fs::PermissionsExt;
@@ -358,20 +424,17 @@ impl ExchangeStore {
             let mut inner = self.lock();
             inner.data.invalid_count += 1;
             inner.dirty = true;
-            let _ = self.save(&inner);
             return RecordOutcome::Duplicate;
         }
         let mut inner = self.lock();
         if inner.seen_ids.contains(exchange_id) {
             inner.data.duplicate_count += 1;
             inner.dirty = true;
-            let _ = self.save(&inner);
             return RecordOutcome::Duplicate;
         }
         if provider == requester {
             inner.data.self_service_count += 1;
             inner.dirty = true;
-            let _ = self.save(&inner);
             return RecordOutcome::SelfService;
         }
         // One exchange -> two entries (provider side + requester side),
@@ -407,7 +470,6 @@ impl ExchangeStore {
             inner.seen_ids.extend(ids);
         }
         inner.dirty = true;
-        let _ = self.save(&inner);
         RecordOutcome::Recorded
     }
 
@@ -462,7 +524,6 @@ impl ExchangeStore {
             .reservations
             .insert(reservation.id.clone(), reservation.clone());
         inner.dirty = true;
-        let _ = self.save(&inner);
         Ok(reservation)
     }
 
@@ -482,7 +543,6 @@ impl ExchangeStore {
         let mut inner = self.lock();
         if inner.data.reservations.remove(reservation_id).is_some() {
             inner.dirty = true;
-            let _ = self.save(&inner);
         }
     }
 
@@ -578,6 +638,15 @@ impl ExchangeStore {
             self_service_count: inner.data.self_service_count,
             duplicate_count: inner.data.duplicate_count,
             invalid_count: inner.data.invalid_count,
+        }
+    }
+}
+
+impl Drop for ExchangeStore {
+    /// Write what the saver has not written yet.
+    fn drop(&mut self) {
+        if let Err(e) = self.flush() {
+            tracing::warn!("exchange ledger flush on drop failed: {e}");
         }
     }
 }
@@ -939,6 +1008,134 @@ mod tests {
         assert_eq!(store.balance("alice"), 50.0);
         assert_eq!(store.balance("bob"), -50.0);
         unsafe { std::env::remove_var("RELAY_EXCHANGE_WINDOW_SECS") };
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn mutations_stay_in_memory_until_flush() {
+        // Every mutation used to rewrite the whole file under the store
+        // lock. They now only mark the store dirty; the saver (or drop)
+        // writes it later.
+        let path = temp_path("deferred");
+        let _ = std::fs::remove_file(&path);
+        {
+            let store = ExchangeStore::open(&path).unwrap();
+            store.record_exchange("alice", "bob", 40.0, "df-1");
+            store.record_exchange("carol", "carol", 5.0, "df-ss");
+            store.record_exchange("alice", "bob", 40.0, "df-1");
+            store.record_exchange("alice", "bob", -1.0, "df-bad");
+            let held = store.reserve("alice", 10.0).expect("reserve");
+            store.release(&held.id);
+            let kept = store.reserve("alice", 15.0).expect("reserve");
+            let settled = store.reserve("alice", 5.0).expect("reserve");
+            store.settle(&settled.id);
+            assert_eq!(kept.credits, 15.0);
+            assert!(!path.exists(), "a mutation wrote the exchange file");
+        }
+        // Dropping the store flushes what was still pending.
+        let store = ExchangeStore::open(&path).unwrap();
+        let stats = store.stats();
+        assert_eq!(stats.entries, 2);
+        assert_eq!(stats.reservations, 1);
+        assert_eq!(stats.self_service_count, 1);
+        assert_eq!(stats.duplicate_count, 1);
+        assert_eq!(stats.invalid_count, 1);
+        assert_eq!(store.balance("alice"), 40.0);
+        assert_eq!(store.outstanding_reserved("alice"), 15.0);
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn mutations_stay_fast_on_a_large_ledger() {
+        // With a big audit log, each mutation used to serialize and write
+        // the whole file (about 100 ms per call at the 250k cap, in a
+        // release build). Mutations must not scale with the ledger size.
+        let path = temp_path("large");
+        let entries: Vec<ExchangeEntry> = (0..100_000u32)
+            .map(|i| ExchangeEntry {
+                ts: 1_000_000.0 + f64::from(i),
+                provider: format!("p{}", i % 50),
+                requester: format!("r{}", i % 50),
+                credits: 1.0,
+                exchange_id: format!("large-{}", i / 2),
+            })
+            .collect();
+        let data = ExchangeData {
+            entries,
+            totals: HashMap::from([(
+                "alice".to_string(),
+                OwnerTotals { supplied_total: 1_000.0, consumed_total: 0.0 },
+            )]),
+            ..ExchangeData::default()
+        };
+        std::fs::write(&path, serde_json::to_vec(&data).unwrap()).unwrap();
+        let store = ExchangeStore::open(&path).unwrap();
+        let started = std::time::Instant::now();
+        for i in 0..50 {
+            let held = store.reserve_with_credit("alice", 1.0, 0.0).expect("reserve");
+            store.release(&held.id);
+            store.record_exchange("alice", "alice", 1.0, &format!("self-{i}"));
+            store.record_exchange("alice", "bob", 1.0, &format!("pair-{i}"));
+        }
+        let elapsed = started.elapsed();
+        assert!(
+            elapsed < std::time::Duration::from_secs(1),
+            "200 mutations took {elapsed:?} on a 100k-entry ledger"
+        );
+        drop(store);
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn many_self_service_records_cost_one_write() {
+        // Fleets that mostly serve their own requests used to rewrite the
+        // whole file for every completed request just to bump a counter.
+        let path = temp_path("self-writes");
+        let store = ExchangeStore::open(&path).unwrap();
+        for i in 0..1000 {
+            store.record_exchange("alice", "alice", 1.0, &format!("ss-{i}"));
+        }
+        assert_eq!(store.disk_writes(), 0);
+        store.flush().unwrap();
+        assert_eq!(store.disk_writes(), 1);
+        // Nothing changed since: no second write.
+        store.flush().unwrap();
+        assert_eq!(store.disk_writes(), 1);
+        drop(store);
+        let store = ExchangeStore::open(&path).unwrap();
+        assert_eq!(store.stats().self_service_count, 1000);
+        drop(store);
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn failed_flush_keeps_the_store_dirty() {
+        // A parent that is a regular file makes the write fail.
+        let blocker = temp_path("blocker");
+        std::fs::write(&blocker, b"not a directory").unwrap();
+        let store = ExchangeStore::open(blocker.join("exchange.json")).unwrap();
+        store.record_exchange("alice", "bob", 1.0, "ff-1");
+        assert!(store.flush().is_err());
+        assert!(store.flush().is_err(), "the retry found nothing to write");
+        assert_eq!(store.disk_writes(), 0);
+        std::mem::forget(store); // its drop would only log the same error
+        let _ = std::fs::remove_file(&blocker);
+    }
+
+    #[tokio::test]
+    async fn spawn_saver_writes_pending_changes() {
+        let path = temp_path("saver");
+        let store = Arc::new(ExchangeStore::open(&path).unwrap());
+        let saver = store.spawn_saver(std::time::Duration::from_millis(20));
+        store.record_exchange("alice", "bob", 7.0, "sv-1");
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        while store.disk_writes() == 0 && std::time::Instant::now() < deadline {
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+        saver.abort();
+        assert!(store.disk_writes() >= 1, "the saver never wrote the file");
+        let reopened = ExchangeStore::open(&path).unwrap();
+        assert_eq!(reopened.balance("alice"), 7.0);
         let _ = std::fs::remove_file(&path);
     }
 }

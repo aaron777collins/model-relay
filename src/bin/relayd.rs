@@ -62,6 +62,21 @@ async fn main() -> Result<()> {
         Ok(store) => Arc::new(store),
         Err(err) => anyhow::bail!("cannot open exchange file {exchange_file}: {err}"),
     };
+    // Exchange mutations stay in memory; this writes them every few seconds,
+    // and once more when the process is told to stop.
+    exchange.spawn_saver(std::time::Duration::from_secs(5));
+    tokio::spawn({
+        let exchange = exchange.clone();
+        async move {
+            stop_signal().await;
+            match tokio::task::spawn_blocking(move || exchange.flush()).await {
+                Ok(Ok(())) => {}
+                Ok(Err(err)) => tracing::warn!("exchange ledger flush on stop failed: {err}"),
+                Err(err) => tracing::warn!("exchange ledger flush on stop failed: {err}"),
+            }
+            std::process::exit(0);
+        }
+    });
     let availability_file = std::env::var("RELAY_AVAILABILITY_FILE")
         .unwrap_or_else(|_| "data/availability.json".to_string());
     let availability = match relay::availability::AvailabilityStore::open(&availability_file) {
@@ -173,4 +188,30 @@ async fn main() -> Result<()> {
     tracing::info!("model-relay listening on {bind}");
     axum::serve(listener, build_router(state)).await.context("server error")?;
     Ok(())
+}
+
+/// Resolves on Ctrl-C, or on SIGTERM where there is one (service managers
+/// stop the hub with SIGTERM). A signal that cannot be watched never fires.
+async fn stop_signal() {
+    let ctrl_c = async {
+        if tokio::signal::ctrl_c().await.is_err() {
+            std::future::pending::<()>().await;
+        }
+    };
+    #[cfg(unix)]
+    let terminate = async {
+        use tokio::signal::unix::{signal, SignalKind};
+        match signal(SignalKind::terminate()) {
+            Ok(mut terminate) => {
+                terminate.recv().await;
+            }
+            Err(_) => std::future::pending::<()>().await,
+        }
+    };
+    #[cfg(not(unix))]
+    let terminate = std::future::pending::<()>();
+    tokio::select! {
+        _ = ctrl_c => {}
+        _ = terminate => {}
+    }
 }
