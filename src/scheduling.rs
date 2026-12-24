@@ -2298,10 +2298,18 @@ impl RelayCore {
             let fut = self.changed.notified();
             tokio::pin!(fut);
             fut.as_mut().enable();
+            // The earliest moment (epoch ms) a worker skipped below for a
+            // reason that runs out by itself (a suspension, an owner-affinity
+            // window, a preemption hold) becomes eligible again. Nothing
+            // notifies when those expire, so a waiter rescans then.
+            let mut next_expiry_ms: Option<u64> = None;
+            let mut note_expiry = |at: u64| {
+                next_expiry_ms = Some(next_expiry_ms.map_or(at, |t| t.min(at)));
+            };
+            let now_ms = (epoch() * 1000.0) as u64;
             let (choice, place) = 'pick: {
                 let mut core = self.lock();
-                let now = epoch() as u64;
-                let now_ms = (epoch() * 1000.0) as u64;
+                let now = now_ms / 1000;
                 let tried = session.tried.lock().unwrap_or_else(|e| e.into_inner()).clone();
                 // Workers that could serve this request, suspended or not,
                 // leaving out every worker it already ran on (a reissue
@@ -2325,7 +2333,13 @@ impl RelayCore {
                 // while they hold strikes, and the next failure re-suspends
                 // instantly (failures>0).
                 let eligible: Vec<Arc<WorkerState>> = matching.iter()
-                    .filter(|w| w.suspended_until.load(Ordering::Relaxed) <= now)
+                    .filter(|w| {
+                        let until = w.suspended_until.load(Ordering::Relaxed);
+                        if until > now {
+                            note_expiry(until * 1000);
+                        }
+                        until <= now
+                    })
                     .map(|w| Arc::clone(w))
                     .collect();
                 // Seconds until the first suspended match is back, if every
@@ -2386,9 +2400,13 @@ impl RelayCore {
                 let eligible: Vec<Arc<WorkerState>> = eligible.into_iter()
                     .filter(|w| {
                         let last = w.owner_last_used_ms.load(Ordering::Relaxed);
-                        !(last > 0
+                        let scoped_out = last > 0
                             && now_ms.saturating_sub(last) < affinity_ms
-                            && session.caller.as_deref() != Some(w.owner.as_str()))
+                            && session.caller.as_deref() != Some(w.owner.as_str());
+                        if scoped_out {
+                            note_expiry(last + affinity_ms);
+                        }
+                        !scoped_out
                     })
                     .collect();
                 // Preemption slot-hold (Feature 2, Dec 23 2026): a worker
@@ -2401,9 +2419,14 @@ impl RelayCore {
                 let eligible: Vec<Arc<WorkerState>> = eligible.into_iter()
                     .filter(|w| {
                         let hold = w.hold.lock().unwrap_or_else(|e| e.into_inner());
-                        !matches!(hold.as_ref(),
+                        match hold.as_ref() {
                             Some((sid, until))
-                                if *until > now_ms && sid.as_str() != session.id.as_str())
+                                if *until > now_ms && sid.as_str() != session.id.as_str() => {
+                                note_expiry(*until);
+                                false
+                            }
+                            _ => true,
+                        }
                     })
                     .collect();
                 // Prefix-match routing: score each eligible worker by the
@@ -2612,11 +2635,18 @@ impl RelayCore {
                     self.bump(&job).await;
                 }
                 Choice::Wait => {
+                    // Sleep until something changes, the deadline, or the
+                    // first skipped worker's window runs out, whichever is
+                    // first. Waking for an expiry is not a timeout: rescan.
+                    let wake = next_expiry_ms
+                        .map(|at| tokio::time::Instant::now()
+                            + Duration::from_millis(at.saturating_sub(now_ms)))
+                        .map_or(deadline, |at| at.min(deadline));
                     let wait_started = Instant::now();
-                    let outcome = tokio::time::timeout_at(deadline, fut).await;
+                    let outcome = tokio::time::timeout_at(wake, fut).await;
                     queue_ms += wait_started.elapsed().as_secs_f64() * 1000.0;
                     drop(place);
-                    if outcome.is_err() {
+                    if outcome.is_err() && wake >= deadline {
                         return Err(RelayError::new(503, "workers_busy", "All matching worker slots are busy."));
                     }
                 }
@@ -5671,6 +5701,68 @@ mod contribution_tests {
             guest.abort();
         }
         unsafe { std::env::remove_var("RELAY_PREEMPT_HOLD_SECS") };
+    }
+
+    /// An anonymous guest session: no caller, so no admission cap applies.
+    fn guest_session() -> (Arc<Session>, mpsc::Receiver<Downstream>) {
+        Session::new(
+            None, None, 0, "fast".to_string(), None, false,
+            "m".to_string(), serde_json::json!({"max_tokens": 100}), JobKind::Chat)
+    }
+
+    /// Reserve for a guest with a 3s wait and assert it lands on `worker`
+    /// well before the deadline. Nothing else happens meanwhile, so only a
+    /// wake-up at the skipped worker's expiry can let it in.
+    async fn assert_guest_gets_worker_before_deadline(f: &Fixture, worker: &Arc<WorkerState>) {
+        let (s, _r) = guest_session();
+        let started = Instant::now();
+        let lease = f.core.reserve(s, false, Duration::from_secs(3), None).await
+            .expect("the waiter is served once the skipped worker is eligible again");
+        assert_eq!(lease.worker, worker.id);
+        let elapsed = started.elapsed();
+        assert!(elapsed < Duration::from_secs(2),
+            "the waiter rescanned at the expiry, not the deadline: {elapsed:?}");
+    }
+
+    /// A waiter skipped because another session holds the worker is
+    /// served when the hold runs out, for example when the preemptor went
+    /// elsewhere and never came back for the slot.
+    #[tokio::test]
+    async fn waiter_rescans_when_a_preempt_hold_expires() {
+        let f = fixture("wake-hold");
+        let (worker, _rx) = add_worker_with_rx(&f, "bob", "wake-hold-w1", 1);
+        let (holder, _rh) = session_with_rx("bob");
+        {
+            let _guard = f.core.lock();
+            *worker.hold.lock().unwrap_or_else(|e| e.into_inner()) =
+                Some((holder.id.clone(), (epoch() * 1000.0) as u64 + 500));
+        }
+        assert_guest_gets_worker_before_deadline(&f, &worker).await;
+    }
+
+    /// A guest waiting behind an owner-affinity window is served when the
+    /// window closes.
+    #[tokio::test]
+    async fn waiter_rescans_when_owner_affinity_expires() {
+        let _env = env_lock();
+        let f = fixture("wake-affinity");
+        let (worker, _rx) = add_worker_with_rx(&f, "bob", "wake-aff-w1", 1);
+        let now_ms = (epoch() * 1000.0) as u64;
+        worker.owner_last_used_ms.store(now_ms + 500 - owner_affinity_ms(), Ordering::Relaxed);
+        assert_guest_gets_worker_before_deadline(&f, &worker).await;
+    }
+
+    /// A waiter queued behind a busy worker is served by a second worker
+    /// whose suspension ends while it waits.
+    #[tokio::test]
+    async fn waiter_rescans_when_a_suspension_expires() {
+        let f = fixture("wake-suspend");
+        let (busy, _rb) = add_worker_with_rx(&f, "bob", "wake-sus-busy", 1);
+        let (suspended, _rs) = add_worker_with_rx(&f, "bob", "wake-sus-back", 1);
+        let (s_busy, _r) = guest_session();
+        let _running = lease_on(&f.core, &busy, s_busy, Allocation::Avail);
+        suspended.suspended_until.store(epoch() as u64 + 1, Ordering::Relaxed);
+        assert_guest_gets_worker_before_deadline(&f, &suspended).await;
     }
 }
 
