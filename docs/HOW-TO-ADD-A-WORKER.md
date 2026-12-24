@@ -99,6 +99,11 @@ chmod +x relay-worker
   waits and retries, and it checks the list every 5 minutes
   (`RELAY_WORKER_MODEL_REFRESH_SECS`, 0 turns it off), re-registering once
   idle when a model is pulled or swapped.
+- The worker also checks every 30 seconds that the backend still answers
+  `/models` (`RELAY_WORKER_BACKEND_CHECK_SECS`, 0 turns it off). If it
+  misses two checks in a row, say after a GPU or driver hang, the worker
+  leaves the relay so no jobs wait on it, and rejoins once the backend
+  answers again.
 
 The worker connects outbound, auto-detects your models, and reconnects with
 exponential backoff if the network drops. Keep the terminal open for a first

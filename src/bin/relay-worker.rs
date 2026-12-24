@@ -449,6 +449,11 @@ async fn main() -> Result<()> {
                 backoff = Duration::from_secs(1);
                 None
             }
+            Ok(Ended::BackendDown) => {
+                detector.wait_for_backend().await;
+                backoff = Duration::from_secs(1);
+                None
+            }
             Ok(Ended::Dropped) => {
                 tracing::warn!("disconnected from the relay; reconnecting");
                 backoff = Duration::from_secs(1);
@@ -616,6 +621,17 @@ impl Detector {
         };
         self.advert(models, &current.contexts, recheck).await
     }
+
+    /// Waits until the backend answers /models again, after the health
+    /// check took this worker out of the pool.
+    async fn wait_for_backend(&self) {
+        let mut backoff = Duration::from_secs(1);
+        while !backend_answers(&self.client, &self.backend, PROBE_LIMIT).await {
+            tokio::time::sleep(backoff).await;
+            backoff = (backoff * 2).min(MAX_BACKOFF);
+        }
+        tracing::info!("the backend at {} answers again; reconnecting", self.backend);
+    }
 }
 
 /// Seconds between checks of the backend's model list while connected.
@@ -639,12 +655,48 @@ async fn watch_backend(detector: Arc<Detector>, advert: Advert, every: Duration,
     }
 }
 
+/// Seconds between checks that the backend still answers while
+/// connected. Env `RELAY_WORKER_BACKEND_CHECK_SECS`; 0 turns the check
+/// off. Unset or unparseable values fall back to 30.
+fn backend_check_secs() -> u64 {
+    parse_secs(std::env::var("RELAY_WORKER_BACKEND_CHECK_SECS").ok().as_deref(), 30)
+}
+
+/// Health checks in a row the backend may miss before the worker leaves
+/// the pool. One miss can be a blip; two mean the backend is hung.
+const HEALTH_MISSES: u32 = 2;
+
+/// Checks every `every` that the backend still answers /models, and tells
+/// the connection, once, when it has missed HEALTH_MISSES checks in a row.
+/// A check waits at most PROBE_LIMIT, and never longer than `every`.
+async fn watch_health(client: reqwest::Client, backend: String, every: Duration,
+                      down: mpsc::Sender<()>) {
+    let limit = every.min(PROBE_LIMIT);
+    let mut misses = 0;
+    loop {
+        tokio::time::sleep(every).await;
+        if backend_answers(&client, &backend, limit).await {
+            misses = 0;
+            continue;
+        }
+        misses += 1;
+        tracing::warn!("the backend at {backend} did not answer /models within {:.1}s \
+                        ({misses} of {HEALTH_MISSES})", limit.as_secs_f64());
+        if misses >= HEALTH_MISSES {
+            let _ = down.send(()).await;
+            return;
+        }
+    }
+}
+
 /// Why a relay connection ended without an error.
 enum Ended {
     /// The relay closed it, went silent, or a send failed.
     Dropped,
     /// The backend's models changed; reconnect at once to register them.
     BackendChanged,
+    /// The backend stopped answering; reconnect once it answers again.
+    BackendDown,
 }
 
 /// The longest pause between attempts to reach the relay.
@@ -762,7 +814,12 @@ async fn run_connection(endpoint: &str, cli: &Cli, password: &str, name: &str, s
     let refresh_secs = model_refresh_secs();
     let watcher = (refresh_secs > 0).then(|| tokio::spawn(watch_backend(
         detector.clone(), advert.clone(), Duration::from_secs(refresh_secs), changed_tx)));
+    let (down_tx, mut down_rx) = mpsc::channel(1);
+    let check_secs = backend_check_secs();
+    let health = (check_secs > 0).then(|| tokio::spawn(watch_health(
+        detector.client.clone(), cli.backend.clone(), Duration::from_secs(check_secs), down_tx)));
     let mut backend_changed = false;
+    let mut backend_down = false;
     while !closed {
         jobs.retain(|_, handle| !handle.is_finished());
         // Close for re-registration only when idle and every queued frame
@@ -774,6 +831,12 @@ async fn run_connection(endpoint: &str, cli: &Cli, password: &str, name: &str, s
             Some(()) = changed_rx.recv(), if !backend_changed => {
                 tracing::info!("the backend's models changed; re-registering once idle");
                 backend_changed = true;
+            }
+            Some(()) = down_rx.recv() => {
+                tracing::warn!("the backend at {} stopped answering; leaving the relay until it is back",
+                               cli.backend);
+                backend_down = true;
+                closed = true;
             }
             incoming = ws.next() => {
                 match incoming {
@@ -851,11 +914,15 @@ async fn run_connection(endpoint: &str, cli: &Cli, password: &str, name: &str, s
             }
         }
     }
-    if let Some(watcher) = watcher {
-        watcher.abort();
+    for task in [watcher, health].into_iter().flatten() {
+        task.abort();
     }
     for (_, handle) in jobs.drain() {
         handle.abort();
+    }
+    if backend_down {
+        let _ = ws.close(None).await;
+        return Ok(Ended::BackendDown);
     }
     Ok(if closed { Ended::Dropped } else { Ended::BackendChanged })
 }
@@ -1313,7 +1380,7 @@ mod tests {
     use super::{await_registration, backend_answers, clean_hostname, delta_tokens,
                 detect_models, error_chain, parse_decode_idle_secs, proxy_job,
                 resolve_hostname, valid_server, worker_endpoint, Advert, Detector, Rejected,
-                StreamUsage, UsageTailFilter};
+                StreamUsage, UsageTailFilter, watch_health};
     use std::time::{Duration, Instant};
     use tokio_tungstenite::tungstenite::{self, Message};
     use std::collections::HashMap;
@@ -1987,6 +2054,42 @@ mod tests {
         let started = Instant::now();
         assert!(!backend_answers(&client, &hung, Duration::from_millis(200)).await);
         assert!(started.elapsed() < Duration::from_secs(2), "the limit holds");
+    }
+
+    /// W9: the health check reports a backend that misses two checks in a
+    /// row, and forgives one that misses every other check.
+    #[tokio::test]
+    async fn watch_health_reports_only_misses_in_a_row() {
+        use axum::{routing::get, Router};
+        use std::sync::atomic::{AtomicU32, Ordering};
+        let every = Duration::from_millis(50);
+
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let gone = format!("http://{}/v1", listener.local_addr().unwrap());
+        drop(listener);
+        let (tx, mut rx) = mpsc::channel(1);
+        tokio::spawn(watch_health(reqwest::Client::new(), gone, every, tx));
+        tokio::time::timeout(Duration::from_secs(2), rx.recv()).await
+            .expect("a gone backend is reported").expect("one report");
+
+        let calls = std::sync::Arc::new(AtomicU32::new(0));
+        let app = Router::new().route("/v1/models", get(move || {
+            let call = calls.fetch_add(1, Ordering::SeqCst);
+            async move {
+                if call % 2 == 1 {
+                    std::future::pending::<()>().await;
+                }
+                "{\"data\":[]}"
+            }
+        }));
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let flaky = format!("http://{}/v1", listener.local_addr().unwrap());
+        tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        let (tx, mut rx) = mpsc::channel(1);
+        let watch = tokio::spawn(watch_health(reqwest::Client::new(), flaky, every, tx));
+        assert!(tokio::time::timeout(Duration::from_millis(800), rx.recv()).await.is_err(),
+                "single misses are not reported");
+        watch.abort();
     }
 
     #[test]

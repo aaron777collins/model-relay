@@ -4220,6 +4220,66 @@ async fn real_worker_finishes_a_job_before_re_registering() {
     let _ = std::fs::remove_file(&server.path);
 }
 
+/// W9: a backend that hung (a GPU or driver fault) left its worker
+/// connected and "healthy", so the hub kept sending it jobs that each
+/// waited out the 300s timeout. The worker now checks the backend while
+/// connected, leaves the pool when it stops answering, and comes back
+/// once it answers again.
+#[tokio::test]
+async fn real_worker_leaves_the_pool_while_its_backend_is_hung() {
+    use std::sync::atomic::{AtomicBool, Ordering};
+    let server = start_server("hung-backend", &[("alice", "alice-password-1")]).await;
+    let key = owner_api_key(server.port, "alice", "alice-password-1").await;
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let backend_port = listener.local_addr().unwrap().port();
+    let alive = Arc::new(AtomicBool::new(true));
+    let up = alive.clone();
+    let list = move || {
+        let up = up.clone();
+        async move {
+            if !up.load(Ordering::SeqCst) {
+                // Hung: the connection is taken and never answered.
+                std::future::pending::<()>().await;
+            }
+            axum::Json(serde_json::json!({ "object": "list",
+                "data": [{ "id": "hung-model", "object": "model" }] }))
+        }
+    };
+    let app = mock_chat_router(completion_body("ok").to_string())
+        .route("/v1/models", axum::routing::get(list));
+    tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+    let _worker = tokio::process::Command::new(env!("CARGO_BIN_EXE_relay-worker"))
+        .args(["--server", &format!("ws://127.0.0.1:{}/worker", server.port),
+               "--owner", "alice", "--name", "w-hung",
+               "--backend", &format!("http://127.0.0.1:{backend_port}/v1"),
+               "--no-auto-update"])
+        .env("RELAY_OWNER_PASSWORD", &key)
+        .env("RELAY_WORKER_MODEL_REFRESH_SECS", "0")
+        .env("RELAY_WORKER_BACKEND_CHECK_SECS", "1")
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .kill_on_drop(true)
+        .spawn().unwrap();
+    wait_for_free_workers(&server, 1).await;
+
+    alive.store(false, Ordering::SeqCst);
+    for _ in 0..200 {
+        if listed_models(&server, "w-hung").is_none() { break; }
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+    }
+    assert_eq!(listed_models(&server, "w-hung"), None, "a hung backend takes the worker out");
+
+    alive.store(true, Ordering::SeqCst);
+    let wanted = Some(serde_json::json!(["hung-model"]));
+    for _ in 0..300 {
+        if listed_models(&server, "w-hung") == wanted { break; }
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+    }
+    assert_eq!(listed_models(&server, "w-hung"), wanted, "the worker returns with its backend");
+
+    let _ = std::fs::remove_file(&server.path);
+}
+
 /// SSE-1, worker side: the real relay-worker binary used to forward a
 /// non-streaming backend reply as one Chunk frame, which the hub refused
 /// once it passed 64 KiB. It now splits the reply at CHUNK_SIZE like a
