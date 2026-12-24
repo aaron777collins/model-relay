@@ -4045,3 +4045,84 @@ async fn real_worker_delivers_a_large_non_streaming_reply() {
 
     let _ = std::fs::remove_file(&server.path);
 }
+
+/// SSE-4: the machine owner recalls a machine whose borrowed job is
+/// already streaming. The job cannot move any more, so the borrower must
+/// learn that it was cut short: an SSE error event saying "preempted",
+/// then an aborted body, never a clean 200 holding half an answer.
+#[tokio::test]
+async fn owner_recall_mid_stream_tells_the_borrower() {
+    let server = start_server("preempt-mid-stream", &[
+        ("alice", "alice-password-1"),
+        ("bob", "bob-password-1"),
+    ]).await;
+    let alice_key = owner_api_key(server.port, "alice", "alice-password-1").await;
+    let bob_key = owner_api_key(server.port, "bob", "bob-password-1").await;
+
+    // bob's one-slot node streams a first chunk, then holds the job.
+    let cancels = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let (b_tx, mut b_rx) = mpsc::channel::<()>(1);
+    let bob_worker = tokio::spawn(cancel_counting_worker(
+        format!("ws://127.0.0.1:{}/worker", server.port), bob_key.clone(),
+        "bob".to_string(), "pm-bob-w".to_string(), 1, "pm-model".to_string(),
+        JobMode::StreamThenHold, cancels.clone(), b_tx));
+    b_rx.recv().await.unwrap();
+    // alice owns a node on another model, which exempts her from the
+    // contribution gate without adding pm-model capacity.
+    let (a_tx, mut a_rx) = mpsc::channel(1);
+    let alice_worker = tokio::spawn(fake_worker(
+        format!("ws://127.0.0.1:{}/worker", server.port), alice_key.clone(),
+        "alice".to_string(), "pm-alice-other".to_string(), vec!["other-model".to_string()],
+        HashMap::new(), "ok".to_string(), a_tx));
+    a_rx.recv().await.unwrap();
+    wait_for_free_workers(&server, 2).await;
+
+    let client = reqwest::Client::new();
+    let response = client
+        .post(format!("http://127.0.0.1:{}/v1/chat/completions", server.port))
+        .bearer_auth(&alice_key)
+        .json(&serde_json::json!({
+            "model": "pm-model",
+            "messages": [{ "role": "user", "content": "borrowed answer" }],
+            "stream": true,
+        }))
+        .send().await.unwrap();
+    assert_eq!(response.status(), 200, "alice's borrowed answer began");
+    let mut body = response.bytes_stream();
+    let mut text = Vec::new();
+    // Read until her first chunk is here, so the recall hits a live stream.
+    while !String::from_utf8_lossy(&text).contains("\"hi\"") {
+        let bytes = tokio::time::timeout(std::time::Duration::from_secs(5), body.next()).await
+            .expect("the first chunk arrives").expect("body open").expect("chunk ok");
+        text.extend_from_slice(&bytes);
+    }
+
+    // bob recalls his machine. His own job then holds the slot, so it is
+    // never answered; it only has to trigger the preemption.
+    let port = server.port;
+    let bob_key_task = bob_key.clone();
+    let recall = tokio::spawn(async move {
+        chat_status_with_content(port, &bob_key_task, "pm-model", "mine").await
+    });
+
+    let mut aborted = false;
+    loop {
+        match tokio::time::timeout(std::time::Duration::from_secs(5), body.next()).await
+            .expect("alice's body ends within 5 seconds") {
+            Some(Ok(bytes)) => text.extend_from_slice(&bytes),
+            Some(Err(_)) => { aborted = true; break; }
+            None => break,
+        }
+    }
+    let text = String::from_utf8_lossy(&text).into_owned();
+    assert!(text.contains("data: {\"error\":"), "an SSE error event follows: {text}");
+    assert!(text.contains("\"preempted\""), "the event says it was preempted: {text}");
+    assert!(aborted, "the body is aborted, not ended cleanly: {text}");
+    assert_eq!(cancels.load(std::sync::atomic::Ordering::SeqCst), 1,
+        "alice's job was cancelled on bob's node");
+
+    recall.abort();
+    bob_worker.abort();
+    alice_worker.abort();
+    let _ = std::fs::remove_file(&server.path);
+}
