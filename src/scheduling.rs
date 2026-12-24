@@ -1243,7 +1243,12 @@ pub struct Activity {
     /// Underlying sticky key (explicit header or derived hash) for the tooltip.
     pub cache_key: Option<String>,
     pub status: u16,
+    /// Id of the worker that served (or failed) the request; empty when the
+    /// request never reached one.
     pub worker: String,
+    /// That worker's name as it registered, kept on the entry so the
+    /// dashboard can still name a worker that has since disconnected.
+    pub worker_name: String,
     pub ms: u64,
     /// Monotonic activity-entry id (Feature B): assigned when the entry is
     /// recorded, stored on the lease, and used to find/enrich this entry in
@@ -4288,7 +4293,8 @@ impl RelayCore {
         let activity: Vec<serde_json::Value> = core.activity.iter().map(|entry| serde_json::json!({
             "timestamp": entry.timestamp, "model": entry.model, "preference": entry.preference,
             "caller": entry.caller, "client": entry.client, "cache_key": entry.cache_key,
-            "status": entry.status, "worker": entry.worker, "ms": entry.ms,
+            "status": entry.status, "worker": entry.worker, "worker_name": entry.worker_name,
+            "ms": entry.ms,
             // Feature B enriched fields (null until a Stats frame arrives).
             "tokens": entry.tokens, "secs": entry.secs, "ttft": entry.ttft,
             "queue_ms": entry.queue_ms, "select_ms": entry.select_ms, "cache_ms": entry.cache_ms,
@@ -6277,7 +6283,8 @@ mod stats_features_tests {
         let id = core.record_completion(Activity {
             timestamp: epoch(), model: "m".into(), preference: "fast".into(),
             caller: Some("alice".into()), client: None, cache_key: None,
-            status: 200, worker: worker.id.clone(), ms: 12,
+            status: 200, worker: worker.id.clone(),
+            worker_name: worker.name.clone(), ms: 12,
             id: 0, tokens: None, secs: None, ttft: None,
             queue_ms: None, select_ms: None, cache_ms: None,
         }, 200);
@@ -6299,12 +6306,14 @@ mod stats_features_tests {
         assert!((a["cache_ms"].as_f64().unwrap() - 0.75).abs() < 1e-9);
         // Existing fields keep their names/values.
         assert_eq!(a["worker"], worker.id);
+        assert_eq!(a["worker_name"], "w1", "the entry names its worker: {a}");
         assert_eq!(a["status"], 200);
         // Entry recorded without Stats (e.g. an error) keeps nulls.
         core.record_completion(Activity {
             timestamp: epoch(), model: "m".into(), preference: "fast".into(),
             caller: None, client: None, cache_key: None,
-            status: 502, worker: worker.id.clone(), ms: 1,
+            status: 502, worker: worker.id.clone(),
+            worker_name: worker.name.clone(), ms: 1,
             id: 0, tokens: None, secs: None, ttft: None,
             queue_ms: None, select_ms: None, cache_ms: None,
         }, 502);
@@ -6379,7 +6388,8 @@ mod stats_features_tests {
         let id = core.record_completion(Activity {
             timestamp: epoch(), model: "m".into(), preference: "fast".into(),
             caller: Some("alice".into()), client: None, cache_key: None,
-            status: 200, worker: worker.id.clone(), ms: 12,
+            status: 200, worker: worker.id.clone(),
+            worker_name: worker.name.clone(), ms: 12,
             id: 0, tokens: None, secs: None, ttft: None,
             queue_ms: None, select_ms: None, cache_ms: None,
         }, 200);

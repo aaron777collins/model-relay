@@ -3443,6 +3443,8 @@ async fn failover_attributes_the_replacement_worker() {
         tokio::time::sleep(std::time::Duration::from_millis(20)).await;
     }
     assert_eq!(entry["worker"], healthy, "activity names the worker that served: {entry}");
+    assert_eq!(entry["worker_name"], "w2-well",
+               "activity carries the serving worker's name, not just its id: {entry}");
     assert_eq!(entry["tokens"], 10, "the replacement's stats enrich the entry: {entry}");
 
     w1.abort();

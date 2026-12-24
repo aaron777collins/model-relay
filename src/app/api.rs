@@ -83,7 +83,9 @@ fn not_found() -> axum::response::Response {
     error_response(RelayError::new(404, "not_found", "No such endpoint."))
 }
 
-fn record(state: &AppState, session: &Session, worker: &str, started: Instant, status: u16,
+/// Add the finished request to the dashboard's activity ring. `lease` is the
+/// attempt that served (or failed) it, None when no worker was ever assigned.
+fn record(state: &AppState, session: &Session, started: Instant, status: u16,
           lease: Option<&Arc<Lease>>) {
     let (client, cache_key) = match session.cache_key.as_deref() {
         Some(key) => (Some(state.core.client_number(key)), Some(key.to_string())),
@@ -97,7 +99,8 @@ fn record(state: &AppState, session: &Session, worker: &str, started: Instant, s
         client,
         cache_key,
         status,
-        worker: worker.to_string(),
+        worker: lease.map(|lease| lease.worker.clone()).unwrap_or_default(),
+        worker_name: lease.map(|lease| lease.worker_name.clone()).unwrap_or_default(),
         ms: started.elapsed().as_millis() as u64,
         id: 0,
         tokens: None,
@@ -401,12 +404,12 @@ pub async fn chat_completions(State(state): State<AppState>, request: Request) -
                                          crate::scheduling::WAIT, None).await {
         Ok(lease) => lease,
         Err(err) => {
-            record(&state, &session, "", started, err.status, None);
+            record(&state, &session, started, err.status, None);
             return error_response(err);
         }
     };
     if let Err(err) = state.core.dispatch(&lease) {
-        record(&state, &session, &lease.worker, started, err.status, Some(&lease));
+        record(&state, &session, started, err.status, Some(&lease));
         return with_worker(error_response(err), &lease);
     }
     let guard = SessionGuard::new(state.core.clone(), session.clone());
@@ -436,10 +439,10 @@ async fn decision_response(state: &AppState, session: &Session, mut lease: Arc<L
             Ok(Some(Downstream::Chunk(_))) | Ok(Some(Downstream::End)) => state.core.backend_failed(),
             Ok(None) | Err(_) => RelayError::new(504, "timeout", "The worker did not respond in time."),
         };
-        record(state, session, &lease.worker, started, err.status, Some(&lease));
+        record(state, session, started, err.status, Some(&lease));
         return with_worker(error_response(err), &lease);
     };
-    record(state, session, &lease.worker, started, status, Some(&lease));
+    record(state, session, started, status, Some(&lease));
     let sse = content_type.trim_start().to_ascii_lowercase().starts_with("text/event-stream");
     let stream = downstream_stream(rx, guard, sse);
     let status = StatusCode::from_u16(status).unwrap_or(StatusCode::BAD_GATEWAY);
