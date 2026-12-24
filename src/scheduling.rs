@@ -1748,6 +1748,15 @@ impl RelayCore {
                 };
                 let outcome = lease.outcome.lock().unwrap_or_else(|e| e.into_inner())
                     .clone().unwrap_or_else(|| "abandoned".to_string());
+                let ms = lease.started.elapsed().as_millis() as u64;
+                // One line per attempt in the hub log, so a worker that keeps
+                // failing can be found even with the comms log turned off.
+                // status=0 means the worker never sent headers.
+                tracing::info!(
+                    worker = %lease.worker_name, worker_id = %lease.worker,
+                    status = lease.status.load(Ordering::Relaxed), ms,
+                    attempt = lease.attempt, outcome = %outcome,
+                    model = %lease.session.model, "chat lease finished");
                 let _ = self.comms_tx.send(comms::CommsEntry {
                     ts: epoch(),
                     lease: lease.id.clone(),
@@ -1760,7 +1769,7 @@ impl RelayCore {
                     request: lease.session.request_text.clone(),
                     outcome,
                     reply,
-                    ms: lease.started.elapsed().as_millis() as u64,
+                    ms,
                 });
             }
             self.changed.notify_waiters();
@@ -5766,6 +5775,53 @@ mod stats_features_tests {
         let err = &core.status()["activity"][0];
         assert!(err["tokens"].is_null() && err["secs"].is_null() && err["ttft"].is_null());
         assert!(err["queue_ms"].is_null() && err["select_ms"].is_null() && err["cache_ms"].is_null());
+    }
+
+    /// Collects formatted tracing output for log-line assertions.
+    #[derive(Clone, Default)]
+    struct LogBuffer(Arc<Mutex<Vec<u8>>>);
+
+    impl std::io::Write for LogBuffer {
+        fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+            self.0.lock().unwrap().extend_from_slice(bytes);
+            Ok(bytes.len())
+        }
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn finished_chat_lease_logs_worker_status_and_outcome() {
+        let core = fixture("lease-log");
+        let worker = attach_worker(&core, "alice", "gpu-box");
+        let (session, _rx) = chat_session(false);
+        let lease = {
+            let mut c = core.lock();
+            core.lease_locked(session, &worker, Allocation::None, None, &mut c, None)
+        };
+        lease.status.store(400, Ordering::Relaxed);
+        core.set_outcome(&lease, "http_400");
+        let buffer = LogBuffer::default();
+        let writer = buffer.clone();
+        let subscriber = tracing_subscriber::fmt()
+            .with_writer(move || writer.clone())
+            .with_ansi(false)
+            .finish();
+        tracing::subscriber::with_default(subscriber, || {
+            let mut c = core.lock();
+            core.drop_lease(&lease, &mut c);
+        });
+        let log = String::from_utf8(buffer.0.lock().unwrap().clone()).unwrap();
+        let line = log.lines().find(|line| line.contains("chat lease finished"))
+            .unwrap_or_else(|| panic!("no lease log line in: {log}"));
+        assert!(line.contains("INFO"), "{line}");
+        assert!(line.contains("worker=gpu-box"), "{line}");
+        assert!(line.contains(&format!("worker_id={}", worker.id)), "{line}");
+        assert!(line.contains("status=400"), "{line}");
+        assert!(line.contains("attempt=1"), "{line}");
+        assert!(line.contains("outcome=http_400"), "{line}");
+        assert!(line.contains("ms="), "{line}");
     }
 
     #[test]
