@@ -891,11 +891,12 @@ async fn run_connection(endpoint: &str, cli: &Cli, password: &str, name: &str, s
                                 // Hold a busy guard for the lifetime of the
                                 // job (dropped on completion or abort) so the
                                 // auto-updater knows when the worker is idle.
-                                let guard = busy.guard();
+                                // While an update installs, the job waits.
+                                let busy = busy.clone();
                                 let backend = cli.backend.clone();
                                 let job_client = detector.client.clone();
                                 let handle = tokio::spawn(async move {
-                                    let _guard = guard;
+                                    let _guard = busy.enter().await;
                                     proxy_job(id, body, backend, job_client, tx).await;
                                 });
                                 jobs.insert(job_id, handle);

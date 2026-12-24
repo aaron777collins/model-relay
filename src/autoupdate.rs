@@ -14,7 +14,9 @@
 //! 4. runs the staged file with `--version` and checks that it starts and
 //!    reports the advertised version; a build that cannot run on this
 //!    machine is deleted and the running binary is kept;
-//! 5. re-checks the idle gate (a job may have arrived during the download);
+//! 5. re-checks the idle gate (a job may have arrived during the download)
+//!    and, in the same atomic step, holds off new jobs until the restart
+//!    (a job that arrives then waits, and runs if the restart fails);
 //! 6. atomically swaps: current binary -> `<exe>.prev` (rollback copy),
 //!    staged file -> `<exe>`, and writes `<exe>.unconfirmed`;
 //! 7. re-executes itself with the original argv, and rolls the swap back if
@@ -493,22 +495,64 @@ pub fn restart_self(exe: &Path, args: &[OsString]) -> std::io::Error {
     }
 }
 
-/// Shared live state observed by the update loop: jobs in flight.
+/// Shared live state observed by the update loop: jobs in flight, plus a
+/// flag the updater sets while it installs a build. Both live in one atomic
+/// so that "the worker is idle" and "the update has started" are a single
+/// step: a job can never start between the idle check and the exec.
 #[derive(Default)]
 pub struct BusyCounter(AtomicUsize);
+
+/// High bit of [`BusyCounter`]: set while an update is being installed.
+const UPDATING: usize = 1 << (usize::BITS - 1);
 
 impl BusyCounter {
     pub fn new() -> Arc<Self> {
         Arc::new(Self(AtomicUsize::new(0)))
     }
 
+    /// Jobs in flight.
     pub fn load(&self) -> usize {
-        self.0.load(AtomicOrdering::Relaxed)
+        self.0.load(AtomicOrdering::Acquire) & !UPDATING
     }
 
-    pub fn guard(self: &Arc<Self>) -> BusyGuard {
-        self.0.fetch_add(1, AtomicOrdering::Relaxed);
-        BusyGuard(self.clone())
+    /// Counts a job as started, unless an update is being installed.
+    pub fn try_guard(self: &Arc<Self>) -> Option<BusyGuard> {
+        let mut state = self.0.load(AtomicOrdering::Acquire);
+        loop {
+            if state & UPDATING != 0 {
+                return None;
+            }
+            match self.0.compare_exchange_weak(
+                state, state + 1, AtomicOrdering::AcqRel, AtomicOrdering::Acquire)
+            {
+                Ok(_) => return Some(BusyGuard(self.clone())),
+                Err(now) => state = now,
+            }
+        }
+    }
+
+    /// Counts a job as started, waiting while an update is being installed.
+    /// The install takes a few file renames and then replaces the process,
+    /// so the wait is short; if the restart fails the job then runs.
+    pub async fn enter(self: &Arc<Self>) -> BusyGuard {
+        loop {
+            if let Some(guard) = self.try_guard() {
+                return guard;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    }
+
+    /// Claims the worker for an update. Succeeds only when no job is in
+    /// flight, and holds off new jobs until the claim is dropped. Returns
+    /// the number of busy jobs when it refuses.
+    pub fn try_begin_update(self: &Arc<Self>) -> Result<UpdateClaim, usize> {
+        match self.0.compare_exchange(
+            0, UPDATING, AtomicOrdering::AcqRel, AtomicOrdering::Acquire)
+        {
+            Ok(_) => Ok(UpdateClaim(self.clone())),
+            Err(state) => Err(state & !UPDATING),
+        }
     }
 }
 
@@ -517,8 +561,28 @@ pub struct BusyGuard(Arc<BusyCounter>);
 
 impl Drop for BusyGuard {
     fn drop(&mut self) {
-        self.0.0.fetch_sub(1, AtomicOrdering::Relaxed);
+        self.0.0.fetch_sub(1, AtomicOrdering::AcqRel);
     }
+}
+
+/// Holds off new jobs while an update installs. Dropped when the restart
+/// failed, so the worker takes jobs again.
+pub struct UpdateClaim(Arc<BusyCounter>);
+
+impl Drop for UpdateClaim {
+    fn drop(&mut self) {
+        self.0.0.fetch_and(!UPDATING, AtomicOrdering::AcqRel);
+    }
+}
+
+/// Runs `install` only when the worker is idle, with new jobs held off for
+/// as long as it runs. `install` swaps in the new build and restarts into
+/// it, so it only returns when the restart failed; its error is passed
+/// back. Returns the number of busy jobs when the worker is not idle.
+pub fn install_when_idle(busy: &Arc<BusyCounter>,
+                         install: impl FnOnce() -> String) -> Result<String, usize> {
+    let _claim = busy.try_begin_update()?;
+    Ok(install())
 }
 
 /// Everything the update loop needs. Cloned per worker process.
@@ -623,31 +687,34 @@ pub async fn check_once(client: &reqwest::Client, cfg: &UpdateConfig,
         .map_err(|err| format!("downloaded build does not run here, keeping the current binary: {err}"))?;
     tracing::info!("release check: {} answers --version", staged.display());
 
-    // A job may have arrived while we were downloading: never swap under it.
-    if let Err(busy_jobs) = idle_gate(busy.load()) {
-        tracing::info!(
-            "release check: update {} verified but {busy_jobs} job(s) started in flight; deferring swap",
-            target.version
-        );
-        return Ok(CheckOutcome::Deferred { available: target.version, busy_jobs });
-    }
-
-    #[cfg(unix)]
-    {
+    // A job may have arrived while we were downloading: never swap under
+    // it, and hold off new jobs until the restart has happened.
+    let install = || {
         tracing::info!("release check: updating {} -> {}", cfg.current_version, target.version);
-        Err(swap_and_restart(&cfg.exe, &staged, |exe| restart_self(exe, &cfg.args)))
-    }
-    #[cfg(windows)]
-    {
-        // A running .exe cannot be renamed or overwritten on Windows: launch
-        // the staged copy with the same argv and exit; the new process
-        // promotes itself to the canonical path at startup.
-        tracing::info!(
-            "release check: update {} verified; spawning staged copy and exiting (Windows cannot replace a running exe)",
-            target.version
-        );
-        let err = restart_self(&staged, &cfg.args);
-        Err(format!("spawn of staged binary failed: {err}; keeping the current version"))
+        #[cfg(unix)]
+        {
+            swap_and_restart(&cfg.exe, &staged, |exe| restart_self(exe, &cfg.args))
+        }
+        #[cfg(windows)]
+        {
+            // A running .exe cannot be renamed or overwritten on Windows:
+            // launch the staged copy with the same argv and exit; the new
+            // process promotes itself to the canonical path at startup.
+            tracing::info!("release check: spawning the staged copy and exiting \
+                            (Windows cannot replace a running exe)");
+            let err = restart_self(&staged, &cfg.args);
+            format!("spawn of staged binary failed: {err}; keeping the current version")
+        }
+    };
+    match install_when_idle(busy, install) {
+        Ok(err) => Err(err),
+        Err(busy_jobs) => {
+            tracing::info!(
+                "release check: update {} verified but {busy_jobs} job(s) started in flight; deferring swap",
+                target.version
+            );
+            Ok(CheckOutcome::Deferred { available: target.version, busy_jobs })
+        }
     }
 }
 
@@ -749,13 +816,59 @@ mod tests {
         let counter = BusyCounter::new();
         assert_eq!(counter.load(), 0);
         {
-            let _a = counter.guard();
-            let _b = counter.guard();
+            let _a = counter.try_guard().unwrap();
+            let _b = counter.try_guard().unwrap();
             assert_eq!(counter.load(), 2);
             assert!(idle_gate(counter.load()).is_err());
         }
         assert_eq!(counter.load(), 0);
         assert!(idle_gate(counter.load()).is_ok());
+    }
+
+    /// W13: the idle check and the swap were separate steps, so a job could
+    /// start between them and be killed by the exec. The install now claims
+    /// the idle worker, and no job can start until the claim ends.
+    #[test]
+    fn no_job_can_start_while_the_update_installs() {
+        let busy = BusyCounter::new();
+        let mut job_started_during_install = None;
+        let outcome = install_when_idle(&busy, || {
+            job_started_during_install = Some(busy.try_guard().is_some());
+            "exec failed".to_string()
+        });
+        assert_eq!(outcome, Ok("exec failed".to_string()));
+        assert_eq!(job_started_during_install, Some(false));
+        assert!(busy.try_guard().is_some(), "jobs run again after a failed restart");
+    }
+
+    #[test]
+    fn the_install_is_deferred_while_a_job_runs() {
+        let busy = BusyCounter::new();
+        let _job = busy.try_guard().unwrap();
+        let mut installed = false;
+        assert_eq!(install_when_idle(&busy, || { installed = true; String::new() }), Err(1));
+        assert!(!installed);
+    }
+
+    /// W13: a job that arrives during the install waits instead of failing.
+    /// If the restart fails the update is abandoned and the job starts.
+    #[tokio::test]
+    async fn a_job_held_by_the_install_starts_once_the_update_is_abandoned() {
+        let busy = BusyCounter::new();
+        let claim = busy.try_begin_update().unwrap();
+        let job = tokio::spawn({
+            let busy = busy.clone();
+            async move { busy.enter().await }
+        });
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        assert!(!job.is_finished(), "the job waits while the update installs");
+        assert_eq!(busy.load(), 0);
+        drop(claim);
+        let guard = tokio::time::timeout(Duration::from_secs(2), job).await.unwrap().unwrap();
+        assert_eq!(busy.load(), 1);
+        drop(guard);
+        assert_eq!(busy.load(), 0);
+        assert!(busy.try_begin_update().is_ok());
     }
 
     #[test]
