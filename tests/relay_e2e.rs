@@ -3380,3 +3380,275 @@ async fn failover_attributes_the_replacement_worker() {
     w2.abort();
     let _ = std::fs::remove_file(&server.path);
 }
+
+/// How `cancel_counting_worker` treats a real chat job.
+#[derive(Clone, Copy)]
+enum JobMode {
+    /// Send nothing: the backend is still prefilling.
+    Hold,
+    /// Send streaming Headers and one content chunk, then nothing more:
+    /// the backend is mid-generation.
+    StreamThenHold,
+}
+
+/// Fake worker that never finishes a real chat job (see `JobMode`) and
+/// counts every Cancel it receives, acknowledging each with Cancelled.
+/// Benchmarks and vision probes are answered at once, so they settle.
+#[allow(clippy::too_many_arguments)]
+async fn cancel_counting_worker(url: String, bearer: String, owner: String, name: String,
+                                slots: u32, model: String, mode: JobMode,
+                                cancels: Arc<std::sync::atomic::AtomicUsize>,
+                                ready: mpsc::Sender<()>) {
+    let mut request = url.into_client_request().unwrap();
+    request.headers_mut().insert("Authorization",
+        HeaderValue::from_str(&format!("Bearer {bearer}")).unwrap());
+    let Ok((mut ws, _response)) = connect_async(request).await else { return };
+    let register = WorkerFrame::Register {
+        protocol: PROTOCOL, owner, name, slots, models: vec![model],
+        contexts: HashMap::new(), vision: HashMap::new(),
+        version: Some("0.8.3-test".to_string()),
+    };
+    if ws.send(Message::text(serde_json::to_string(&register).unwrap())).await.is_err() {
+        return;
+    }
+    loop {
+        match ws.next().await {
+            Some(Ok(Message::Text(text))) => {
+                if let Ok(ServerFrame::Registered { .. }) = serde_json::from_str::<ServerFrame>(&text) {
+                    break;
+                }
+            }
+            Some(Ok(Message::Close(_))) | None => return,
+            _ => {}
+        }
+    }
+    let _ = ready.send(()).await;
+    loop {
+        match ws.next().await {
+            Some(Ok(Message::Text(text))) => {
+                let Ok(frame) = serde_json::from_str::<ServerFrame>(&text) else { continue };
+                let frames: Vec<WorkerFrame> = match frame {
+                    ServerFrame::Job { id, body } => {
+                        let max_tokens = body.get("max_tokens").and_then(Value::as_u64);
+                        if max_tokens == Some(8) {
+                            let probe = serde_json::json!({ "error": {
+                                "message": "model does not support image inputs",
+                                "type": "invalid_request_error" } });
+                            vec![
+                                WorkerFrame::Headers { id: id.clone(), status: 400,
+                                    content_type: "application/json".to_string() },
+                                WorkerFrame::Chunk { id: id.clone(),
+                                    data: STANDARD.encode(probe.to_string().as_bytes()) },
+                                WorkerFrame::End { id },
+                            ]
+                        } else if max_tokens == Some(BENCHMARK_TOKENS as u64) {
+                            completion_frames(&id, "ok")
+                        } else {
+                            match mode {
+                                JobMode::Hold => Vec::new(),
+                                JobMode::StreamThenHold => vec![
+                                    WorkerFrame::Headers { id: id.clone(), status: 200,
+                                        content_type: "text/event-stream".to_string() },
+                                    WorkerFrame::Chunk { id, data: STANDARD.encode(
+                                        b"data: {\"choices\":[{\"delta\":{\"content\":\"hi\"}}]}\n\n") },
+                                ],
+                            }
+                        }
+                    }
+                    ServerFrame::Cancel { id } => {
+                        cancels.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                        vec![WorkerFrame::Cancelled { id }]
+                    }
+                    _ => Vec::new(),
+                };
+                for frame in frames {
+                    if ws.send(Message::text(serde_json::to_string(&frame).unwrap()))
+                        .await.is_err() { return; }
+                }
+            }
+            Some(Ok(Message::Ping(payload))) => {
+                if ws.send(Message::Pong(payload)).await.is_err() { return; }
+            }
+            Some(Ok(Message::Close(_))) | None | Some(Err(_)) => return,
+            Some(Ok(_)) => {}
+        }
+    }
+}
+
+/// Wait until `name` reports busy 0 and `cancels` reached `expected`, then
+/// return (cancels, busy). Gives up after about 3 seconds.
+async fn wait_for_cancel(server: &Server, name: &str,
+                         cancels: &std::sync::atomic::AtomicUsize, expected: usize)
+    -> (usize, u64) {
+    let mut seen = (0, u64::MAX);
+    for _ in 0..60 {
+        seen = (cancels.load(std::sync::atomic::Ordering::SeqCst),
+                worker_status(server, name)["busy"].as_u64().unwrap_or(u64::MAX));
+        if seen == (expected, 0) { break; }
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+    }
+    seen
+}
+
+/// HF-4 (a): a client that gives up while the worker is still prefilling
+/// (nothing sent back yet) cancels the job, so the worker does not keep
+/// generating an answer nobody will read. A client leaving is not the
+/// worker's fault: no strike.
+#[tokio::test]
+async fn client_disconnect_during_prefill_cancels_the_job() {
+    let server = start_server("disconnect-prefill", &[("alice", "alice-password-1")]).await;
+    server.ledger.credit_owner_for_test("alice", 100_000.0);
+    let key = owner_api_key(server.port, "alice", "alice-password-1").await;
+    let cancels = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let (h_tx, mut h_rx) = mpsc::channel::<()>(1);
+    let w1 = tokio::spawn(cancel_counting_worker(
+        format!("ws://127.0.0.1:{}/worker", server.port), key.clone(),
+        "alice".to_string(), "w1-prefill".to_string(), 1, "hold-model".to_string(),
+        JobMode::Hold, cancels.clone(), h_tx));
+    h_rx.recv().await.unwrap();
+    wait_for_free_workers(&server, 1).await;
+
+    let result = reqwest::Client::new()
+        .post(format!("http://127.0.0.1:{}/v1/chat/completions", server.port))
+        .bearer_auth(&key)
+        .timeout(std::time::Duration::from_millis(500))
+        .json(&serde_json::json!({
+            "model": "hold-model",
+            "messages": [{ "role": "user", "content": "hold" }],
+        }))
+        .send().await;
+    assert!(result.is_err(), "the worker never answers, so the client times out");
+
+    let (sent, busy) = wait_for_cancel(&server, "w1-prefill", &cancels, 1).await;
+    assert_eq!(sent, 1, "the worker is told to stop");
+    assert_eq!(busy, 0, "the slot is free again");
+    assert_eq!(worker_status(&server, "w1-prefill")["failures"], 0,
+        "a client leaving does not strike the worker");
+
+    w1.abort();
+    let _ = std::fs::remove_file(&server.path);
+}
+
+/// Start a streaming chat request, read its first chunk, then drop the
+/// connection mid-stream.
+async fn read_one_chunk_then_disconnect(port: u16, bearer: &str, model: &str) {
+    let response = reqwest::Client::new()
+        .post(format!("http://127.0.0.1:{port}/v1/chat/completions"))
+        .bearer_auth(bearer)
+        .json(&serde_json::json!({
+            "model": model,
+            "messages": [{ "role": "user", "content": "stream please" }],
+            "stream": true,
+        }))
+        .send().await.unwrap();
+    assert_eq!(response.status(), 200);
+    let mut body = response.bytes_stream();
+    let first = tokio::time::timeout(std::time::Duration::from_secs(5), body.next()).await
+        .expect("the first chunk arrives").expect("the stream is open").unwrap();
+    assert!(!first.is_empty());
+    drop(body);
+}
+
+/// HF-4 (b), control: with no failover, a client that drops the stream
+/// mid-answer cancels the job on the worker.
+#[tokio::test]
+async fn midstream_disconnect_cancels_the_job() {
+    let server = start_server("disconnect-midstream", &[("alice", "alice-password-1")]).await;
+    server.ledger.credit_owner_for_test("alice", 100_000.0);
+    let key = owner_api_key(server.port, "alice", "alice-password-1").await;
+    let cancels = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let (h_tx, mut h_rx) = mpsc::channel::<()>(1);
+    let w1 = tokio::spawn(cancel_counting_worker(
+        format!("ws://127.0.0.1:{}/worker", server.port), key.clone(),
+        "alice".to_string(), "w1-stream".to_string(), 2, "stream-model".to_string(),
+        JobMode::StreamThenHold, cancels.clone(), h_tx));
+    h_rx.recv().await.unwrap();
+    wait_for_free_workers(&server, 1).await;
+
+    read_one_chunk_then_disconnect(server.port, &key, "stream-model").await;
+
+    let (sent, busy) = wait_for_cancel(&server, "w1-stream", &cancels, 1).await;
+    assert_eq!(sent, 1, "the worker is told to stop exactly once");
+    assert_eq!(busy, 0, "the slot is free again");
+
+    w1.abort();
+    let _ = std::fs::remove_file(&server.path);
+}
+
+/// HF-4 (b): after a failover, a client that drops the stream mid-answer
+/// cancels the job on the REPLACEMENT worker, not just the one that failed.
+#[tokio::test]
+async fn midstream_disconnect_after_failover_cancels_the_replacement() {
+    let server = start_server("disconnect-failover", &[("alice", "alice-password-1")]).await;
+    server.ledger.credit_owner_for_test("alice", 100_000.0);
+    let key = owner_api_key(server.port, "alice", "alice-password-1").await;
+    let cancels = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let (s_tx, mut s_rx) = mpsc::channel::<()>(1);
+    let (h_tx, mut h_rx) = mpsc::channel::<()>(1);
+    // "w1-stall" sorts first: the request lands there, fails, moves to w2.
+    let w1 = tokio::spawn(stalling_worker(
+        format!("ws://127.0.0.1:{}/worker", server.port), key.clone(),
+        "alice".to_string(), "w1-stall".to_string(), "stream-model".to_string(),
+        false, s_tx));
+    let w2 = tokio::spawn(cancel_counting_worker(
+        format!("ws://127.0.0.1:{}/worker", server.port), key.clone(),
+        "alice".to_string(), "w2-stream".to_string(), 2, "stream-model".to_string(),
+        JobMode::StreamThenHold, cancels.clone(), h_tx));
+    s_rx.recv().await.unwrap();
+    h_rx.recv().await.unwrap();
+    wait_for_free_workers(&server, 2).await;
+
+    read_one_chunk_then_disconnect(server.port, &key, "stream-model").await;
+
+    let (sent, busy) = wait_for_cancel(&server, "w2-stream", &cancels, 1).await;
+    assert_eq!(sent, 1, "the replacement worker is told to stop exactly once");
+    assert_eq!(busy, 0, "the replacement's slot is free again");
+
+    w1.abort();
+    w2.abort();
+    let _ = std::fs::remove_file(&server.path);
+}
+
+/// HF-4 (a) after a failover: the first worker fails, the replacement is
+/// still prefilling when the client gives up. The replacement is told to
+/// stop, so it does not generate an answer nobody will read.
+#[tokio::test]
+async fn client_disconnect_during_prefill_after_failover_cancels_the_replacement() {
+    let server = start_server("disconnect-failover-prefill", &[("alice", "alice-password-1")]).await;
+    server.ledger.credit_owner_for_test("alice", 100_000.0);
+    let key = owner_api_key(server.port, "alice", "alice-password-1").await;
+    let cancels = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let (s_tx, mut s_rx) = mpsc::channel::<()>(1);
+    let (h_tx, mut h_rx) = mpsc::channel::<()>(1);
+    // "w1-stall" sorts first: the request lands there, fails, moves to w2.
+    let w1 = tokio::spawn(stalling_worker(
+        format!("ws://127.0.0.1:{}/worker", server.port), key.clone(),
+        "alice".to_string(), "w1-stall".to_string(), "hold-model".to_string(),
+        false, s_tx));
+    let w2 = tokio::spawn(cancel_counting_worker(
+        format!("ws://127.0.0.1:{}/worker", server.port), key.clone(),
+        "alice".to_string(), "w2-prefill".to_string(), 1, "hold-model".to_string(),
+        JobMode::Hold, cancels.clone(), h_tx));
+    s_rx.recv().await.unwrap();
+    h_rx.recv().await.unwrap();
+    wait_for_free_workers(&server, 2).await;
+
+    let result = reqwest::Client::new()
+        .post(format!("http://127.0.0.1:{}/v1/chat/completions", server.port))
+        .bearer_auth(&key)
+        .timeout(std::time::Duration::from_millis(500))
+        .json(&serde_json::json!({
+            "model": "hold-model",
+            "messages": [{ "role": "user", "content": "hold" }],
+        }))
+        .send().await;
+    assert!(result.is_err(), "the replacement never answers, so the client times out");
+
+    let (sent, busy) = wait_for_cancel(&server, "w2-prefill", &cancels, 1).await;
+    assert_eq!(sent, 1, "the replacement worker is told to stop exactly once");
+    assert_eq!(busy, 0, "the replacement's slot is free again");
+
+    w1.abort();
+    w2.abort();
+    let _ = std::fs::remove_file(&server.path);
+}

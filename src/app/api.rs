@@ -18,25 +18,34 @@ use crate::protocol::{
 };
 use crate::scheduling::{Activity, Downstream, JobKind, Lease, RelayCore, Session};
 
-pub struct LeaseGuard {
-    core: Option<Arc<RelayCore>>,
-    lease: Option<Arc<Lease>>,
+/// Cancels a chat request's job on the worker if the client goes away.
+///
+/// Created as soon as the job is dispatched and kept until the answer ends,
+/// so it covers the whole request: the prefill window (Headers are held
+/// until the first content byte, so nothing reaches the client yet), the
+/// streamed body, and any failover in between. It holds the session rather
+/// than one lease, so on drop it cancels whichever attempt is live, not a
+/// lease that a failover already gave up.
+struct SessionGuard {
+    core: Arc<RelayCore>,
+    session: Option<Arc<Session>>,
 }
 
-impl LeaseGuard {
-    fn new(core: Arc<RelayCore>, lease: Arc<Lease>) -> Self {
-        Self { core: Some(core), lease: Some(lease) }
+impl SessionGuard {
+    fn new(core: Arc<RelayCore>, session: Arc<Session>) -> Self {
+        Self { core, session: Some(session) }
     }
+
+    /// The answer is over (finished or failed): nothing to cancel.
     fn release(mut self) {
-        self.core = None;
-        self.lease = None;
+        self.session = None;
     }
 }
 
-impl Drop for LeaseGuard {
+impl Drop for SessionGuard {
     fn drop(&mut self) {
-        if let (Some(core), Some(lease)) = (self.core.take(), self.lease.take()) {
-            core.abandon(&lease);
+        if let Some(session) = self.session.take() {
+            self.core.client_gone(&session);
         }
     }
 }
@@ -126,7 +135,7 @@ fn with_worker(mut response: Response, lease: &Lease) -> Response {
     response
 }
 
-fn downstream_stream(rx: mpsc::Receiver<Downstream>, guard: LeaseGuard)
+fn downstream_stream(rx: mpsc::Receiver<Downstream>, guard: SessionGuard)
     -> impl Stream<Item = Result<axum::body::Bytes, Infallible>> {
     use axum::body::Bytes;
     futures::stream::unfold((rx, Some(guard)), |(mut rx, guard)| async move {
@@ -135,13 +144,12 @@ fn downstream_stream(rx: mpsc::Receiver<Downstream>, guard: LeaseGuard)
                 Some(Downstream::Chunk(chunk)) => {
                     return Some((Ok(Bytes::from(chunk)), (rx, guard)));
                 }
-                Some(Downstream::End) => {
+                Some(Downstream::End) | Some(Downstream::Failed(_)) => {
                     if let Some(guard) = guard {
                         guard.release();
                     }
                     return None;
                 }
-                Some(Downstream::Failed(_)) => return None,
                 Some(Downstream::Moved(_)) | Some(Downstream::Headers { .. }) => continue,
                 None => return None,
             }
@@ -368,16 +376,19 @@ pub async fn chat_completions(State(state): State<AppState>, request: Request) -
         record(&state, &session, &lease.worker, started, err.status, Some(&lease));
         return with_worker(error_response(err), &lease);
     }
-    decision_response(&state, &session, lease, rx, started).await
+    let guard = SessionGuard::new(state.core.clone(), session.clone());
+    decision_response(&state, &session, lease, rx, guard, started).await
 }
 
 /// Wait for the worker's answer and turn it into the HTTP response. `lease`
 /// is the current attempt: a failover hands over the replacement lease
 /// (`Downstream::Moved`), and everything after that (the activity entry,
 /// its stats, the worker headers, cancelling on client disconnect) belongs
-/// to the replacement.
+/// to the replacement. `guard` cancels the live job if the client goes
+/// away, from here until the answer ends.
 async fn decision_response(state: &AppState, session: &Session, mut lease: Arc<Lease>,
-                           mut rx: mpsc::Receiver<Downstream>, started: Instant) -> Response {
+                           mut rx: mpsc::Receiver<Downstream>, guard: SessionGuard,
+                           started: Instant) -> Response {
     let (status, content_type) = loop {
         let err = match tokio::time::timeout(crate::scheduling::JOB, rx.recv()).await {
             Ok(Some(Downstream::Headers { status, content_type })) => break (status, content_type),
@@ -385,7 +396,10 @@ async fn decision_response(state: &AppState, session: &Session, mut lease: Arc<L
                 lease = next;
                 continue;
             }
-            Ok(Some(Downstream::Failed(err))) => err,
+            Ok(Some(Downstream::Failed(err))) => {
+                guard.release();
+                err
+            }
             Ok(Some(Downstream::Chunk(_))) | Ok(Some(Downstream::End)) => state.core.backend_failed(),
             Ok(None) | Err(_) => RelayError::new(504, "timeout", "The worker did not respond in time."),
         };
@@ -393,7 +407,7 @@ async fn decision_response(state: &AppState, session: &Session, mut lease: Arc<L
         return with_worker(error_response(err), &lease);
     };
     record(state, session, &lease.worker, started, status, Some(&lease));
-    let stream = downstream_stream(rx, LeaseGuard::new(state.core.clone(), lease.clone()));
+    let stream = downstream_stream(rx, guard);
     let status = StatusCode::from_u16(status).unwrap_or(StatusCode::BAD_GATEWAY);
     let content_type = HeaderValue::from_str(&content_type)
         .unwrap_or_else(|_| HeaderValue::from_static("application/octet-stream"));
