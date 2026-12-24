@@ -630,6 +630,19 @@ impl std::fmt::Debug for Lease {
 }
 
 impl Lease {
+    /// Claim this lease as a preemption victim, once: flag it and its
+    /// session preempted (guard §5.2 #3). Victim selection skips flagged
+    /// jobs, so a claim made under the core lock, in the same critical
+    /// section as the selection, stops a second preemptor from picking
+    /// the same victim. False when it was already claimed.
+    fn claim_preempt(&self) -> bool {
+        if self.preempted.swap(true, Ordering::AcqRel) {
+            return false;
+        }
+        self.session.preempted.store(true, Ordering::Relaxed);
+        true
+    }
+
     pub fn new(session: Arc<Session>, worker: String) -> Self {
         Self {
             id: uuid::Uuid::new_v4().to_string(),
@@ -2485,6 +2498,7 @@ impl RelayCore {
                             .collect();
                         if let Some(job) = borrowed.into_iter()
                             .min_by_key(|job| (job.session.caller.is_some(), std::cmp::Reverse(job.started)))
+                            .filter(|job| job.claim_preempt())
                         {
                             found = Some(job);
                             break;
@@ -2512,7 +2526,8 @@ impl RelayCore {
                     match session.caller.as_deref() {
                         Some(caller) if self.earned_credits(caller) > 0.0
                             && self.credit_can_admit(caller, &session) =>
-                            self.bump_candidate(caller, &rest, &core),
+                            self.bump_candidate(caller, &rest, &core)
+                                .filter(|job| job.claim_preempt()),
                         _ => None,
                     }
                 } else {
@@ -2588,9 +2603,10 @@ impl RelayCore {
             match choice {
                 Choice::Lease(job) => return Ok(job),
                 Choice::Preempt(job) => {
-                    // Returns once the slot is free; the victim's reissue
-                    // carries on without us, so re-scan now, inside the hold.
-                    let _reissue = self.kill(&job).await;
+                    // Claimed above, under the lock. Returns once the slot
+                    // is free; the victim's reissue carries on without us,
+                    // so re-scan now, inside the hold.
+                    let _reissue = self.recall_claimed(&job).await;
                 }
                 Choice::Bump(job) => {
                     self.bump(&job).await;
@@ -3037,13 +3053,11 @@ impl RelayCore {
     }
 
     /// Cancel an in-flight lease on its worker and wait for the slot to be
-    /// released. Marks the lease AND its session preempted (guard §5.2 #3 —
-    /// a job preempted once is never preempted again, even when reissued).
-    /// Returns false when the worker failed to acknowledge the cancel in
-    /// time and had to be closed (its leases are failed by close_worker).
+    /// released. The caller has claimed the lease ([`Lease::claim_preempt`]),
+    /// so only one preemptor ever gets here per victim. Returns false when
+    /// the worker failed to acknowledge the cancel in time and had to be
+    /// closed (its leases are failed by close_worker).
     async fn cancel_for_preempt(self: &Arc<Self>, lease: &Arc<Lease>) -> bool {
-        lease.preempted.store(true, Ordering::Relaxed);
-        lease.session.preempted.store(true, Ordering::Relaxed);
         lease.abandoned.store(true, Ordering::Relaxed);
         // Comms outcome: this attempt died because it was preempted.
         self.set_outcome(lease, "preempted");
@@ -3080,7 +3094,17 @@ impl RelayCore {
     /// own task (returned, for tests that want to wait on it), so the
     /// preemptor takes the freed slot straight away instead of waiting up
     /// to REISSUE_WAIT, past its slot-hold, for the victim to find a home.
+    /// A lease another preemption already claimed is left alone (None).
     pub async fn kill(self: &Arc<Self>, lease: &Arc<Lease>) -> Option<tokio::task::JoinHandle<()>> {
+        if !lease.claim_preempt() {
+            return None;
+        }
+        self.recall_claimed(lease).await
+    }
+
+    /// [`RelayCore::kill`] for a victim the caller has already claimed.
+    async fn recall_claimed(self: &Arc<Self>, lease: &Arc<Lease>)
+        -> Option<tokio::task::JoinHandle<()>> {
         let session = lease.session.clone();
         let clean = !session.response_started.load(Ordering::Relaxed);
         if !self.cancel_for_preempt(lease).await {
@@ -3114,6 +3138,7 @@ impl RelayCore {
     /// anywhere (that is the bump trigger), so the bumped caller receives a
     /// retryable 503 "preempted" (same error shape as owner recall) and the
     /// freed slot is granted to the arriving credit request on the next pass.
+    /// The caller has claimed the victim under the core lock.
     async fn bump(self: &Arc<Self>, lease: &Arc<Lease>) {
         let session = lease.session.clone();
         if !self.cancel_for_preempt(lease).await {
@@ -6756,6 +6781,58 @@ mod client_gone_tests {
             "the replacement worker is told to stop");
         assert_eq!(other.failures.load(Ordering::Relaxed), 0,
             "a client leaving is not the worker's fault");
+    }
+
+    /// Two owner recalls of the same borrowed job, at once, cancel and
+    /// reissue it once. Before, the victim was only flagged after the core
+    /// lock was released, so two preemptors could both pick it: two
+    /// Cancels, and the one request reissued onto two workers.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn two_recalls_of_one_job_cancel_and_reissue_it_once() {
+        let core = fixture("double-recall");
+        let (bob_tx, mut bob_cmd) = mpsc::unbounded_channel();
+        let bob = core.attach(WorkerState::new(
+            "bob-w".to_string(), "bob".to_string(), 1,
+            vec!["m".to_string()], HashMap::new(), HashMap::new(), bob_tx)).unwrap();
+        // Room for two reissues, so a double reissue would show.
+        let (other_tx, _other_cmd) = mpsc::unbounded_channel();
+        let other = core.attach(WorkerState::new(
+            "other-w".to_string(), "alice".to_string(), 2,
+            vec!["m".to_string()], HashMap::new(), HashMap::new(), other_tx)).unwrap();
+        let (session, mut rx) = chat_session(false);
+        let borrowed = lease_on(&core, &bob, session.clone());
+        let cancels_seen = Arc::new(AtomicUsize::new(0));
+        let acker = {
+            let core = core.clone();
+            let bob_id = bob.id.clone();
+            let cancels_seen = cancels_seen.clone();
+            tokio::spawn(async move {
+                while let Some(frame) = bob_cmd.recv().await {
+                    if let ServerFrame::Cancel { id } = frame {
+                        cancels_seen.fetch_add(1, Ordering::Relaxed);
+                        core.route(&bob_id, WorkerFrame::Cancelled { id }).await;
+                    }
+                }
+            })
+        };
+        let recall = |core: Arc<RelayCore>, lease: Arc<Lease>| tokio::spawn(async move {
+            if let Some(reissue) = core.kill(&lease).await {
+                reissue.await.expect("reissue task");
+            }
+        });
+        let (first, second) = tokio::join!(
+            recall(core.clone(), borrowed.clone()),
+            recall(core.clone(), borrowed.clone()));
+        first.expect("first recall");
+        second.expect("second recall");
+        acker.abort();
+        assert_eq!(cancels_seen.load(Ordering::Relaxed), 1, "the victim is cancelled once");
+        let moved = std::iter::from_fn(|| rx.try_recv().ok())
+            .filter(|item| matches!(item, Downstream::Moved(_)))
+            .count();
+        assert_eq!(moved, 1, "the caller is moved once");
+        assert_eq!(core.lock().counters.reissued, 1, "the request is reissued once");
+        assert_eq!(other.busy(), 1, "the request runs on one worker, not two");
     }
 }
 
