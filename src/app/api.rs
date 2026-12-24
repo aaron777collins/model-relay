@@ -458,11 +458,17 @@ async fn decision_response(state: &AppState, session: &Session, mut lease: Arc<L
     let status = StatusCode::from_u16(status).unwrap_or(StatusCode::BAD_GATEWAY);
     let content_type = HeaderValue::from_str(&content_type)
         .unwrap_or_else(|_| HeaderValue::from_static("application/octet-stream"));
-    match Response::builder()
+    let mut builder = Response::builder()
         .status(status)
-        .header(axum::http::header::CONTENT_TYPE, content_type)
-        .body(Body::from_stream(stream))
-    {
+        .header(axum::http::header::CONTENT_TYPE, content_type);
+    if sse {
+        // A buffering reverse proxy (nginx and friends) would otherwise hold
+        // the stream until it ends.
+        builder = builder
+            .header(axum::http::header::CACHE_CONTROL, "no-cache")
+            .header("x-accel-buffering", "no");
+    }
+    match builder.body(Body::from_stream(stream)) {
         Ok(response) => with_worker(response, &lease),
         Err(_) => error_response(
             RelayError::new(500, "response_build", "Failed to build the response.")),

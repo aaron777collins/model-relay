@@ -4376,3 +4376,56 @@ async fn real_worker_hides_the_usage_tail_unless_the_client_asked() {
 
     let _ = std::fs::remove_file(&server.path);
 }
+
+/// SSE-12: a buffering reverse proxy (nginx and friends) holds an event
+/// stream until it ends unless the response says not to. A streamed answer
+/// carries Cache-Control: no-cache and X-Accel-Buffering: no; a plain JSON
+/// answer carries neither.
+#[tokio::test]
+async fn event_stream_answers_ask_proxies_not_to_buffer() {
+    let server = start_server("no-buffering", &[("alice", "alice-password-1")]).await;
+    server.ledger.credit_owner_for_test("alice", 100_000.0);
+    let key = owner_api_key(server.port, "alice", "alice-password-1").await;
+    let backend = start_usage_tail_backend().await;
+    let _worker = tokio::process::Command::new(env!("CARGO_BIN_EXE_relay-worker"))
+        .args(["--server", &format!("ws://127.0.0.1:{}/worker", server.port),
+               "--owner", "alice", "--name", "w-buffering",
+               "--backend", &format!("http://127.0.0.1:{backend}/v1"),
+               "--models", "buffer-model", "--context", "buffer-model=8k",
+               "--no-auto-update"])
+        .env("RELAY_OWNER_PASSWORD", &key)
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .kill_on_drop(true)
+        .spawn().unwrap();
+    wait_for_free_workers(&server, 1).await;
+
+    let send = |stream: bool| {
+        let key = key.clone();
+        let port = server.port;
+        async move {
+            reqwest::Client::new()
+                .post(format!("http://127.0.0.1:{port}/v1/chat/completions"))
+                .bearer_auth(&key)
+                .json(&serde_json::json!({
+                    "model": "buffer-model",
+                    "messages": [{ "role": "user", "content": "hello" }],
+                    "stream": stream,
+                }))
+                .send().await.unwrap()
+        }
+    };
+
+    let streamed = send(true).await;
+    assert_eq!(streamed.status(), 200);
+    assert_eq!(header(&streamed, "content-type").as_deref(), Some("text/event-stream"));
+    assert_eq!(header(&streamed, "cache-control").as_deref(), Some("no-cache"));
+    assert_eq!(header(&streamed, "x-accel-buffering").as_deref(), Some("no"));
+
+    let plain = send(false).await;
+    assert_eq!(plain.status(), 200);
+    assert_eq!(header(&plain, "cache-control"), None);
+    assert_eq!(header(&plain, "x-accel-buffering"), None);
+
+    let _ = std::fs::remove_file(&server.path);
+}
