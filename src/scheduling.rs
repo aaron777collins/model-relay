@@ -6374,9 +6374,10 @@ mod stats_features_tests {
         let core = fixture("activity-stats-first");
         let worker = attach_worker(&core, "alice", "w1");
         let (session, _rx) = chat_session(false);
+        let selection = SelectionTiming { select_ms: 3.0, queue_ms: 7.0, cache_ms: Some(1.5) };
         let lease = {
             let mut c = core.lock();
-            core.lease_locked(session, &worker, Allocation::None, None, &mut c, None)
+            core.lease_locked(session, &worker, Allocation::None, None, &mut c, Some(selection))
         };
         // The worker's Stats frame wins the race with the api task: route()
         // stashes the snapshot, then record_stats finds no entry to enrich.
@@ -6398,6 +6399,11 @@ mod stats_features_tests {
         assert_eq!(entry["tokens"], 42, "late link still picks up the stats: {entry}");
         assert!((entry["secs"].as_f64().unwrap() - 2.5).abs() < 1e-9);
         assert!((entry["ttft"].as_f64().unwrap() - 0.5).abs() < 1e-9);
+        // The Find worker and Find cache columns come from the lease's
+        // selection timing and must not stay null either.
+        assert_eq!(entry["queue_ms"].as_f64(), Some(7.0), "{entry}");
+        assert_eq!(entry["select_ms"].as_f64(), Some(3.0), "{entry}");
+        assert_eq!(entry["cache_ms"].as_f64(), Some(1.5), "{entry}");
     }
 
     #[test]
