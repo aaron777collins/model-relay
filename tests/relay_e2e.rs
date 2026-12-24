@@ -2312,20 +2312,22 @@ async fn both_workers_erroring_same_query_fails_and_becomes_critical() {
     r2.recv().await.unwrap();
     wait_for_free_workers(&server, 2).await;
 
-    // Default budget of 2 failovers on 2 workers => 3 attempts, then the
-    // final error stands (502 backend_error).
+    // The default budget allows 2 failovers, but each worker gets the
+    // request at most once (HF-11): w1, then w2, then nobody untried is
+    // left and the final error stands (502 backend_error).
     let (status, body) = chat_status(server.port, &key, "failover-model").await;
     assert_eq!(status, 502, "the caller eventually gets the error, got {status}");
     assert_eq!(body["error"]["code"], "backend_error");
 
     // Every failed attempt is in the comms log, on both workers.
-    let mut entries = Vec::new();
     for _ in 0..100 {
-        entries = server.comms.snapshot(None);
-        if entries.len() >= 3 { break; }
+        if server.comms.snapshot(None).len() >= 2 { break; }
         tokio::time::sleep(std::time::Duration::from_millis(50)).await;
     }
-    assert!(entries.len() >= 3, "all attempts logged: {entries:?}");
+    // Give a stray third attempt time to show up before counting.
+    tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+    let entries = server.comms.snapshot(None);
+    assert_eq!(entries.len(), 2, "one attempt per worker: {entries:?}");
     let names: std::collections::HashSet<String> =
         entries.iter().map(|entry| entry.worker.clone()).collect();
     assert!(names.contains("w1-stall") && names.contains("w2-stall"),
@@ -2346,8 +2348,11 @@ async fn both_workers_erroring_same_query_fails_and_becomes_critical() {
     let workers = server.core.status()["workers"].as_array().unwrap().clone();
     let hang = |name: &str| workers.iter().find(|w| w["name"] == name)
         .map(|w| w["hang_failures"].as_u64().unwrap_or(0)).unwrap_or(u64::MAX);
-    assert_eq!(hang("w1-stall"), 2, "w1 stalled on attempts 1 and 3");
-    assert_eq!(hang("w2-stall"), 1, "w2 stalled on attempt 2");
+    assert_eq!(hang("w1-stall"), 1, "w1 got the request once, not twice");
+    assert_eq!(hang("w2-stall"), 1, "w2 got the request once");
+    let strikes = |name: &str| workers.iter().find(|w| w["name"] == name)
+        .map(|w| w["failures"].as_u64().unwrap_or(0)).unwrap_or(u64::MAX);
+    assert_eq!(strikes("w1-stall"), 1, "one strike on w1 for one client request");
 
     w1.abort();
     w2.abort();

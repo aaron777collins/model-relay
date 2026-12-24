@@ -1,4 +1,4 @@
-use std::collections::{HashMap, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::sync::atomic::{AtomicBool, AtomicU16, AtomicU32, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
@@ -349,6 +349,12 @@ pub struct Session {
     /// bounds how many reissues a single request may burn
     /// (RELAY_FAILOVER_ATTEMPTS, default 2).
     pub attempts: AtomicU32,
+    /// Ids of every worker this session has been leased to. A reissue
+    /// (failover or owner recall) never goes back to one of them, so a
+    /// request with two bad workers does not bounce A, B, A and strike the
+    /// same machine twice. Filled in `lease_locked`; empty on the first
+    /// `reserve`, so first routing is unaffected.
+    pub tried: Mutex<HashSet<String>>,
     /// Stable signature of this query (comms::query_signature over cache
     /// key + model + body), computed once here. Identical retries and
     /// failover reissues of the same query share it, powering cross-worker
@@ -427,6 +433,7 @@ impl Session {
             pinned,
             preempted: AtomicBool::new(false),
             attempts: AtomicU32::new(0),
+            tried: Mutex::new(HashSet::new()),
             sig,
             request_text,
             stats_optin,
@@ -1734,6 +1741,7 @@ impl RelayCore {
             }
         }
         // Set allocation/reservation BEFORE wrapping in Arc (immutable there).
+        session.tried.lock().unwrap_or_else(|e| e.into_inner()).insert(worker.id.clone());
         let mut lease = Lease::new(session.clone(), worker.id.clone());
         lease.allocation = allocation;
         lease.selection = selection;
@@ -2223,7 +2231,10 @@ impl RelayCore {
                 let mut core = self.lock();
                 let now = epoch() as u64;
                 let now_ms = (epoch() * 1000.0) as u64;
-                // Workers that could serve this request, suspended or not.
+                let tried = session.tried.lock().unwrap_or_else(|e| e.into_inner()).clone();
+                // Workers that could serve this request, suspended or not,
+                // leaving out every worker it already ran on (a reissue
+                // tries each machine at most once).
                 let matching: Vec<&Arc<WorkerState>> = core.workers.values()
                     .filter(|w| !w.closing.load(Ordering::Relaxed)
                         && !w.paused.load(Ordering::Relaxed)
@@ -2235,7 +2246,8 @@ impl RelayCore {
                         && (session.min_context == 0
                             || w.contexts.get(&session.model).copied().unwrap_or(0)
                                 >= session.min_context)
-                        && exclude.as_deref().map(|e| e != w.id.as_str()).unwrap_or(true))
+                        && exclude.as_deref().map(|e| e != w.id.as_str()).unwrap_or(true)
+                        && !tried.contains(&w.id))
                     .collect();
                 // Bad workers are out of circulation while suspended. Once
                 // the suspension decays they stay eligible, but rank last
@@ -2643,7 +2655,7 @@ impl RelayCore {
     /// Seamless failover for a chat request whose worker died before any
     /// content byte reached the client. Cancels the failed attempt's slot
     /// and reissues the SAME session on another worker, excluding the one
-    /// that just failed. The still-waiting caller only gets
+    /// that just failed and every worker this session already tried. The still-waiting caller only gets
     /// `Downstream::Moved` with the replacement lease: the api layer keeps
     /// waiting transparently and attributes the response to that worker.
     ///
@@ -6122,6 +6134,36 @@ mod strike_tests {
         let lease = core.reserve(session, false, Duration::from_millis(50), Some(clean.id.clone()))
             .await.unwrap();
         assert_eq!(lease.worker, striked.id, "a striked worker still serves when it is the only one");
+    }
+
+    /// HF-11: a reissue skips every worker this request already tried, not
+    /// only the one that just failed. Before, the second failover (away
+    /// from B) went straight back to A, so one client request struck the
+    /// same bad machine twice.
+    #[tokio::test]
+    async fn a_reissue_skips_every_worker_the_request_already_tried() {
+        let core = fixture("tried-skip");
+        let a = attach_worker(&core, "alice", "a");
+        let b = attach_worker(&core, "alice", "b");
+        let (session, _rx) = chat_session(false);
+        // The first attempt ran on A and the first failover on B.
+        for worker in [&a, &b] {
+            let mut c = core.lock();
+            let lease = core.lease_locked(session.clone(), worker, Allocation::None, None,
+                                          &mut c, None);
+            core.drop_lease(&lease, &mut c);
+        }
+
+        let outcome = core.reserve(session.clone(), false, Duration::from_millis(50),
+                                   Some(b.id.clone())).await;
+        assert!(outcome.is_err(), "A was already tried, so the reissue must not land there: {:?}",
+            outcome.map(|lease| lease.worker_name.clone()));
+
+        // A worker the request has not tried yet still takes it.
+        let c = attach_worker(&core, "alice", "c");
+        let lease = core.reserve(session, false, Duration::from_millis(50), Some(b.id.clone()))
+            .await.unwrap();
+        assert_eq!(lease.worker, c.id);
     }
 
     fn timeout_frame(lease: &Arc<Lease>) -> WorkerFrame {
