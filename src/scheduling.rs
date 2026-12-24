@@ -253,6 +253,28 @@ enum TerminalKind {
     Cancelled,
 }
 
+/// One place in the relay's wait queue, counted in `RelayCore::waiting`.
+/// Dropping it gives the place back, so a queued request that wakes up,
+/// times out, or is dropped because its client disconnected leaves the
+/// queue exactly once.
+struct QueuePlace<'a>(&'a AtomicUsize);
+
+impl<'a> QueuePlace<'a> {
+    /// Take a place, or None when MAX_WAITING requests already wait.
+    fn take(waiting: &'a AtomicUsize) -> Option<Self> {
+        // Count first, then check: a refused place is dropped here, which
+        // takes its count back off.
+        let place = QueuePlace(waiting);
+        (waiting.fetch_add(1, Ordering::Relaxed) < MAX_WAITING).then_some(place)
+    }
+}
+
+impl Drop for QueuePlace<'_> {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::Relaxed);
+    }
+}
+
 enum Choice {
     Lease(Arc<Lease>),
     /// Owner-recall preemption: cancel the victim and reissue its request on
@@ -2227,7 +2249,7 @@ impl RelayCore {
             tokio::pin!(fut);
             fut.as_mut().enable();
             let mut pinned_wait = false;
-            let choice = {
+            let (choice, place) = {
                 let mut core = self.lock();
                 let now = epoch() as u64;
                 let now_ms = (epoch() * 1000.0) as u64;
@@ -2550,16 +2572,20 @@ impl RelayCore {
                     }
                 }
                 // Queue accounting: a Wait choice (no free slot, or capped by
-                // allocation control) bumps the waiting counter, bounded by
-                // MAX_WAITING. The paired decrement happens after the wait
-                // timeout below, so increments and decrements stay matched.
-                if matches!(choice, Choice::Wait)
-                    && self.waiting.fetch_add(1, Ordering::Relaxed) >= MAX_WAITING
-                {
-                    self.waiting.fetch_sub(1, Ordering::Relaxed);
-                    return Err(RelayError::new(503, "queue_full", "The relay request queue is full."));
-                }
-                choice
+                // allocation control) takes a place in the queue, bounded by
+                // MAX_WAITING. The place is given back when it is dropped:
+                // after the wait, on timeout, or when the client goes away
+                // and this future is dropped mid-wait.
+                let place = if matches!(choice, Choice::Wait) {
+                    match QueuePlace::take(&self.waiting) {
+                        Some(place) => Some(place),
+                        None => return Err(RelayError::new(503, "queue_full",
+                                                           "The relay request queue is full.")),
+                    }
+                } else {
+                    None
+                };
+                (choice, place)
             };
             match choice {
                 Choice::Lease(job) => return Ok(job),
@@ -2573,7 +2599,7 @@ impl RelayCore {
                     let wait_started = Instant::now();
                     let outcome = tokio::time::timeout_at(deadline, fut).await;
                     queue_ms += wait_started.elapsed().as_secs_f64() * 1000.0;
-                    self.waiting.fetch_sub(1, Ordering::Relaxed);
+                    drop(place);
                     if outcome.is_err() {
                         return Err(RelayError::new(503, "workers_busy", "All matching worker slots are busy."));
                     }
@@ -6738,5 +6764,98 @@ mod probe_tests {
         assert_eq!(vision(&worker), Some(true));
         core.discover_all_vision(false);
         assert!(next_probe(&mut cmd).await.is_none(), "a known model is left alone");
+    }
+}
+
+#[cfg(test)]
+mod queue_tests {
+    use super::*;
+    use super::stats_features_tests::{attach_worker, chat_session, fixture};
+
+    /// A core whose only worker is already busy, so every new chat
+    /// request has to queue.
+    async fn busy_core(tag: &str) -> (Arc<RelayCore>, Arc<Lease>) {
+        let core = fixture(tag);
+        attach_worker(&core, "alice", "w1");
+        let (session, _rx) = chat_session(false);
+        let busy = core.reserve(session, false, Duration::from_millis(100), None).await.unwrap();
+        (core, busy)
+    }
+
+    /// Queue `n` requests that would wait a long time, and return once
+    /// every one of them is counted as waiting.
+    async fn queue_requests(core: &Arc<RelayCore>, n: usize) -> Vec<tokio::task::JoinHandle<()>> {
+        let target = core.waiting.load(Ordering::Relaxed) + n;
+        let tasks: Vec<_> = (0..n).map(|_| {
+            let core = core.clone();
+            tokio::spawn(async move {
+                let (session, _rx) = chat_session(false);
+                let _ = core.reserve(session, false, Duration::from_secs(60), None).await;
+            })
+        }).collect();
+        for _ in 0..1000 {
+            if core.waiting.load(Ordering::Relaxed) == target { break; }
+            tokio::time::sleep(Duration::from_millis(1)).await;
+        }
+        assert_eq!(core.waiting.load(Ordering::Relaxed), target, "every request is queued");
+        tasks
+    }
+
+    /// Drop queued requests the way a client disconnect drops the handler
+    /// future, and wait for the drops to finish.
+    async fn abort_all(tasks: Vec<tokio::task::JoinHandle<()>>) {
+        for task in &tasks { task.abort(); }
+        for task in tasks {
+            assert!(task.await.unwrap_err().is_cancelled());
+        }
+    }
+
+    #[tokio::test]
+    async fn a_queued_request_dropped_by_its_client_leaves_the_queue() {
+        let (core, _busy) = busy_core("queue-drop").await;
+        abort_all(queue_requests(&core, 5).await).await;
+        assert_eq!(core.waiting.load(Ordering::Relaxed), 0);
+    }
+
+    #[tokio::test]
+    async fn many_dropped_requests_do_not_fill_the_queue() {
+        let (core, _busy) = busy_core("queue-full").await;
+        for _ in 0..3 {
+            abort_all(queue_requests(&core, MAX_WAITING / 2 + 1).await).await;
+        }
+        let (session, _rx) = chat_session(false);
+        let err = core.reserve(session, false, Duration::from_millis(20), None).await.unwrap_err();
+        assert_eq!(err.code, "workers_busy", "a fresh request waits, it is not refused as queue_full");
+        assert_eq!(core.waiting.load(Ordering::Relaxed), 0);
+    }
+
+    #[tokio::test]
+    async fn a_timed_out_request_leaves_the_queue_once() {
+        let (core, _busy) = busy_core("queue-timeout").await;
+        let (session, _rx) = chat_session(false);
+        let err = core.reserve(session, false, Duration::from_millis(20), None).await.unwrap_err();
+        assert_eq!(err.code, "workers_busy");
+        assert_eq!(core.waiting.load(Ordering::Relaxed), 0);
+    }
+
+    #[tokio::test]
+    async fn a_woken_request_leaves_the_queue_once() {
+        let (core, busy) = busy_core("queue-wake").await;
+        let core2 = core.clone();
+        let waiter = tokio::spawn(async move {
+            let (session, _rx) = chat_session(false);
+            core2.reserve(session, false, Duration::from_secs(5), None).await
+        });
+        for _ in 0..1000 {
+            if core.waiting.load(Ordering::Relaxed) == 1 { break; }
+            tokio::time::sleep(Duration::from_millis(1)).await;
+        }
+        assert_eq!(core.waiting.load(Ordering::Relaxed), 1);
+        {
+            let mut c = core.lock();
+            core.drop_lease(&busy, &mut c);
+        }
+        waiter.await.unwrap().expect("the freed slot goes to the waiter");
+        assert_eq!(core.waiting.load(Ordering::Relaxed), 0);
     }
 }
