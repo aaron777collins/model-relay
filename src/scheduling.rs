@@ -6446,6 +6446,60 @@ mod client_gone_tests {
         assert!(dispatched.is_some_and(|at| at > 0.0),
             "the replacement worker is stamped as just dispatched: {dispatched:?}");
     }
+
+    /// Owner recall (kill) reissues a borrowed job on another worker. The
+    /// caller is handed the replacement lease, the replacement is
+    /// dispatched like a first attempt, and a client that then leaves
+    /// cancels the replacement, not only the recalled job.
+    #[tokio::test]
+    async fn a_client_leaving_after_owner_recall_cancels_the_replacement() {
+        let core = fixture("client-gone-recall");
+        let (bob_tx, mut bob_cmd) = mpsc::unbounded_channel();
+        let bob = core.attach(WorkerState::new(
+            "bob-w".to_string(), "bob".to_string(), 1,
+            vec!["m".to_string()], HashMap::new(), HashMap::new(), bob_tx)).unwrap();
+        let (other, mut other_cmd) = worker_with_rx(&core, "other-w");
+        let messages = vec![serde_json::json!({"role": "user", "content": "hello"})];
+        *other.record.lock().unwrap() = Some(WorkerRecord::new(
+            (Some("alice".to_string()), "m".to_string()), messages.clone(), None, 0.0));
+        let (session, mut rx) = Session::with_pin(
+            None, Some("alice".to_string()), None, 0, "fast".to_string(), None, false,
+            "m".to_string(), serde_json::json!({"messages": messages}), JobKind::Chat, false);
+        // alice's borrowed job holds bob's only slot.
+        let borrowed = lease_on(&core, &bob, session.clone());
+        let acker = {
+            let core = core.clone();
+            let bob_id = bob.id.clone();
+            tokio::spawn(async move {
+                while let Some(frame) = bob_cmd.recv().await {
+                    if let ServerFrame::Cancel { id } = frame {
+                        core.route(&bob_id, WorkerFrame::Cancelled { id }).await;
+                    }
+                }
+            })
+        };
+        core.kill(&borrowed).await;
+        acker.abort();
+        let replacement = std::iter::from_fn(|| rx.try_recv().ok())
+            .find_map(|item| match item {
+                Downstream::Moved(next) => Some(next),
+                _ => None,
+            })
+            .expect("the caller is handed the replacement lease");
+        assert_eq!(replacement.worker, other.id, "the job moves off the recalled machine");
+        assert!(std::iter::from_fn(|| other_cmd.try_recv().ok())
+            .any(|frame| matches!(frame, ServerFrame::Job { ref id, .. } if *id == replacement.id)),
+            "the replacement worker is sent the job");
+        assert_eq!(replacement.warm_score.load(Ordering::Relaxed), 1,
+            "the replacement's warm score is measured");
+
+        // The client leaves (the api layer's guard calls client_gone).
+        core.client_gone(&session);
+        assert_eq!(cancels(&mut other_cmd, &replacement), 1,
+            "the replacement worker is told to stop");
+        assert_eq!(other.failures.load(Ordering::Relaxed), 0,
+            "a client leaving is not the worker's fault");
+    }
 }
 
 #[cfg(test)]
