@@ -3163,7 +3163,15 @@ impl RelayCore {
             let held = lease.held_error.lock().unwrap_or_else(|e| e.into_inner());
             is_worker_fault(status, held.as_deref().unwrap_or_default())
         };
-        let succeeded = !abandoned && kind == TerminalKind::End && has_headers && !http_error;
+        // The backend answered for itself: a real response reached the
+        // relay and was not the worker's fault (a genuine client error
+        // counts, the backend handled it correctly). Only this clears
+        // strikes. A Cancelled frame is just the worker acknowledging the
+        // relay's own Cancel (sent after abandon() or the reaper already
+        // struck it), and an End with no Headers carried no response, so
+        // neither is evidence of health.
+        let healthy = !abandoned && kind == TerminalKind::End && has_headers && !worker_fault;
+        let succeeded = healthy && !http_error;
         // Why the attempt failed on the worker's side (an Error frame or a
         // worker-fault HTTP error); None when the worker is not to blame.
         // Feeds the hang tracker and the comms outcome verbatim.
@@ -3178,8 +3186,8 @@ impl RelayCore {
         // protocol level; the worker process is responsive. An explicit
         // worker Error frame (backend failed / stream broke) or a
         // worker-fault HTTP error is a backend failure: count a strike
-        // toward suspension. Success (including a genuine client error,
-        // which the backend handled correctly) clears the strike counter.
+        // toward suspension. A healthy response (see `healthy` above)
+        // clears the strike counter; anything else leaves it alone.
         // EXCEPTION: a "timeout" reason means the job simply exceeded the
         // overall 300s budget while the backend stayed healthy (large fresh
         // prefill — a long query, not a broken machine): no strike. Callers
@@ -3200,7 +3208,7 @@ impl RelayCore {
                         self.note_failure(worker, "worker_error"),
                     TerminalKind::End if worker_fault =>
                         self.note_failure(worker, failure_reason.as_deref().unwrap_or("http_error")),
-                    TerminalKind::End | TerminalKind::Cancelled => {
+                    TerminalKind::End if healthy => {
                         self.note_success(worker);
                         // Owner-affinity window (Feature 1): a healthy
                         // completion by the machine owner refreshes the
@@ -3213,6 +3221,9 @@ impl RelayCore {
                                 (epoch() * 1000.0) as u64, Ordering::Relaxed);
                         }
                     }
+                    // A Cancelled ack, an End without Headers, or an End
+                    // on an abandoned lease: no evidence either way.
+                    TerminalKind::End | TerminalKind::Cancelled => {}
                 }
             }
             worker
@@ -5562,7 +5573,7 @@ mod stats_features_tests {
         p
     }
 
-    fn fixture(tag: &str) -> Arc<RelayCore> {
+    pub(super) fn fixture(tag: &str) -> Arc<RelayCore> {
         Arc::new(RelayCore {
             inner: Mutex::new(Core::default()),
             waiting: AtomicUsize::new(0),
@@ -5580,14 +5591,14 @@ mod stats_features_tests {
         })
     }
 
-    fn attach_worker(core: &Arc<RelayCore>, owner: &str, name: &str) -> Arc<WorkerState> {
+    pub(super) fn attach_worker(core: &Arc<RelayCore>, owner: &str, name: &str) -> Arc<WorkerState> {
         let (tx, _rx) = mpsc::unbounded_channel();
         core.attach(WorkerState::new(
             name.to_string(), owner.to_string(), 1,
             vec!["m".to_string()], HashMap::new(), HashMap::new(), tx)).unwrap()
     }
 
-    fn chat_session(stats_optin: bool) -> (Arc<Session>, mpsc::Receiver<Downstream>) {
+    pub(super) fn chat_session(stats_optin: bool) -> (Arc<Session>, mpsc::Receiver<Downstream>) {
         Session::with_pin(
             None, Some("alice".to_string()), None, 0, "fast".to_string(), None, false,
             "m".to_string(), serde_json::json!({"max_tokens": 100}), JobKind::Chat, stats_optin)
@@ -5933,5 +5944,75 @@ mod http_fault_tests {
         for status in [200, 204, 301] {
             assert!(!is_worker_fault(status, b"out of memory"), "{status} is not an error");
         }
+    }
+}
+
+#[cfg(test)]
+mod strike_tests {
+    use super::*;
+    use super::stats_features_tests::{attach_worker, chat_session, fixture};
+
+    fn lease_for(core: &Arc<RelayCore>, worker: &Arc<WorkerState>) -> Arc<Lease> {
+        let (session, _rx) = chat_session(false);
+        let mut c = core.lock();
+        core.lease_locked(session, worker, Allocation::None, None, &mut c, None)
+    }
+
+    fn strikes(worker: &WorkerState) -> u32 {
+        worker.failures.load(Ordering::Relaxed)
+    }
+
+    fn suspended(worker: &WorkerState) -> bool {
+        worker.suspended_until.load(Ordering::Relaxed) > epoch() as u64
+    }
+
+    /// The worker answers the relay's own Cancel with Cancelled even when its
+    /// backend is wedged. That ack is not evidence of health, so it must not
+    /// wipe the strike abandon() just gave it.
+    #[tokio::test]
+    async fn cancelled_ack_after_abandon_keeps_the_strike() {
+        let core = fixture("strike-cancelled");
+        let worker = attach_worker(&core, "alice", "w1");
+        for round in 1..=BAD_STRIKES {
+            let lease = lease_for(&core, &worker);
+            core.abandon(&lease);
+            assert_eq!(strikes(&worker), round, "abandon with no headers strikes");
+            core.route(&worker.id, WorkerFrame::Cancelled { id: lease.id.clone() }).await;
+            assert_eq!(strikes(&worker), round, "the Cancelled ack must not clear the strike");
+            assert!(!core.lock().jobs.contains_key(&lease.id), "the ack still frees the slot");
+        }
+        assert!(suspended(&worker), "{BAD_STRIKES} silent hangs suspend the worker");
+        assert_eq!(worker.suspensions.load(Ordering::Relaxed), 1);
+    }
+
+    /// An End with no Headers means the worker produced no response at all:
+    /// the caller gets a backend error, and the worker's strikes stay.
+    #[tokio::test]
+    async fn end_without_headers_does_not_clear_strikes() {
+        let core = fixture("strike-end-no-headers");
+        let worker = attach_worker(&core, "alice", "w1");
+        core.note_failure(&worker, "test");
+        let lease = lease_for(&core, &worker);
+        core.route(&worker.id, WorkerFrame::End { id: lease.id.clone() }).await;
+        assert_eq!(strikes(&worker), 1);
+    }
+
+    /// Control: a real response (Headers, then End) clears strikes and the
+    /// suspension ladder.
+    #[tokio::test]
+    async fn end_after_headers_clears_strikes() {
+        let core = fixture("strike-end-ok");
+        let worker = attach_worker(&core, "alice", "w1");
+        for _ in 0..BAD_STRIKES {
+            core.note_failure(&worker, "test");
+        }
+        assert!(suspended(&worker));
+        let lease = lease_for(&core, &worker);
+        core.route(&worker.id, WorkerFrame::Headers {
+            id: lease.id.clone(), status: 200, content_type: "application/json".to_string() }).await;
+        core.route(&worker.id, WorkerFrame::End { id: lease.id.clone() }).await;
+        assert_eq!(strikes(&worker), 0);
+        assert!(!suspended(&worker));
+        assert_eq!(worker.suspensions.load(Ordering::Relaxed), 0);
     }
 }
