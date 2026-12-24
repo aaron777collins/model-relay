@@ -71,12 +71,18 @@ fn downscale_data_url(url: &str) -> Option<String> {
     // Tolerate line-wrapped base64 payloads.
     let cleaned: String = payload.chars().filter(|c| !c.is_whitespace()).collect();
     let bytes = STANDARD.decode(cleaned.as_bytes()).ok()?;
-    let mut reader = ImageReader::new(Cursor::new(&bytes)).with_guessed_format().ok()?;
-    reader.limits(Limits::default());
-    let decoded = reader.decode().ok()?;
-    if decoded.width() <= MAX_IMAGE_EDGE && decoded.height() <= MAX_IMAGE_EDGE {
+    let reader = || ImageReader::new(Cursor::new(&bytes)).with_guessed_format().ok();
+    // Clients re-send every earlier image on each turn, and most are already
+    // small. Read the size from the header alone so those cost no pixel decode.
+    let (width, height) = reader()?.into_dimensions().ok()?;
+    if width <= MAX_IMAGE_EDGE && height <= MAX_IMAGE_EDGE {
         return None;
     }
+    let mut reader = reader()?;
+    reader.limits(Limits::default());
+    #[cfg(test)]
+    tests::PIXEL_DECODES.with(|count| count.set(count.get() + 1));
+    let decoded = reader.decode().ok()?;
     let resized = decoded.resize(MAX_IMAGE_EDGE, MAX_IMAGE_EDGE, FilterType::Lanczos3);
     let rgb = flatten_on_white(&resized);
     let mut out = Vec::new();
@@ -112,6 +118,17 @@ fn flatten_on_white(image: &DynamicImage) -> RgbImage {
 mod tests {
     use super::*;
     use serde_json::json;
+    use std::cell::Cell;
+
+    thread_local! {
+        /// Full pixel decodes done on this thread, so tests can prove that
+        /// small images are judged by their header alone.
+        pub(super) static PIXEL_DECODES: Cell<usize> = const { Cell::new(0) };
+    }
+
+    fn pixel_decodes() -> usize {
+        PIXEL_DECODES.with(Cell::get)
+    }
 
     /// Encode a photographic-like noisy RGB image of the given size as a
     /// base64 PNG data URL (noise keeps PNG from compressing unrealistically).
@@ -169,6 +186,27 @@ mod tests {
         ]});
         assert_eq!(downscale_images(&mut body), 0);
         assert_eq!(body["messages"][0]["content"][0]["image_url"]["url"], small);
+    }
+
+    #[test]
+    fn small_images_are_sized_from_the_header_without_decoding_pixels() {
+        let small = png_data_url(1000, 750);
+        let before = pixel_decodes();
+        assert_eq!(downscale_data_url(&small), None);
+        assert_eq!(pixel_decodes(), before, "a small image must not be decoded");
+
+        // The header alone decides: a small header over corrupt pixel data is
+        // skipped the same way, because the pixels are never read.
+        let payload = STANDARD.decode(small.split_once(',').unwrap().1).unwrap();
+        let mut corrupt = payload[..64].to_vec();
+        corrupt.extend(std::iter::repeat_n(0xAB, 4096));
+        let corrupt_url = format!("data:image/png;base64,{}", STANDARD.encode(&corrupt));
+        assert_eq!(downscale_data_url(&corrupt_url), None);
+        assert_eq!(pixel_decodes(), before);
+
+        // An oversized image still gets its one full decode.
+        assert!(downscale_data_url(&png_data_url(1500, 1000)).is_some());
+        assert_eq!(pixel_decodes(), before + 1);
     }
 
     #[test]
