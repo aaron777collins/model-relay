@@ -6,7 +6,7 @@ use serde_json::Value;
 use futures::{SinkExt, StreamExt};
 use relay::app::{build_router, AppState, Config};
 use relay::owners::Registry;
-use relay::protocol::{BENCHMARK_TOKENS, PROTOCOL, ServerFrame, WorkerFrame};
+use relay::protocol::{BENCHMARK_TOKENS, CHUNK_SIZE, PROTOCOL, ServerFrame, WorkerFrame};
 use relay::scheduling::RelayCore;
 use tokio::net::TcpListener;
 use tokio::sync::mpsc;
@@ -3426,6 +3426,10 @@ enum JobMode {
     /// Send Headers 200 (SSE, or JSON when `sse` is false) and one chunk,
     /// then stop the way `ending` says.
     Partial { sse: bool, ending: Ending },
+    /// Send streaming Headers, then `chunks` chunks of CHUNK_SIZE bytes as
+    /// fast as the socket takes them, then End: a large answer from a
+    /// worker much faster than its client.
+    Flood { chunks: usize },
 }
 
 /// How a `JobMode::Partial` answer stops after its first chunk.
@@ -3501,6 +3505,15 @@ async fn cancel_counting_worker(url: String, bearer: String, owner: String, name
                                     WorkerFrame::Chunk { id, data: STANDARD.encode(
                                         b"data: {\"choices\":[{\"delta\":{\"content\":\"hi\"}}]}\n\n") },
                                 ],
+                                JobMode::Flood { chunks } => {
+                                    let piece = STANDARD.encode(vec![b'x'; CHUNK_SIZE]);
+                                    let mut frames = vec![WorkerFrame::Headers { id: id.clone(),
+                                        status: 200, content_type: "text/event-stream".to_string() }];
+                                    frames.extend((0..chunks).map(|_| WorkerFrame::Chunk {
+                                        id: id.clone(), data: piece.clone() }));
+                                    frames.push(WorkerFrame::End { id });
+                                    frames
+                                }
                                 JobMode::Partial { sse, ending } => {
                                     let (content_type, chunk): (&str, &[u8]) = if sse {
                                         ("text/event-stream",
@@ -3684,6 +3697,68 @@ async fn midstream_disconnect_cancels_the_job() {
     let (sent, busy) = wait_for_cancel(&server, "w1-stream", &cancels, 1).await;
     assert_eq!(sent, 1, "the worker is told to stop exactly once");
     assert_eq!(busy, 0, "the slot is free again");
+
+    w1.abort();
+    let _ = std::fs::remove_file(&server.path);
+}
+
+/// SSE-9: a client that stops reading a large answer for a few seconds,
+/// then reads again. Before, the hub gave the lease up without telling
+/// anyone: the worker was never cancelled and kept its slot, and the
+/// client got what was buffered and then waited forever with no end and
+/// no error. Now the worker is told to stop, the slot frees, and the
+/// client's body ends with an error once it has read what was buffered.
+#[tokio::test]
+async fn a_client_that_stops_reading_a_large_answer_ends_instead_of_hanging() {
+    let server = start_server("slow-reader", &[("alice", "alice-password-1")]).await;
+    server.ledger.credit_owner_for_test("alice", 100_000.0);
+    let key = owner_api_key(server.port, "alice", "alice-password-1").await;
+    let cancels = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let (h_tx, mut h_rx) = mpsc::channel::<()>(1);
+    // About 26 MB: far more than the hub's channel and the sockets buffer.
+    let w1 = tokio::spawn(cancel_counting_worker(
+        format!("ws://127.0.0.1:{}/worker", server.port), key.clone(),
+        "alice".to_string(), "w1-flood".to_string(), 2, "flood-model".to_string(),
+        JobMode::Flood { chunks: 400 }, cancels.clone(), h_tx));
+    h_rx.recv().await.unwrap();
+    wait_for_free_workers(&server, 1).await;
+
+    let response = reqwest::Client::new()
+        .post(format!("http://127.0.0.1:{}/v1/chat/completions", server.port))
+        .bearer_auth(&key)
+        .json(&serde_json::json!({
+            "model": "flood-model",
+            "messages": [{ "role": "user", "content": "a lot please" }],
+            "stream": true,
+        }))
+        .send().await.unwrap();
+    assert_eq!(response.status(), 200);
+    let mut body = response.bytes_stream();
+    let first = tokio::time::timeout(std::time::Duration::from_secs(5), body.next()).await
+        .expect("the first chunk arrives").expect("the stream is open").unwrap();
+    assert!(!first.is_empty());
+
+    // Stop reading long enough for the hub's channel to fill and the old
+    // 2 second wait to run out.
+    tokio::time::sleep(std::time::Duration::from_secs(4)).await;
+    let mut received = first.len();
+    let ending = tokio::time::timeout(std::time::Duration::from_secs(15), async {
+        loop {
+            match body.next().await {
+                Some(Ok(bytes)) => received += bytes.len(),
+                Some(Err(_)) => return "error",
+                None => return "eof",
+            }
+        }
+    }).await.expect("the body ends instead of hanging");
+    assert_eq!(ending, "error", "a cut-off answer must not look complete");
+    assert!(received < 400 * CHUNK_SIZE, "the client got the whole answer after all");
+
+    let (sent, busy) = wait_for_cancel(&server, "w1-flood", &cancels, 1).await;
+    assert_eq!(sent, 1, "the worker is told to stop");
+    assert_eq!(busy, 0, "the slot is free again");
+    assert_eq!(worker_status(&server, "w1-flood")["failures"], 0,
+        "a slow client is not the worker's fault");
 
     w1.abort();
     let _ = std::fs::remove_file(&server.path);
