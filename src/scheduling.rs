@@ -3104,17 +3104,28 @@ impl RelayCore {
             .cloned()
     }
 
-    /// Send one item to the client. A client that is gone (its receiver
-    /// dropped) or has not read for 2 seconds gets its job cancelled on the
-    /// worker. A terminal item needs no cancel: the lease ends right after.
-    async fn forward(self: &Arc<Self>, lease: &Arc<Lease>, item: Downstream) {
+    /// Send one item to the client without waiting: this runs on the
+    /// worker's frame loop, which must keep reading that worker's other
+    /// frames. A client that is gone (its receiver dropped) or so far behind
+    /// that its channel is full gets its job cancelled on the worker. A
+    /// terminal item needs no cancel, since the lease ends right after; it
+    /// is the lease's last item, so when the channel is full it waits up to
+    /// 2 seconds for room on its own task.
+    fn forward(self: &Arc<Self>, lease: &Arc<Lease>, item: Downstream) {
         let content = matches!(item, Downstream::Headers { .. } | Downstream::Chunk(_));
         if content {
             lease.session.response_started.store(true, Ordering::Relaxed);
         }
-        let sent = tokio::time::timeout(Duration::from_secs(2), lease.session.tx.send(item)).await;
-        if content && !matches!(sent, Ok(Ok(()))) {
-            self.client_gone(&lease.session);
+        match lease.session.tx.try_send(item) {
+            Ok(()) => {}
+            Err(_) if content => self.client_gone(&lease.session),
+            Err(mpsc::error::TrySendError::Full(item)) => {
+                let tx = lease.session.tx.clone();
+                tokio::spawn(async move {
+                    let _ = tokio::time::timeout(Duration::from_secs(2), tx.send(item)).await;
+                });
+            }
+            Err(mpsc::error::TrySendError::Closed(_)) => {}
         }
     }
 
@@ -3139,14 +3150,14 @@ impl RelayCore {
 
     /// Deliver what the lease is holding back, in order: the stashed
     /// Headers, then any held error body. A no-op once released.
-    async fn release_held(self: &Arc<Self>, lease: &Arc<Lease>) {
+    fn release_held(self: &Arc<Self>, lease: &Arc<Lease>) {
         let stashed = lease.stashed_headers.lock().unwrap_or_else(|e| e.into_inner()).take();
         if let Some((status, content_type)) = stashed {
-            self.forward(lease, Downstream::Headers { status, content_type }).await;
+            self.forward(lease, Downstream::Headers { status, content_type });
         }
         let held = lease.held_error.lock().unwrap_or_else(|e| e.into_inner()).take();
         if let Some(body) = held.filter(|body| !body.is_empty()) {
-            self.forward(lease, Downstream::Chunk(body)).await;
+            self.forward(lease, Downstream::Chunk(body));
         }
     }
 
@@ -3263,7 +3274,7 @@ impl RelayCore {
         }
     }
 
-    async fn route_terminal(self: &Arc<Self>, worker_id: &str, id: &str, kind: TerminalKind) {
+    fn route_terminal(self: &Arc<Self>, worker_id: &str, id: &str, kind: TerminalKind) {
         let (lease, has_headers, abandoned) = {
             let core = self.lock();
             match core.jobs.get(id).filter(|lease| lease.worker == worker_id) {
@@ -3411,8 +3422,8 @@ impl RelayCore {
             // client as a real response: a 200, a client error, or a
             // worker error that could not fail over (pinned, out of
             // budget).
-            self.release_held(&lease).await;
-            self.forward(&lease, item).await;
+            self.release_held(&lease);
+            self.forward(&lease, item);
         }
         if lease.session.kind == JobKind::Chat {
             if succeeded {
@@ -3487,11 +3498,10 @@ impl RelayCore {
                             }
                         });
                         let line = format!("data: {event}\n\n").into_bytes();
-                        // Ignore send errors: the client may already be gone.
-                        let _ = tokio::time::timeout(
-                            Duration::from_secs(2),
-                            lease.session.tx.send(Downstream::Chunk(line)),
-                        ).await;
+                        // Never wait on the client here (this is the worker's
+                        // frame loop), and ignore a send error: the client
+                        // may already be gone.
+                        let _ = lease.session.tx.try_send(Downstream::Chunk(line));
                     }
                 }
             }
@@ -3544,9 +3554,9 @@ impl RelayCore {
                         // client will see — release the stashed Headers
                         // (and any held error body) right before it, in
                         // order.
-                        self.release_held(&lease).await;
+                        self.release_held(&lease);
                         self.accumulate(&lease, &bytes);
-                        self.forward(&lease, Downstream::Chunk(bytes)).await;
+                        self.forward(&lease, Downstream::Chunk(bytes));
                     }
                     _ => {
                         // A garbage chunk is a failed attempt on this worker:
@@ -3575,15 +3585,15 @@ impl RelayCore {
                     }
                 }
             }
-            WorkerFrame::End { id } => self.route_terminal(worker_id, &id, TerminalKind::End).await,
+            WorkerFrame::End { id } => self.route_terminal(worker_id, &id, TerminalKind::End),
             WorkerFrame::Error { id, reason } => {
                 // Only "timeout" is a healthy-but-long-query signal; anything
                 // else (or absent — old workers) is a plain backend failure.
                 let budget = reason.as_deref() == Some("timeout");
-                self.route_terminal(worker_id, &id, TerminalKind::Error { budget, reason }).await
+                self.route_terminal(worker_id, &id, TerminalKind::Error { budget, reason })
             }
             WorkerFrame::Cancelled { id } =>
-                self.route_terminal(worker_id, &id, TerminalKind::Cancelled).await,
+                self.route_terminal(worker_id, &id, TerminalKind::Cancelled),
         }
     }
 
@@ -6408,8 +6418,8 @@ mod client_gone_tests {
             id: lease.id.clone(), data: STANDARD.encode(b"data: x\n\n") }).await;
     }
 
-    /// A client that stops reading fills its channel and forward() times
-    /// out. The worker must be told to stop: before, forward() only marked
+    /// A client that stops reading fills its channel, and forward() finds
+    /// no room. The worker must be told to stop: before, forward() only marked
     /// the lease abandoned, which turned every later abandon() into a no-op
     /// and left the slot held until the backend finished (or forever, if
     /// it then hung).
@@ -6431,6 +6441,80 @@ mod client_gone_tests {
             "a slow client is not the worker's fault");
         core.route(&worker.id, WorkerFrame::Cancelled { id: lease.id.clone() }).await;
         assert!(!core.lock().jobs.contains_key(&lease.id), "the slot is free again");
+    }
+
+    /// A client that stops reading must not stall its worker's frame loop.
+    /// Before, forward() waited up to 2s per chunk for room in the client's
+    /// channel, and every other frame from that worker waited behind it.
+    #[tokio::test]
+    async fn a_full_client_channel_does_not_stall_the_worker_loop() {
+        let core = fixture("client-gone-no-stall");
+        let (worker, mut cmd) = worker_with_rx(&core, "w1");
+        let (session, _rx_never_read) = chat_session(true);
+        let lease = lease_on(&core, &worker, session);
+        core.route(&worker.id, WorkerFrame::Headers {
+            id: lease.id.clone(), status: 200, content_type: "text/event-stream".to_string() }).await;
+        // Headers plus CHANNEL_CAPACITY - 1 chunks fill the channel.
+        for _ in 1..CHANNEL_CAPACITY {
+            stream_chunk(&core, &worker, &lease).await;
+        }
+        assert!(!lease.abandoned.load(Ordering::Relaxed), "a full channel is not a stall yet");
+        let started = Instant::now();
+        stream_chunk(&core, &worker, &lease).await;
+        let elapsed = started.elapsed();
+        assert!(elapsed < Duration::from_millis(500), "the chunk blocked the loop for {elapsed:?}");
+        assert!(lease.abandoned.load(Ordering::Relaxed), "the stuck client gives the lease up");
+        assert_eq!(cancels(&mut cmd, &lease), 1, "the worker is told to stop");
+    }
+
+    /// A slow client whose channel is full when the job ends still gets
+    /// the End once it catches up: the terminal item waits for room off
+    /// the worker's frame loop.
+    #[tokio::test]
+    async fn a_full_channel_still_gets_the_end_off_the_loop() {
+        let core = fixture("client-gone-end-full");
+        let (worker, _cmd) = worker_with_rx(&core, "w1");
+        let (session, mut rx) = chat_session(false);
+        let lease = lease_on(&core, &worker, session);
+        core.route(&worker.id, WorkerFrame::Headers {
+            id: lease.id.clone(), status: 200, content_type: "text/event-stream".to_string() }).await;
+        for _ in 1..CHANNEL_CAPACITY {
+            stream_chunk(&core, &worker, &lease).await;
+        }
+        let started = Instant::now();
+        core.route(&worker.id, WorkerFrame::End { id: lease.id.clone() }).await;
+        assert!(started.elapsed() < Duration::from_millis(500), "End blocked the loop");
+        let mut items = 0;
+        let last = loop {
+            let item = tokio::time::timeout(Duration::from_secs(1), rx.recv()).await
+                .expect("the channel keeps delivering").expect("the channel is open");
+            items += 1;
+            if !matches!(item, Downstream::Headers { .. } | Downstream::Chunk(_)) {
+                break item;
+            }
+        };
+        assert!(matches!(last, Downstream::End), "the client gets a clean End");
+        assert_eq!(items, CHANNEL_CAPACITY + 1, "nothing was dropped");
+    }
+
+    /// The opt-in relay_stats event is sent the same way: it never waits
+    /// on a client that is not reading.
+    #[tokio::test]
+    async fn a_relay_stats_event_does_not_stall_the_worker_loop() {
+        let core = fixture("client-gone-stats-no-stall");
+        let (worker, _cmd) = worker_with_rx(&core, "w1");
+        let (session, _rx_never_read) = chat_session(true);
+        let lease = lease_on(&core, &worker, session);
+        lease.streaming.store(true, Ordering::Relaxed);
+        for _ in 0..CHANNEL_CAPACITY {
+            lease.session.tx.try_send(Downstream::Chunk(b"data: x\n\n".to_vec())).unwrap();
+        }
+        let started = Instant::now();
+        core.route(&worker.id, WorkerFrame::Stats {
+            id: lease.id.clone(), tokens: 10, seconds: 1.0,
+            prompt_tokens: None, cached_tokens: None, ttft_secs: None }).await;
+        let elapsed = started.elapsed();
+        assert!(elapsed < Duration::from_millis(500), "Stats blocked the loop for {elapsed:?}");
     }
 
     /// A client that is gone (its receiver dropped) is noticed at the next
