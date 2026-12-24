@@ -2303,7 +2303,7 @@ impl RelayCore {
                 } else {
                     None
                 };
-                // Pinned sessions (dashboard chat popup, probes) bypass
+                // Pinned sessions (dashboard chat popup, benchmarks) bypass
                 // ranking entirely: only the pinned worker is eligible. If it
                 // is gone, paused, or does not serve the model, fail fast
                 // with a clear error. If it is busy, wait for it: a pinned
@@ -3581,8 +3581,12 @@ impl RelayCore {
             "stream": true,
             "temperature": 0,
         });
-        let (session, mut rx) = Session::new(
-            None, None, 0, SPEED_FASTEST.to_string(), None, false, model, body, JobKind::Benchmark);
+        // Pinned: the benchmark measures this worker, never whichever peer
+        // serving the same model happens to rank first. If it stays busy
+        // for the short wait, the benchmark is skipped.
+        let (session, mut rx) = Session::with_pin(
+            Some(worker.id.clone()), None, None, 0, SPEED_FASTEST.to_string(), None, false,
+            model, body, JobKind::Benchmark, false);
         let lease = match self.reserve(session, false, Duration::from_secs(2), None).await {
             Ok(lease) => lease,
             Err(_) => return,
@@ -6950,5 +6954,73 @@ mod pinned_tests {
         }
         let lease = waiter.await.unwrap().expect("the freed slot goes to the pinned request");
         assert_eq!(lease.worker, a.id);
+    }
+}
+
+#[cfg(test)]
+mod benchmark_tests {
+    use super::*;
+    use super::stats_features_tests::fixture;
+
+    /// Attach a one-slot worker serving "m" and keep its command receiver,
+    /// so a test can see which Job frames the hub sends it.
+    fn worker_with_rx(core: &Arc<RelayCore>, name: &str)
+        -> (Arc<WorkerState>, mpsc::UnboundedReceiver<ServerFrame>) {
+        let (tx, rx) = mpsc::unbounded_channel();
+        let worker = core.attach(WorkerState::new(
+            name.to_string(), "alice".to_string(), 1,
+            vec!["m".to_string()], HashMap::new(), HashMap::new(), tx)).unwrap();
+        (worker, rx)
+    }
+
+    /// The id of the one Job frame waiting on `rx`, if there is one.
+    fn job_id(rx: &mut mpsc::UnboundedReceiver<ServerFrame>) -> Option<String> {
+        let mut found = None;
+        while let Ok(frame) = rx.try_recv() {
+            if let ServerFrame::Job { id, .. } = frame {
+                assert!(found.is_none(), "at most one Job frame");
+                found = Some(id);
+            }
+        }
+        found
+    }
+
+    /// A benchmark measures the worker that just registered. Before, it
+    /// went to whichever worker ranked first, so with a-first and b-second
+    /// on the same model, registering b-second benchmarked a-first.
+    #[tokio::test]
+    async fn the_benchmark_goes_to_the_registering_worker() {
+        let core = fixture("bench-pin");
+        let (a, mut a_cmd) = worker_with_rx(&core, "a-first");
+        let (b, mut b_cmd) = worker_with_rx(&core, "b-second");
+        core.start_benchmark(&b).await;
+        assert_eq!(job_id(&mut a_cmd), None, "a-first was not benchmarked");
+        let id = job_id(&mut b_cmd).expect("b-second got the benchmark");
+        core.route(&b.id, WorkerFrame::Headers {
+            id: id.clone(), status: 200, content_type: "text/event-stream".to_string() }).await;
+        core.route(&b.id, WorkerFrame::Stats {
+            id: id.clone(), tokens: 40, seconds: 1.0,
+            prompt_tokens: None, cached_tokens: None, ttft_secs: None }).await;
+        core.route(&b.id, WorkerFrame::End { id }).await;
+        assert!(b.benchmark_tok_s() > 0.0, "b-second's benchmark is recorded");
+        assert_eq!(a.benchmark_tok_s(), 0.0, "a-first's benchmark is untouched");
+    }
+
+    /// When the registering worker is busy the benchmark is skipped, not
+    /// sent to another worker that serves the same model.
+    #[tokio::test(start_paused = true)]
+    async fn a_busy_registering_worker_is_not_benchmarked_elsewhere() {
+        let core = fixture("bench-pin-busy");
+        let (_a, mut a_cmd) = worker_with_rx(&core, "a-first");
+        let (b, mut b_cmd) = worker_with_rx(&core, "b-second");
+        let (session, _rx) = super::stats_features_tests::chat_session(false);
+        {
+            let mut c = core.lock();
+            core.lease_locked(session, &b, Allocation::None, None, &mut c, None);
+        }
+        core.start_benchmark(&b).await;
+        assert_eq!(job_id(&mut a_cmd), None, "a-first was not benchmarked");
+        assert_eq!(job_id(&mut b_cmd), None, "busy b-second was not sent a job");
+        assert_eq!(core.lock().jobs.len(), 1, "no benchmark lease is left behind");
     }
 }
