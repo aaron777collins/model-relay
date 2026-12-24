@@ -4263,3 +4263,116 @@ async fn image_downscale_does_not_block_the_async_runtime() {
              (request took {} ms)", took.as_millis());
     let _ = std::fs::remove_file(&server.path);
 }
+
+/// Mock streaming backend that behaves like llama.cpp and vLLM: a stream
+/// ends with a usage-only chunk (`choices: []`) only when the request set
+/// stream_options.include_usage. The vision probe gets a text-only 400.
+async fn start_usage_tail_backend() -> u16 {
+    use axum::response::IntoResponse;
+    let handler = |axum::Json(body): axum::Json<Value>| async move {
+        if body["max_tokens"].as_u64() == Some(8) {
+            let error = serde_json::json!({ "error": {
+                "message": "model does not support image inputs",
+                "type": "invalid_request_error" } });
+            return (axum::http::StatusCode::BAD_REQUEST, axum::Json(error)).into_response();
+        }
+        if body["stream"].as_bool() != Some(true) {
+            return axum::Json(completion_body("ok")).into_response();
+        }
+        let mut sse = String::new();
+        for chunk in [
+            serde_json::json!({ "choices": [{ "index": 0, "delta": { "content": "ok" } }] }),
+            serde_json::json!({ "choices": [{ "index": 0, "delta": {}, "finish_reason": "stop" }] }),
+        ] {
+            sse.push_str(&format!("data: {chunk}\n\n"));
+        }
+        if body["stream_options"]["include_usage"].as_bool() == Some(true) {
+            let tail = serde_json::json!({ "choices": [],
+                "usage": { "prompt_tokens": 7, "completion_tokens": 1, "total_tokens": 8 } });
+            sse.push_str(&format!("data: {tail}\n\n"));
+        }
+        sse.push_str("data: [DONE]\n\n");
+        ([(axum::http::header::CONTENT_TYPE, "text/event-stream")], sse).into_response()
+    };
+    let app = axum::Router::new()
+        .route("/v1/chat/completions", axum::routing::post(handler));
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+    port
+}
+
+/// SSE-12: the worker asks the backend for usage on every stream so it can
+/// measure the job, but a client that never asked for usage must not get
+/// the trailing `choices: []` chunk (clients that read choices[0] break on
+/// it). The usage still reaches the relay's stats. A client that asked for
+/// usage keeps the chunk.
+#[tokio::test]
+async fn real_worker_hides_the_usage_tail_unless_the_client_asked() {
+    let server = start_server("usage-tail", &[("alice", "alice-password-1")]).await;
+    server.ledger.credit_owner_for_test("alice", 100_000.0);
+    let key = owner_api_key(server.port, "alice", "alice-password-1").await;
+    let backend = start_usage_tail_backend().await;
+    let _worker = tokio::process::Command::new(env!("CARGO_BIN_EXE_relay-worker"))
+        .args(["--server", &format!("ws://127.0.0.1:{}/worker", server.port),
+               "--owner", "alice", "--name", "w-usage",
+               "--backend", &format!("http://127.0.0.1:{backend}/v1"),
+               "--models", "usage-model", "--context", "usage-model=8k",
+               "--no-auto-update"])
+        .env("RELAY_OWNER_PASSWORD", &key)
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .kill_on_drop(true)
+        .spawn().unwrap();
+    wait_for_free_workers(&server, 1).await;
+
+    let stream = |extra: Value| {
+        let mut body = serde_json::json!({
+            "model": "usage-model",
+            "messages": [{ "role": "user", "content": "hello" }],
+            "stream": true,
+        });
+        if let (Some(body), Some(extra)) = (body.as_object_mut(), extra.as_object()) {
+            body.extend(extra.clone());
+        }
+        let key = key.clone();
+        let port = server.port;
+        async move {
+            let response = reqwest::Client::new()
+                .post(format!("http://127.0.0.1:{port}/v1/chat/completions"))
+                .bearer_auth(&key)
+                .header("x-relay-stats", "1")
+                .json(&body)
+                .send().await.unwrap();
+            assert_eq!(response.status(), 200);
+            response.text().await.unwrap()
+        }
+    };
+    let events = |text: &str| -> Vec<Value> {
+        text.lines()
+            .filter_map(|line| line.strip_prefix("data:").map(str::trim))
+            .filter_map(|payload| serde_json::from_str(payload).ok())
+            .collect()
+    };
+
+    let text = stream(serde_json::json!({})).await;
+    let parsed = events(&text);
+    assert!(parsed.iter().all(|event| event.get("relay_stats").is_some()
+        || event["choices"].as_array().is_some_and(|choices| !choices.is_empty())),
+        "every chat chunk has a choice: {text}");
+    assert!(text.contains("\"ok\""), "the answer arrives: {text}");
+    assert!(text.contains("data: [DONE]"), "the stream ends normally: {text}");
+    assert!(!text.contains("\n\n\n"), "no stray blank lines: {text:?}");
+    let stats = parsed.iter().find_map(|event| event.get("relay_stats"))
+        .unwrap_or_else(|| panic!("relay_stats event: {text}"));
+    assert_eq!(stats["prompt_tokens"].as_u64(), Some(7),
+        "the worker still read the usage: {text}");
+
+    let text = stream(serde_json::json!({ "stream_options": { "include_usage": true } })).await;
+    let tail = events(&text).into_iter()
+        .find(|event| event["choices"].as_array().is_some_and(Vec::is_empty))
+        .unwrap_or_else(|| panic!("a client that asked keeps the usage chunk: {text}"));
+    assert_eq!(tail["usage"]["prompt_tokens"].as_u64(), Some(7));
+
+    let _ = std::fs::remove_file(&server.path);
+}

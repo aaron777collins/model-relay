@@ -472,8 +472,13 @@ async fn proxy_job(id: String, body: Value, backend: String, client: reqwest::Cl
     let url = format!("{}/chat/completions", backend.trim_end_matches('/'));
     let streaming = body.get("stream").and_then(Value::as_bool).unwrap_or(false);
     let mut body = body;
+    // The worker needs usage to measure the job, so it asks for it on every
+    // stream. A client that did not ask gets the stream without the extra
+    // usage-only chunk, as the OpenAI API would send it.
+    let mut usage_tail = None;
     if streaming && body.get("stream_options").is_none() {
         body["stream_options"] = serde_json::json!({"include_usage": true});
+        usage_tail = Some(UsageTailFilter::default());
     }
     let started = Instant::now();
     let response = match client.post(&url).json(&body).send().await {
@@ -553,7 +558,13 @@ async fn proxy_job(id: String, body: Value, backend: String, client: reqwest::Cl
                 decoding = true;
             }
             tokens += added;
-            send_chunks(&id, &chunk, &tx);
+            match usage_tail.as_mut() {
+                Some(filter) => send_chunks(&id, &filter.push(&chunk), &tx),
+                None => send_chunks(&id, &chunk, &tx),
+            }
+        }
+        if let Some(filter) = usage_tail.as_mut() {
+            send_chunks(&id, &filter.finish(), &tx);
         }
     } else {
         match response.text().await {
@@ -602,6 +613,60 @@ fn send_chunks(id: &str, bytes: &[u8], tx: &mpsc::UnboundedSender<WorkerFrame>) 
     for piece in bytes.chunks(CHUNK_SIZE) {
         let _ = tx.send(WorkerFrame::Chunk { id: id.to_string(), data: STANDARD.encode(piece) });
     }
+}
+
+/// Drops the usage-only chunk (`choices: []`) from an SSE stream, for a
+/// client that never asked for usage. Bytes pass through by whole lines, so
+/// a chunk split across reads is still recognised; the blank line ending a
+/// dropped event goes with it.
+#[derive(Default)]
+struct UsageTailFilter {
+    pending: Vec<u8>,
+    dropped_event: bool,
+}
+
+impl UsageTailFilter {
+    /// Returns the complete lines of `chunk` (plus what was pending) that
+    /// should reach the client, keeping any trailing partial line.
+    fn push(&mut self, chunk: &[u8]) -> Vec<u8> {
+        self.pending.extend_from_slice(chunk);
+        let Some(last_newline) = self.pending.iter().rposition(|&b| b == b'\n') else {
+            return Vec::new();
+        };
+        let rest = self.pending.split_off(last_newline + 1);
+        let complete = std::mem::replace(&mut self.pending, rest);
+        let mut out = Vec::with_capacity(complete.len());
+        for line in complete.split_inclusive(|&b| b == b'\n') {
+            let text = String::from_utf8_lossy(line);
+            let text = text.trim_end_matches(['\r', '\n']);
+            if self.dropped_event && text.is_empty() {
+                self.dropped_event = false;
+                continue;
+            }
+            self.dropped_event = is_usage_only(text);
+            if !self.dropped_event {
+                out.extend_from_slice(line);
+            }
+        }
+        out
+    }
+
+    /// The rest of the stream once the backend is done.
+    fn finish(&mut self) -> Vec<u8> {
+        let rest = std::mem::take(&mut self.pending);
+        let text = String::from_utf8_lossy(&rest);
+        if is_usage_only(text.trim_end_matches('\r')) { Vec::new() } else { rest }
+    }
+}
+
+/// True for an SSE data line whose chunk has an empty choices array.
+fn is_usage_only(line: &str) -> bool {
+    let Some(payload) = line.strip_prefix("data:").map(str::trim) else {
+        return false;
+    };
+    serde_json::from_str::<Value>(payload).ok()
+        .and_then(|value| value.get("choices").and_then(Value::as_array).map(Vec::is_empty))
+        .unwrap_or(false)
 }
 
 #[derive(Default)]
@@ -685,7 +750,33 @@ fn delta_tokens(line: &str, usage: &mut StreamUsage) -> u64 {
 
 #[cfg(test)]
 mod tests {
-    use super::{delta_tokens, parse_decode_idle_secs, valid_server, worker_endpoint, StreamUsage};
+    use super::{delta_tokens, parse_decode_idle_secs, valid_server, worker_endpoint, StreamUsage,
+                UsageTailFilter};
+
+    #[test]
+    fn usage_tail_filter_drops_only_the_usage_chunk_even_when_split() {
+        let stream = concat!(
+            "data: {\"choices\":[{\"delta\":{\"content\":\"hi\"}}]}\r\n\r\n",
+            "data: {\"choices\":[],\"usage\":{\"prompt_tokens\":3}}\r\n\r\n",
+            "data: [DONE]\r\n\r\n",
+        );
+        let expected = concat!(
+            "data: {\"choices\":[{\"delta\":{\"content\":\"hi\"}}]}\r\n\r\n",
+            "data: [DONE]\r\n\r\n",
+        );
+        // Every split point, so a line cut across two reads is handled.
+        for cut in 0..=stream.len() {
+            let mut filter = UsageTailFilter::default();
+            let mut out = filter.push(&stream.as_bytes()[..cut]);
+            out.extend(filter.push(&stream.as_bytes()[cut..]));
+            out.extend(filter.finish());
+            assert_eq!(String::from_utf8(out).unwrap(), expected, "cut at {cut}");
+        }
+        // A stream with no trailing newline is flushed whole at the end.
+        let mut filter = UsageTailFilter::default();
+        assert!(filter.push(b"data: [DONE]").is_empty());
+        assert_eq!(filter.finish(), b"data: [DONE]");
+    }
 
     #[test]
     fn decode_idle_parsing_default_override_disable() {
