@@ -3603,6 +3603,46 @@ async fn client_disconnect_during_prefill_cancels_the_job() {
     let _ = std::fs::remove_file(&server.path);
 }
 
+/// HF-4 (a), streaming: the same as above for a `stream: true` request,
+/// the way long-context agents call. Their client gives up during a long
+/// prefill and retries; each abandoned attempt must free its slot, or the
+/// retries fill the worker with answers nobody reads.
+#[tokio::test]
+async fn streaming_client_disconnect_during_prefill_cancels_the_job() {
+    let server = start_server("disconnect-prefill-sse", &[("alice", "alice-password-1")]).await;
+    server.ledger.credit_owner_for_test("alice", 100_000.0);
+    let key = owner_api_key(server.port, "alice", "alice-password-1").await;
+    let cancels = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let (h_tx, mut h_rx) = mpsc::channel::<()>(1);
+    let w1 = tokio::spawn(cancel_counting_worker(
+        format!("ws://127.0.0.1:{}/worker", server.port), key.clone(),
+        "alice".to_string(), "w1-prefill-sse".to_string(), 2, "hold-model".to_string(),
+        JobMode::Hold, cancels.clone(), h_tx));
+    h_rx.recv().await.unwrap();
+    wait_for_free_workers(&server, 1).await;
+
+    let result = reqwest::Client::new()
+        .post(format!("http://127.0.0.1:{}/v1/chat/completions", server.port))
+        .bearer_auth(&key)
+        .timeout(std::time::Duration::from_millis(800))
+        .json(&serde_json::json!({
+            "model": "hold-model",
+            "messages": [{ "role": "user", "content": "hold" }],
+            "stream": true,
+        }))
+        .send().await;
+    assert!(result.is_err(), "no first byte ever comes, so the client times out");
+
+    let (sent, busy) = wait_for_cancel(&server, "w1-prefill-sse", &cancels, 1).await;
+    assert_eq!(sent, 1, "the worker is told to stop");
+    assert_eq!(busy, 0, "the slot is free again");
+    assert_eq!(worker_status(&server, "w1-prefill-sse")["failures"], 0,
+        "a client leaving does not strike the worker");
+
+    w1.abort();
+    let _ = std::fs::remove_file(&server.path);
+}
+
 /// Start a streaming chat request, read its first chunk, then drop the
 /// connection mid-stream.
 async fn read_one_chunk_then_disconnect(port: u16, bearer: &str, model: &str) {
