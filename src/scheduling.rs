@@ -2239,6 +2239,13 @@ impl RelayCore {
         });
     }
 
+    /// A place in the wait queue for a request about to wait, or a
+    /// `queue_full` error when MAX_WAITING requests already wait.
+    fn queue_place(&self) -> Result<QueuePlace<'_>, RelayError> {
+        QueuePlace::take(&self.waiting)
+            .ok_or_else(|| RelayError::new(503, "queue_full", "The relay request queue is full."))
+    }
+
     pub async fn reserve(&self, session: Arc<Session>, allow_preempt: bool, wait: Duration,
                          exclude: Option<String>) -> Result<Arc<Lease>, RelayError> {
         let deadline = tokio::time::Instant::now() + wait;
@@ -2257,8 +2264,7 @@ impl RelayCore {
             let fut = self.changed.notified();
             tokio::pin!(fut);
             fut.as_mut().enable();
-            let mut pinned_wait = false;
-            let (choice, place) = {
+            let (choice, place) = 'pick: {
                 let mut core = self.lock();
                 let now = epoch() as u64;
                 let now_ms = (epoch() * 1000.0) as u64;
@@ -2297,41 +2303,22 @@ impl RelayCore {
                 } else {
                     None
                 };
-                // Pinned sessions (dashboard chat popup) bypass ranking
-                // entirely: only the pinned worker is eligible. If it is
-                // gone, paused, or does not serve the model, fail fast with
-                // a clear error instead of silently routing elsewhere.
-                let pinned_choice: Option<Option<Choice>> = session.pinned.as_deref().map(|pin| {
-                    let eligible_for_pin = core.workers.values()
-                        .any(|w| w.id == pin
-                            && !w.closing.load(Ordering::Relaxed)
-                            && w.models.iter().any(|m| m == &session.model)
-                            && eligible.iter().any(|e| e.id == pin));
-                    if !eligible_for_pin {
-                        return None; // handled as an error below
+                // Pinned sessions (dashboard chat popup, probes) bypass
+                // ranking entirely: only the pinned worker is eligible. If it
+                // is gone, paused, or does not serve the model, fail fast
+                // with a clear error. If it is busy, wait for it: a pinned
+                // request never takes, preempts or bumps another worker.
+                if let Some(pin) = session.pinned.as_deref() {
+                    let Some(worker) = eligible.iter().find(|w| w.id == pin) else {
+                        return Err(RelayError::new(503, "worker_unavailable",
+                            "The pinned worker is offline, paused, or does not serve this model."));
+                    };
+                    if worker.free() {
+                        return Ok(self.lease_locked(session.clone(), worker,
+                                                    Allocation::None, None, &mut core,
+                                                    Some(selection_timing(find_start, queue_ms, cache_ms))));
                     }
-                    let free = core.workers.values()
-                        .filter(|w| w.id == pin && !w.paused.load(Ordering::Relaxed))
-                        .find(|w| w.free())
-                        .cloned();
-                    match free {
-                        Some(worker) => Some(Choice::Lease(
-                            self.lease_locked(session.clone(), &worker,
-                                              Allocation::None, None, &mut core,
-                                              Some(selection_timing(find_start, queue_ms, cache_ms))))),
-                        None => Some(Choice::Wait),
-                    }
-                });
-                if session.pinned.is_some() {
-                    match pinned_choice.flatten() {
-                        Some(Choice::Lease(lease)) => return Ok(lease),
-                        Some(Choice::Wait) | Some(Choice::Preempt(_)) | Some(Choice::Bump(_)) =>
-                            pinned_wait = true,
-                        None => {
-                            return Err(RelayError::new(503, "worker_unavailable",
-                                "The pinned worker is offline, paused, or does not serve this model."));
-                        }
-                    }
+                    break 'pick (Choice::Wait, Some(self.queue_place()?));
                 }
                 if let Some(secs) = all_suspended_for {
                     return Err(RelayError::new(503, "workers_unhealthy",
@@ -2437,26 +2424,11 @@ impl RelayCore {
                 own.sort_by(by_rank);
                 rest.sort_by(by_rank);
                 // Prefix/cache-match timing only when there were incoming
-                // messages to match against (null otherwise, e.g. pinned
-                // routing or a body without messages).
+                // messages to match against (null otherwise, e.g. a body
+                // without messages).
                 if incoming.is_some() {
                     let elapsed_ms = cache_started.elapsed().as_secs_f64() * 1000.0;
                     cache_ms = Some(cache_ms.unwrap_or(0.0) + elapsed_ms);
-                }
-                if pinned_wait {
-                    // Pinned sessions re-enter this loop on every wake-up;
-                    // only the pinned worker's slot matters here.
-                    let pin = session.pinned.as_deref().unwrap_or("");
-                    let free = core.workers.values()
-                        .filter(|w| w.id == pin && !w.paused.load(Ordering::Relaxed)
-                            && !w.closing.load(Ordering::Relaxed))
-                        .find(|w| w.free())
-                        .cloned();
-                    if let Some(worker) = free {
-                        return Ok(self.lease_locked(session.clone(), &worker,
-                                                    Allocation::None, None, &mut core,
-                                                    Some(selection_timing(find_start, queue_ms, cache_ms))));
-                    }
                 }
                 if let Some(worker) = own.iter().find(|w| w.free()) {
                     return Ok(self.lease_locked(session.clone(), worker,
@@ -2586,11 +2558,7 @@ impl RelayCore {
                 // after the wait, on timeout, or when the client goes away
                 // and this future is dropped mid-wait.
                 let place = if matches!(choice, Choice::Wait) {
-                    match QueuePlace::take(&self.waiting) {
-                        Some(place) => Some(place),
-                        None => return Err(RelayError::new(503, "queue_full",
-                                                           "The relay request queue is full.")),
-                    }
+                    Some(self.queue_place()?)
                 } else {
                     None
                 };
@@ -6883,5 +6851,104 @@ mod queue_tests {
         }
         waiter.await.unwrap().expect("the freed slot goes to the waiter");
         assert_eq!(core.waiting.load(Ordering::Relaxed), 0);
+    }
+}
+
+#[cfg(test)]
+mod pinned_tests {
+    use super::*;
+    use super::stats_features_tests::{attach_worker, fixture};
+
+    /// A chat request from alice pinned to `worker`, as the dashboard chat
+    /// popup sends it.
+    fn pinned_to(worker: &WorkerState) -> Arc<Session> {
+        let (session, _rx) = Session::with_pin(
+            Some(worker.id.clone()), Some("alice".to_string()), None, 0, "fast".to_string(),
+            None, false, "m".to_string(), serde_json::json!({"max_tokens": 100}),
+            JobKind::Chat, false);
+        session
+    }
+
+    /// Fill `worker`'s only slot with a job from `caller`.
+    fn occupy(core: &Arc<RelayCore>, worker: &Arc<WorkerState>, caller: &str) -> Arc<Lease> {
+        let (session, _rx) = Session::with_pin(
+            None, Some(caller.to_string()), None, 0, "fast".to_string(), None, false,
+            "m".to_string(), serde_json::json!({"max_tokens": 100}), JobKind::Chat, false);
+        let mut c = core.lock();
+        core.lease_locked(session, worker, Allocation::None, None, &mut c, None)
+    }
+
+    fn jobs_on(core: &Arc<RelayCore>, worker: &WorkerState) -> usize {
+        core.lock().jobs.values().filter(|job| job.worker == worker.id).count()
+    }
+
+    /// A pinned request whose worker is busy waits for that worker. Before,
+    /// it fell through to normal routing and took a free slot elsewhere, so
+    /// the dashboard chat popup ran on the wrong machine.
+    #[tokio::test]
+    async fn a_pinned_request_does_not_spill_to_a_free_network_worker() {
+        let core = fixture("pinned-spill-rest");
+        let a = attach_worker(&core, "bob", "a");
+        let b = attach_worker(&core, "carol", "b");
+        occupy(&core, &a, "dave");
+        let err = core.reserve(pinned_to(&a), true, Duration::from_millis(50), None)
+            .await.unwrap_err();
+        assert_eq!(err.code, "workers_busy");
+        assert_eq!(jobs_on(&core, &b), 0, "the free worker b was not used");
+    }
+
+    /// The same holds when the free worker is the caller's own machine.
+    #[tokio::test]
+    async fn a_pinned_request_does_not_spill_to_the_callers_own_worker() {
+        let core = fixture("pinned-spill-own");
+        let a = attach_worker(&core, "bob", "a");
+        let b = attach_worker(&core, "alice", "b");
+        occupy(&core, &a, "dave");
+        let err = core.reserve(pinned_to(&a), true, Duration::from_millis(50), None)
+            .await.unwrap_err();
+        assert_eq!(err.code, "workers_busy");
+        assert_eq!(jobs_on(&core, &b), 0, "alice's own free worker b was not used");
+    }
+
+    /// A pinned request never preempts a job on another worker, even one
+    /// the caller owns and could recall.
+    #[tokio::test]
+    async fn a_pinned_request_does_not_preempt_another_worker() {
+        let core = fixture("pinned-no-preempt");
+        let a = attach_worker(&core, "bob", "a");
+        let b = attach_worker(&core, "alice", "b");
+        occupy(&core, &a, "dave");
+        let borrowed = occupy(&core, &b, "carol");
+        let err = core.reserve(pinned_to(&a), true, Duration::from_millis(50), None)
+            .await.unwrap_err();
+        assert_eq!(err.code, "workers_busy");
+        assert!(!borrowed.preempted.load(Ordering::Relaxed), "carol's job on b was left alone");
+    }
+
+    /// Once the pinned worker frees its slot, the waiting request gets it.
+    #[tokio::test]
+    async fn a_pinned_request_gets_its_worker_when_the_slot_frees() {
+        let core = fixture("pinned-wait-then-lease");
+        let a = attach_worker(&core, "bob", "a");
+        attach_worker(&core, "carol", "b");
+        let busy = occupy(&core, &a, "dave");
+        let waiter = {
+            let core = core.clone();
+            let session = pinned_to(&a);
+            tokio::spawn(async move {
+                core.reserve(session, true, Duration::from_secs(5), None).await
+            })
+        };
+        for _ in 0..1000 {
+            if core.waiting.load(Ordering::Relaxed) == 1 { break; }
+            tokio::time::sleep(Duration::from_millis(1)).await;
+        }
+        assert_eq!(core.waiting.load(Ordering::Relaxed), 1, "the pinned request queues");
+        {
+            let mut c = core.lock();
+            core.drop_lease(&busy, &mut c);
+        }
+        let lease = waiter.await.unwrap().expect("the freed slot goes to the pinned request");
+        assert_eq!(lease.worker, a.id);
     }
 }
