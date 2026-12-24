@@ -443,7 +443,7 @@ async fn main() -> Result<()> {
     let detector = Arc::new(Detector::from_cli(&cli, client.clone()));
     let models = detector.wait_for_models().await;
     let mut advert = detector.advert(models, &HashMap::new(), true).await;
-    log_advert(&advert);
+    detector.log_advert(&advert);
 
     let mut backoff = Duration::from_secs(1);
     loop {
@@ -490,7 +490,7 @@ async fn main() -> Result<()> {
         // model pulled or swapped while the relay was away is not missed.
         let next = detector.refresh(&advert, true).await;
         if next != advert {
-            log_advert(&next);
+            detector.log_advert(&next);
             advert = next;
         }
     }
@@ -513,6 +513,42 @@ fn log_advert(advert: &Advert) {
                 "no context window found for {model}; context-tier routes will not serve it"),
         }
     }
+}
+
+/// A model name as a loose match sees it: Ollama treats "qwen4" and
+/// "qwen4:latest" as the same model, and owners do not always type the
+/// case the backend reports.
+fn loose_name(name: &str) -> String {
+    let lower = name.trim().to_lowercase();
+    match lower.strip_suffix(":latest") {
+        Some(base) => base.to_string(),
+        None => lower,
+    }
+}
+
+/// Matches --context or --vision overrides to the advertised `models`.
+/// An exact name wins; otherwise a name matches when it differs only in
+/// case or a ":latest" tag. Returns the overrides keyed by the advertised
+/// name, and the override names that matched no model, sorted.
+fn resolve_overrides<T: Copy>(overrides: &HashMap<String, T>, models: &[String])
+                              -> (HashMap<String, T>, Vec<String>) {
+    let mut names: Vec<&String> = overrides.keys().collect();
+    names.sort();
+    let mut resolved = HashMap::new();
+    let mut used = std::collections::HashSet::new();
+    for model in models {
+        let found = overrides.get_key_value(model).or_else(|| {
+            let wanted = loose_name(model);
+            names.iter().find(|name| loose_name(name) == wanted)
+                .map(|name| (*name, &overrides[*name]))
+        });
+        if let Some((name, value)) = found {
+            resolved.insert(model.clone(), *value);
+            used.insert(name);
+        }
+    }
+    let unmatched = names.into_iter().filter(|name| !used.contains(name)).cloned().collect();
+    (resolved, unmatched)
 }
 
 /// Finds the models and context windows to advertise: the --models,
@@ -586,9 +622,10 @@ impl Detector {
     /// also the fallback when the backend does not answer.
     async fn advert(&self, models: Vec<String>, known: &HashMap<String, u64>,
                     recheck: bool) -> Advert {
+        let (pinned, _) = resolve_overrides(&self.contexts, &models);
         let mut contexts = HashMap::new();
         for model in &models {
-            let value = match (self.contexts.get(model), known.get(model)) {
+            let value = match (pinned.get(model), known.get(model)) {
                 (Some(value), _) => Some(*value),
                 (None, Some(value)) if !recheck => Some(*value),
                 (None, previous) => match detect_props_context(&self.client, &self.backend, model).await {
@@ -601,9 +638,27 @@ impl Detector {
                 contexts.insert(model.clone(), value);
             }
         }
-        let mut vision = self.vision.clone();
-        vision.retain(|model, _| models.contains(model));
+        let (vision, _) = resolve_overrides(&self.vision, &models);
         Advert { models, contexts, vision }
+    }
+
+    /// One warning for each --context or --vision entry that names none
+    /// of `models`, so a typo or a wrong tag does not vanish silently.
+    fn unmatched(&self, models: &[String]) -> Vec<String> {
+        let listed = models.join(", ");
+        let (_, contexts) = resolve_overrides(&self.contexts, models);
+        let (_, vision) = resolve_overrides(&self.vision, models);
+        let flagged = contexts.into_iter().map(|name| ("context", name))
+            .chain(vision.into_iter().map(|name| ("vision", name)));
+        flagged.map(|(flag, name)| format!("--{flag} {name} matches no advertised model; models are: {listed}"))
+            .collect()
+    }
+
+    fn log_advert(&self, advert: &Advert) {
+        log_advert(advert);
+        for warning in self.unmatched(&advert.models) {
+            tracing::warn!("{warning}");
+        }
     }
 
     /// The advert as the backend stands now. When the backend cannot be
@@ -1423,7 +1478,7 @@ fn tool_call_has_text(call: &Value) -> bool {
 mod tests {
     use super::{await_registration, backend_answers, backoff_after_drop, clean_hostname,
                 delta_tokens, detect_models, error_chain, jittered, parse_decode_idle_secs,
-                proxy_job, random_roll, MAX_BACKOFF,
+                proxy_job, random_roll, resolve_overrides, MAX_BACKOFF,
                 resolve_hostname, valid_server, worker_endpoint, Advert, Detector, Rejected,
                 StreamUsage, UsageTailFilter, watch_health};
     use std::time::{Duration, Instant};
@@ -2204,5 +2259,69 @@ mod tests {
         assert!(rolls.iter().all(|roll| (0.0..1.0).contains(roll)));
         // Workers that lost the same hub must not all pick the same pause.
         assert!(rolls.iter().any(|roll| (roll - rolls[0]).abs() > 1e-9));
+    }
+
+    fn names(list: &[&str]) -> Vec<String> {
+        list.iter().map(|name| name.to_string()).collect()
+    }
+
+    #[test]
+    fn an_override_matches_the_model_without_its_latest_tag() {
+        // W14: --context qwen4=1m against a detected "qwen4:latest" was
+        // dropped with no message, so the machine never got long-context
+        // traffic and nothing said why.
+        let overrides = HashMap::from([("qwen4".to_string(), 1_048_576u64)]);
+        let (resolved, unmatched) = resolve_overrides(&overrides, &names(&["qwen4:latest"]));
+        assert_eq!(resolved, HashMap::from([("qwen4:latest".to_string(), 1_048_576)]));
+        assert!(unmatched.is_empty());
+        // The other way round, and ignoring case, works too.
+        let overrides = HashMap::from([("Qwen4:Latest".to_string(), true)]);
+        let (resolved, unmatched) = resolve_overrides(&overrides, &names(&["qwen4"]));
+        assert_eq!(resolved, HashMap::from([("qwen4".to_string(), true)]));
+        assert!(unmatched.is_empty());
+    }
+
+    #[test]
+    fn an_exact_override_wins_over_a_loose_one() {
+        let overrides = HashMap::from([("qwen4".to_string(), 1u64),
+                                       ("qwen4:latest".to_string(), 2u64)]);
+        let (resolved, unmatched) =
+            resolve_overrides(&overrides, &names(&["qwen4:latest", "qwen4"]));
+        assert_eq!(resolved, HashMap::from([("qwen4:latest".to_string(), 2),
+                                            ("qwen4".to_string(), 1)]));
+        assert!(unmatched.is_empty());
+    }
+
+    #[test]
+    fn an_override_for_no_advertised_model_is_reported() {
+        let overrides = HashMap::from([("nope".to_string(), 5u64), ("qwen4".to_string(), 7)]);
+        let (resolved, unmatched) = resolve_overrides(&overrides, &names(&["qwen4"]));
+        assert_eq!(resolved, HashMap::from([("qwen4".to_string(), 7)]));
+        assert_eq!(unmatched, ["nope"]);
+        // A tag other than :latest is a different model, not a loose match.
+        let overrides = HashMap::from([("qwen4:7b".to_string(), false)]);
+        let (resolved, unmatched) = resolve_overrides(&overrides, &names(&["qwen4:latest"]));
+        assert!(resolved.is_empty());
+        assert_eq!(unmatched, ["qwen4:7b"]);
+    }
+
+    #[tokio::test]
+    async fn the_advert_applies_loosely_matched_overrides() {
+        // Nothing listens on the backend: the window can only come from
+        // the --context override.
+        let port = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap()
+            .local_addr().unwrap().port();
+        let detector = Detector {
+            client: reqwest::Client::new(),
+            backend: format!("http://127.0.0.1:{port}/v1"),
+            models: Vec::new(),
+            contexts: HashMap::from([("qwen4".to_string(), 1_048_576)]),
+            vision: HashMap::from([("QWEN4".to_string(), true), ("gone".to_string(), true)]),
+        };
+        let advert = detector.advert(names(&["qwen4:latest"]), &HashMap::new(), true).await;
+        assert_eq!(advert.contexts, HashMap::from([("qwen4:latest".to_string(), 1_048_576)]));
+        assert_eq!(advert.vision, HashMap::from([("qwen4:latest".to_string(), true)]));
+        assert_eq!(detector.unmatched(&advert.models),
+                   ["--vision gone matches no advertised model; models are: qwen4:latest"]);
     }
 }
