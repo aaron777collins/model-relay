@@ -1,10 +1,12 @@
 use std::sync::Arc;
+use std::time::Duration;
 
 use anyhow::{Context, Result};
 
 use relay::app::{build_router, AppState, Config};
 use relay::keys::KeyRegistry;
 use relay::owners::Registry;
+use relay::persist::{self, Flush};
 use relay::scheduling::RelayCore;
 use relay::usage::UsageStore;
 
@@ -62,21 +64,6 @@ async fn main() -> Result<()> {
         Ok(store) => Arc::new(store),
         Err(err) => anyhow::bail!("cannot open exchange file {exchange_file}: {err}"),
     };
-    // Exchange mutations stay in memory; this writes them every few seconds,
-    // and once more when the process is told to stop.
-    exchange.spawn_saver(std::time::Duration::from_secs(5));
-    tokio::spawn({
-        let exchange = exchange.clone();
-        async move {
-            stop_signal().await;
-            match tokio::task::spawn_blocking(move || exchange.flush()).await {
-                Ok(Ok(())) => {}
-                Ok(Err(err)) => tracing::warn!("exchange ledger flush on stop failed: {err}"),
-                Err(err) => tracing::warn!("exchange ledger flush on stop failed: {err}"),
-            }
-            std::process::exit(0);
-        }
-    });
     let availability_file = std::env::var("RELAY_AVAILABILITY_FILE")
         .unwrap_or_else(|_| "data/availability.json".to_string());
     let availability = match relay::availability::AvailabilityStore::open(&availability_file) {
@@ -89,6 +76,27 @@ async fn main() -> Result<()> {
         Ok(monitor) => Arc::new(monitor),
         Err(err) => anyhow::bail!("cannot open abuse file {abuse_file}: {err}"),
     };
+    // These stores change memory only; the savers write them every few
+    // seconds off the runtime, and once more when the process is told to
+    // stop. Availability is the largest file and changes least, so it is
+    // written less often.
+    let stores: [(&'static str, Arc<dyn Flush>, Duration); 5] = [
+        ("usage", usage.clone(), Duration::from_secs(5)),
+        ("ledger", ledger.clone(), Duration::from_secs(5)),
+        ("exchange ledger", exchange.clone(), Duration::from_secs(5)),
+        ("abuse monitor", abuse.clone(), Duration::from_secs(5)),
+        ("availability", availability.clone(), Duration::from_secs(15)),
+    ];
+    for (name, store, every) in &stores {
+        persist::spawn_saver(name, store.clone(), *every);
+    }
+    tokio::spawn(async move {
+        stop_signal().await;
+        for (name, store, _) in stores {
+            persist::flush_off_runtime(name, store).await;
+        }
+        std::process::exit(0);
+    });
     // Comms capture + failover (Dec 22 2026). RELAY_COMMS_LOG=0 disables the
     // capture log entirely (entries are still counted in memory by the core,
     // but nobody consumes them). Defaults mirror the ledger's path pattern.

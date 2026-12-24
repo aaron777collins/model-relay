@@ -44,8 +44,9 @@
 //! # Persistence
 //!
 //! `AbuseMonitor::open` persists owner stats, the flagged-pair and
-//! flagged-owner sets, counters and the capped flag list (atomic
-//! tmp+rename, 0600). Per-direction pair flows are NOT persisted: after a
+//! flagged-owner sets, counters and the capped flag list. Feed calls change
+//! memory only; the shared saver (`crate::persist`) writes the file every
+//! few seconds. Per-direction pair flows are NOT persisted: after a
 //! restart they are re-accumulated from live feed events. Owners/pairs
 //! already flagged stay in the flagged sets, so a flagged pair or owner is
 //! never re-flagged after restart even though its flow history is gone.
@@ -53,11 +54,13 @@
 
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::fs;
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::sync::Mutex;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use serde::{Deserialize, Serialize};
+
+use crate::persist::{Flush, JsonFile};
 
 /// Both directions of a pair must each supply at least this many credits for
 /// the pair to be a reciprocal-traffic candidate.
@@ -114,7 +117,7 @@ struct OwnerStats {
     exchanges: u64,
 }
 
-#[derive(Debug, Default, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
 struct AbuseData {
     /// Per-owner stats, keyed by owner name.
     #[serde(default)]
@@ -142,7 +145,6 @@ struct Inner {
     /// Per-direction flow totals keyed (provider, requester). NOT persisted:
     /// re-accumulated from live traffic after a restart (see module docs).
     flows: HashMap<(String, String), f64>,
-    dirty: bool,
 }
 
 /// Unordered pair key. Owner names are restricted to [a-z0-9._-] (see
@@ -160,15 +162,21 @@ fn now() -> f64 {
 }
 
 pub struct AbuseMonitor {
-    /// Some(..) when opened with persistence; None for `new()` (in-memory).
-    path: Option<PathBuf>,
+    /// In-memory for `new()`, which never writes.
+    file: JsonFile,
     inner: Mutex<Inner>,
+}
+
+impl Default for AbuseMonitor {
+    fn default() -> Self {
+        Self::new()
+    }
 }
 
 impl AbuseMonitor {
     /// In-memory monitor (no persistence).
     pub fn new() -> Self {
-        Self { path: None, inner: Mutex::new(Inner::default()) }
+        Self { file: JsonFile::in_memory(), inner: Mutex::new(Inner::default()) }
     }
 
     /// Persistent monitor: counters + flags + owner stats survive restarts.
@@ -176,7 +184,7 @@ impl AbuseMonitor {
     /// after restart (module docs).
     pub fn open(path: impl AsRef<Path>) -> Result<Self, std::io::Error> {
         let path = path.as_ref().to_path_buf();
-        let monitor = Self { path: Some(path.clone()), inner: Mutex::new(Inner::default()) };
+        let monitor = Self { file: JsonFile::new(&path), inner: Mutex::new(Inner::default()) };
         if path.exists() {
             let text = fs::read_to_string(&path)?;
             let mut data: AbuseData = serde_json::from_str(&text)?;
@@ -194,27 +202,15 @@ impl AbuseMonitor {
         self.inner.lock().unwrap_or_else(|e| e.into_inner())
     }
 
-    /// Atomic save (tmp + rename, 0600), mirroring ledger.rs. No-op for
-    /// in-memory monitors.
-    fn save(&self, inner: &Inner) -> Result<(), std::io::Error> {
-        let Some(path) = &self.path else {
-            return Ok(());
-        };
-        if let Some(parent) = path.parent() {
-            if !parent.as_os_str().is_empty() {
-                fs::create_dir_all(parent)?;
-            }
-        }
-        let text = serde_json::to_string_pretty(&inner.data)?;
-        let temporary = path.with_extension("tmp");
-        fs::write(&temporary, text.as_bytes())?;
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            fs::set_permissions(&temporary, fs::Permissions::from_mode(0o600))?;
-        }
-        fs::rename(&temporary, path)?;
-        Ok(())
+    /// Write pending changes to disk (blocking). No-op for in-memory
+    /// monitors. See `crate::persist`.
+    pub fn flush(&self) -> Result<(), std::io::Error> {
+        self.file.flush(|| self.lock().data.clone())
+    }
+
+    /// Completed file writes since open.
+    pub fn disk_writes(&self) -> u64 {
+        self.file.writes()
     }
 
     /// Feed EVERY recorded exchange (the relay core calls this alongside the
@@ -248,8 +244,7 @@ impl AbuseMonitor {
             Self::check_reciprocal(&mut inner, &fwd, &bwd, ts);
         }
         Self::check_disposable(&mut inner, provider, ts);
-        inner.dirty = true;
-        let _ = self.save(&inner);
+        self.file.mark_dirty();
     }
 
     /// A duplicate exchange id was rejected (replayed completion record).
@@ -264,8 +259,7 @@ impl AbuseMonitor {
             exchange_id,
             "duplicate exchange id rejected (replayed completion record)".to_string(),
         );
-        inner.dirty = true;
-        let _ = self.save(&inner);
+        self.file.mark_dirty();
     }
 
     /// A self-service exchange attempt (provider == requester) was skipped.
@@ -278,8 +272,7 @@ impl AbuseMonitor {
     pub fn note_self_service(&self, _owner: &str, _credits: f64, _ts: f64) {
         let mut inner = self.lock();
         inner.data.self_service_count = inner.data.self_service_count.saturating_add(1);
-        inner.dirty = true;
-        let _ = self.save(&inner);
+        self.file.mark_dirty();
     }
 
     /// Flags newest-first, capped at FLAGS_CAP (oldest dropped).
@@ -457,11 +450,26 @@ impl AbuseMonitor {
     }
 }
 
+impl Flush for AbuseMonitor {
+    fn flush(&self) -> std::io::Result<()> {
+        AbuseMonitor::flush(self)
+    }
+}
+
+impl Drop for AbuseMonitor {
+    /// Write what the saver has not written yet.
+    fn drop(&mut self) {
+        if let Err(e) = AbuseMonitor::flush(self) {
+            tracing::warn!("abuse monitor flush on drop failed: {e}");
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
 
-    fn temp_path(name: &str) -> PathBuf {
+    fn temp_path(name: &str) -> std::path::PathBuf {
         std::env::temp_dir().join(format!("abuse-test-{name}-{}.json", now() as u64))
     }
 
@@ -619,6 +627,29 @@ mod tests {
         assert!((entry["a_to_b"].as_f64().unwrap() - 1200.0).abs() < 1e-6);
         assert!((entry["b_to_a"].as_f64().unwrap() - 1200.0).abs() < 1e-6);
         assert_eq!(entry["flagged"].as_bool(), Some(true));
+    }
+
+    /// Each feed call used to rewrite the file inline; they now change
+    /// memory only until a flush.
+    #[test]
+    fn feed_calls_stay_in_memory_until_flush() {
+        let path = temp_path("deferred");
+        let _ = fs::remove_file(&path);
+        let m = AbuseMonitor::open(&path).unwrap();
+        for i in 0..100 {
+            m.note_exchange("a", "b", 1.0, now());
+            m.note_self_service("a", 1.0, now());
+            m.note_duplicate(&format!("ex-{i}"), now());
+        }
+        assert!(!path.exists(), "a feed call wrote the abuse file inline");
+        m.flush().unwrap();
+        assert_eq!(m.disk_writes(), 1);
+        drop(m);
+        let reopened = AbuseMonitor::open(&path).unwrap();
+        assert_eq!(reopened.summary().self_service_count, 100);
+        assert_eq!(reopened.summary().duplicate_count, 100);
+        drop(reopened);
+        let _ = fs::remove_file(&path);
     }
 
     #[test]

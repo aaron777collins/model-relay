@@ -9,6 +9,7 @@ pub mod keys;
 pub mod ledger;
 pub mod mail;
 pub mod owners;
+pub mod persist;
 pub mod protocol;
 pub mod releases;
 pub mod routing;

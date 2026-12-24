@@ -36,11 +36,13 @@
 
 use std::collections::HashMap;
 use std::fs;
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::sync::Mutex;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use serde::{Deserialize, Serialize};
+
+use crate::persist::{Flush, JsonFile};
 
 /// Minimum accepted speed: jobs slower than this are credited at this floor.
 pub const MIN_CREDIT_TPS: f64 = 10.0;
@@ -214,7 +216,7 @@ struct DayBucket {
     eff_seconds: f64,
 }
 
-#[derive(Debug, Default, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
 struct LedgerData {
     owners: HashMap<String, OwnerCredits>,
     /// Daily network-wide buckets, keyed "YYYY-MM-DD", kept newest-last.
@@ -261,15 +263,16 @@ struct LedgerData {
 #[derive(Default)]
 struct Inner {
     data: LedgerData,
-    dirty: bool,
     /// Per-owner surplus tokens drawn today (rate-limit + daily-cap window).
     surplus_today: HashMap<String, f64>,
     /// UTC day the surplus_today counters belong to (resets on day change).
     surplus_day: String,
 }
 
+/// Mutations stay in memory; the shared saver (`crate::persist`) writes
+/// the file every few seconds.
 pub struct LedgerStore {
-    path: PathBuf,
+    file: JsonFile,
     reserve_ratio: f64,
     freshness_secs: f64,
     demand_pct: f64,
@@ -343,7 +346,7 @@ impl LedgerStore {
             .filter(|v| !v.is_empty())
             .unwrap_or_else(|| DEFAULT_BASELINE_MODEL.to_string());
         let store = Self {
-            path: path.clone(),
+            file: JsonFile::new(&path),
             reserve_ratio,
             freshness_secs,
             demand_pct,
@@ -359,7 +362,7 @@ impl LedgerStore {
         if path.exists() {
             let text = fs::read_to_string(&path)?;
             let data: LedgerData = serde_json::from_str(&text)?;
-            *store.lock() = Inner { data, dirty: false, ..Inner::default() };
+            *store.lock() = Inner { data, ..Inner::default() };
         }
         Ok(store)
     }
@@ -368,20 +371,14 @@ impl LedgerStore {
         self.inner.lock().unwrap_or_else(|e| e.into_inner())
     }
 
-    fn save(&self, inner: &Inner) -> Result<(), std::io::Error> {
-        if let Some(parent) = self.path.parent() {
-            fs::create_dir_all(parent)?;
-        }
-        let text = serde_json::to_string_pretty(&inner.data)?;
-        let temporary = self.path.with_extension("tmp");
-        fs::write(&temporary, text.as_bytes())?;
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            fs::set_permissions(&temporary, fs::Permissions::from_mode(0o600))?;
-        }
-        fs::rename(&temporary, &self.path)?;
-        Ok(())
+    /// Write pending changes to disk (blocking). See `crate::persist`.
+    pub fn flush(&self) -> Result<(), std::io::Error> {
+        self.file.flush(|| self.lock().data.clone())
+    }
+
+    /// Completed file writes since open.
+    pub fn disk_writes(&self) -> u64 {
+        self.file.writes()
     }
 
     /// Current bar: token-weighted mean of daily EFFECTIVE network speeds
@@ -526,8 +523,7 @@ impl LedgerStore {
             }
         }
 
-        inner.dirty = true;
-        let _ = self.save(&inner);
+        self.file.mark_dirty();
         credits
     }
 
@@ -584,8 +580,7 @@ impl LedgerStore {
                 }
             }
         }
-        inner.dirty = true;
-        let _ = self.save(&inner);
+        self.file.mark_dirty();
     }
 
     /// Windowed (tokens, seconds, jobs) sums for one model over the trailing
@@ -794,8 +789,7 @@ impl LedgerStore {
             .entry(day_key(now()))
             .or_default();
         bucket.tokens = bucket.tokens.saturating_add(tokens);
-        inner.dirty = true;
-        let _ = self.save(&inner);
+        self.file.mark_dirty();
     }
 
     /// Completion tokens the owner consumed on OTHER people's workers over
@@ -828,8 +822,7 @@ impl LedgerStore {
             .entry(day_key(now()))
             .or_default();
         bucket.tokens = bucket.tokens.saturating_add(tokens);
-        inner.dirty = true;
-        let _ = self.save(&inner);
+        self.file.mark_dirty();
     }
 
     /// Completion tokens the owner consumed on their OWN workers over the
@@ -906,8 +899,7 @@ impl LedgerStore {
         }
         *inner.surplus_today.entry(owner.to_string()).or_default() += tokens as f64;
         inner.data.surplus_drawn += tokens as f64;
-        inner.dirty = true;
-        let _ = self.save(&inner);
+        self.file.mark_dirty();
         Ok(())
     }
 
@@ -946,8 +938,7 @@ impl LedgerStore {
         // They are NOT reserve-locked (they are a grant, not earnings).
         let entry = inner.data.owners.entry(owner.to_string()).or_default();
         entry.credits += grant;
-        inner.dirty = true;
-        let _ = self.save(&inner);
+        self.file.mark_dirty();
         Ok(grant)
     }
 
@@ -985,8 +976,7 @@ impl LedgerStore {
         entry.credits += credits;
         entry.locked += owner_lock;
         inner.data.trial_pool += trial_accrual;
-        inner.dirty = true;
-        let _ = self.save(&inner);
+        self.file.mark_dirty();
     }
 
     /// Full surplus eligibility verdict for the request path.
@@ -1010,6 +1000,21 @@ impl LedgerStore {
     fn cutoff_day() -> String {
         let days = (now() / 86400.0).floor() as i64 - (WINDOW_DAYS as i64 - 1);
         day_key(days as f64 * 86400.0)
+    }
+}
+
+impl Flush for LedgerStore {
+    fn flush(&self) -> std::io::Result<()> {
+        LedgerStore::flush(self)
+    }
+}
+
+impl Drop for LedgerStore {
+    /// Write what the saver has not written yet.
+    fn drop(&mut self) {
+        if let Err(e) = LedgerStore::flush(self) {
+            tracing::warn!("ledger flush on drop failed: {e}");
+        }
     }
 }
 
@@ -1272,6 +1277,28 @@ mod tests {
         if let Some(a) = store.owner("alice") {
             assert!(a.spendable() >= 0.0);
         }
+    }
+
+    /// Every ledger mutation used to rewrite the file inline, on the
+    /// worker socket loop. They now change memory only until a flush.
+    #[test]
+    fn mutations_stay_in_memory_until_flush() {
+        let path = std::env::temp_dir()
+            .join(format!("ledger-deferred-{}-{}.json", std::process::id(), now() as u64));
+        let store = LedgerStore::open(&path).unwrap();
+        store.record_job("alice", 1000, 20.0, 50.0, None);
+        store.record_model_stats("m", 1000, 20.0);
+        store.record_consumption("bob", 1000);
+        store.record_own_consumption("alice", 10);
+        assert!(!path.exists(), "a mutation wrote the ledger file inline");
+        store.flush().unwrap();
+        store.flush().unwrap();
+        assert_eq!(store.disk_writes(), 1);
+        let reopened = LedgerStore::open(&path).unwrap();
+        assert!(reopened.owner("alice").is_some());
+        assert_eq!(reopened.consumption_30d("bob"), 1000);
+        drop(reopened);
+        let _ = fs::remove_file(&path);
     }
 
     #[test]

@@ -49,8 +49,8 @@
 //!
 //! # Persistence
 //!
-//! Mutations change memory only and mark the store dirty. A background
-//! saver ([`ExchangeStore::spawn_saver`]) writes the whole ledger as compact
+//! Mutations change memory only and mark the store dirty. The shared
+//! saver ([`crate::persist::spawn_saver`]) writes the whole ledger as compact
 //! JSON every few seconds, off the async runtime, and dropping the store
 //! writes anything still pending. The file holds up to EXCHANGE_MAX_ENTRIES
 //! entries (tens of MB), so rewriting it on every request stalled the
@@ -59,13 +59,14 @@
 
 use std::collections::{HashMap, HashSet};
 use std::fs;
-use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, Mutex};
+use std::path::Path;
+use std::sync::Mutex;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
+
+use crate::persist::{Flush, JsonFile};
 
 /// Audit-history cap: entries beyond this are pruned oldest-first. The cap
 /// bounds storage only — balances come from per-owner totals that survive
@@ -170,8 +171,6 @@ struct ExchangeData {
 #[derive(Default)]
 struct Inner {
     data: ExchangeData,
-    /// Set by every mutation; cleared when a flush takes its snapshot.
-    dirty: bool,
     /// Recent exchange ids for dedupe. Not persisted; reseeded from entries
     /// on open. Bounded: when it exceeds EXCHANGE_MAX_ENTRIES it is cleared
     /// and reseeded from the ids of surviving entries. Exchange ids are lease
@@ -189,14 +188,9 @@ fn now() -> f64 {
 }
 
 pub struct ExchangeStore {
-    path: PathBuf,
     max_entries: usize,
     inner: Mutex<Inner>,
-    /// Held for a whole flush (snapshot through rename) so two flushes can
-    /// neither share the temporary file nor land an older snapshot last.
-    write_lock: Mutex<()>,
-    /// Completed file writes, for tests and diagnostics.
-    disk_writes: AtomicU64,
+    file: JsonFile,
 }
 
 impl ExchangeStore {
@@ -215,11 +209,9 @@ impl ExchangeStore {
     ) -> Result<Self, std::io::Error> {
         let path = path.as_ref().to_path_buf();
         let store = Self {
-            path: path.clone(),
             max_entries,
             inner: Mutex::new(Inner::default()),
-            write_lock: Mutex::new(()),
-            disk_writes: AtomicU64::new(0),
+            file: JsonFile::new(&path),
         };
         if path.exists() {
             let text = fs::read_to_string(&path)?;
@@ -254,12 +246,9 @@ impl ExchangeStore {
                 .iter()
                 .map(|e| e.exchange_id.clone())
                 .collect();
-            *store.lock() = Inner {
-                data,
-                dirty: pruned,
-                seen_ids,
-            };
+            *store.lock() = Inner { data, seen_ids };
             if pruned {
+                store.file.mark_dirty();
                 let _ = store.flush();
             }
         }
@@ -275,63 +264,12 @@ impl ExchangeStore {
     /// enough to copy the data, so callers are not blocked by the write.
     /// On failure the store stays dirty and the next flush tries again.
     pub fn flush(&self) -> Result<(), std::io::Error> {
-        let _writing = self.write_lock.lock().unwrap_or_else(|e| e.into_inner());
-        let snapshot = {
-            let mut inner = self.lock();
-            if !inner.dirty {
-                return Ok(());
-            }
-            inner.dirty = false;
-            inner.data.clone()
-        };
-        let written = self.write_file(&snapshot);
-        if written.is_err() {
-            self.lock().dirty = true;
-        } else {
-            self.disk_writes.fetch_add(1, Ordering::Relaxed);
-        }
-        written
-    }
-
-    /// Spawn a task that flushes every `every` on the blocking pool. Errors
-    /// are logged and retried on the next tick. Aborting the task never
-    /// leaves a partial file, because each write is atomic.
-    pub fn spawn_saver(self: &Arc<Self>, every: std::time::Duration) -> tokio::task::JoinHandle<()> {
-        let store = Arc::clone(self);
-        tokio::spawn(async move {
-            let mut tick = tokio::time::interval(every);
-            tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
-            loop {
-                tick.tick().await;
-                let flushing = Arc::clone(&store);
-                match tokio::task::spawn_blocking(move || flushing.flush()).await {
-                    Ok(Ok(())) => {}
-                    Ok(Err(e)) => tracing::warn!("exchange ledger flush failed: {e}"),
-                    Err(e) => tracing::warn!("exchange ledger flush task failed: {e}"),
-                }
-            }
-        })
+        self.file.flush(|| self.lock().data.clone())
     }
 
     /// Completed file writes since open.
     pub fn disk_writes(&self) -> u64 {
-        self.disk_writes.load(Ordering::Relaxed)
-    }
-
-    fn write_file(&self, data: &ExchangeData) -> Result<(), std::io::Error> {
-        if let Some(parent) = self.path.parent() {
-            fs::create_dir_all(parent)?;
-        }
-        let raw = serde_json::to_vec(data)?;
-        let temporary = self.path.with_extension("tmp");
-        fs::write(&temporary, raw)?;
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            fs::set_permissions(&temporary, fs::Permissions::from_mode(0o600))?;
-        }
-        fs::rename(&temporary, &self.path)?;
-        Ok(())
+        self.file.writes()
     }
 
     /// Drop the oldest entries until `len <= max_entries`. Entries are
@@ -423,18 +361,18 @@ impl ExchangeStore {
             // recorded" (Duplicate) without touching duplicate_count.
             let mut inner = self.lock();
             inner.data.invalid_count += 1;
-            inner.dirty = true;
+            self.file.mark_dirty();
             return RecordOutcome::Duplicate;
         }
         let mut inner = self.lock();
         if inner.seen_ids.contains(exchange_id) {
             inner.data.duplicate_count += 1;
-            inner.dirty = true;
+            self.file.mark_dirty();
             return RecordOutcome::Duplicate;
         }
         if provider == requester {
             inner.data.self_service_count += 1;
-            inner.dirty = true;
+            self.file.mark_dirty();
             return RecordOutcome::SelfService;
         }
         // One exchange -> two entries (provider side + requester side),
@@ -469,7 +407,7 @@ impl ExchangeStore {
             inner.seen_ids.clear();
             inner.seen_ids.extend(ids);
         }
-        inner.dirty = true;
+        self.file.mark_dirty();
         RecordOutcome::Recorded
     }
 
@@ -523,7 +461,7 @@ impl ExchangeStore {
             .data
             .reservations
             .insert(reservation.id.clone(), reservation.clone());
-        inner.dirty = true;
+        self.file.mark_dirty();
         Ok(reservation)
     }
 
@@ -542,7 +480,7 @@ impl ExchangeStore {
     fn remove_reservation(&self, reservation_id: &str) {
         let mut inner = self.lock();
         if inner.data.reservations.remove(reservation_id).is_some() {
-            inner.dirty = true;
+            self.file.mark_dirty();
         }
     }
 
@@ -642,6 +580,12 @@ impl ExchangeStore {
     }
 }
 
+impl Flush for ExchangeStore {
+    fn flush(&self) -> std::io::Result<()> {
+        ExchangeStore::flush(self)
+    }
+}
+
 impl Drop for ExchangeStore {
     /// Write what the saver has not written yet.
     fn drop(&mut self) {
@@ -668,7 +612,7 @@ mod tests {
 
     static SEQ: AtomicU64 = AtomicU64::new(0);
 
-    fn temp_path(name: &str) -> PathBuf {
+    fn temp_path(name: &str) -> std::path::PathBuf {
         let n = SEQ.fetch_add(1, Ordering::SeqCst);
         std::env::temp_dir().join(format!(
             "exchange-test-{name}-{}-{n}.json",
@@ -1125,8 +1069,9 @@ mod tests {
     #[tokio::test]
     async fn spawn_saver_writes_pending_changes() {
         let path = temp_path("saver");
-        let store = Arc::new(ExchangeStore::open(&path).unwrap());
-        let saver = store.spawn_saver(std::time::Duration::from_millis(20));
+        let store = std::sync::Arc::new(ExchangeStore::open(&path).unwrap());
+        let saver = crate::persist::spawn_saver(
+            "exchange ledger", store.clone(), std::time::Duration::from_millis(20));
         store.record_exchange("alice", "bob", 7.0, "sv-1");
         let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
         while store.disk_writes() == 0 && std::time::Instant::now() < deadline {

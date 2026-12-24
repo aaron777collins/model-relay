@@ -45,14 +45,18 @@
 //! disconnect/pause/suspend. All timestamps are explicit epoch seconds, so
 //! the store is fully synchronous and correct for arbitrary injected
 //! timestamps (tests inject timestamps directly — no sleeps).
+//!
+//! Mutations change memory only. The shared saver (`crate::persist`) writes
+//! the file, which can reach tens of MB, every few seconds off the runtime.
 
 use std::fs;
-use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::path::Path;
 use std::sync::Mutex;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use serde::{Deserialize, Serialize};
+
+use crate::persist::{Flush, JsonFile};
 
 /// Default rolling window length in seconds (7 days).
 pub const AVAILABILITY_WINDOW_SECS_DEFAULT: f64 = 604_800.0;
@@ -62,13 +66,6 @@ pub const DISCONNECT_GRACE_SECS_DEFAULT: f64 = 300.0;
 /// Hard cap on retained segments. Over the cap, oldest-ended first is
 /// pruned on save; open segments are never pruned.
 pub const AVAILABILITY_MAX_SEGMENTS: usize = 200_000;
-/// Minimum wall-clock interval between rebase-triggered full-file persists.
-/// The 15s availability ticker rebase-fires EVERY eligible worker, and a
-/// full-file write per worker per round is ~8 x 21 MB / 15 s of write
-/// amplification at Dec 2026 segment volume. A crash between throttled
-/// persists loses at most one interval of rebase tps on the open segment —
-/// irrelevant to scoring. begin/end (real state transitions) always persist.
-pub const REBASE_PERSIST_INTERVAL_MS: u64 = 60_000;
 /// Closed segments whose end is older than window + this margin are dropped
 /// on save (30-day audit margin).
 const AUDIT_MARGIN_SECS: f64 = 30.0 * 86400.0;
@@ -192,17 +189,14 @@ pub struct UptimeInfo {
 #[derive(Default)]
 struct Inner {
     data: AvailData,
-    dirty: bool,
 }
 
 pub struct AvailabilityStore {
-    path: PathBuf,
+    file: JsonFile,
     window_secs: f64,
     grace_secs: f64,
     max_segments: usize,
     inner: Mutex<Inner>,
-    /// Epoch-ms of the last full-file persist (rebase throttle).
-    last_persist_ms: AtomicU64,
 }
 
 impl AvailabilityStore {
@@ -232,12 +226,11 @@ impl AvailabilityStore {
     ) -> Result<Self, std::io::Error> {
         let path = path.as_ref().to_path_buf();
         let store = Self {
-            path: path.clone(),
+            file: JsonFile::new(&path),
             window_secs,
             grace_secs,
             max_segments,
             inner: Mutex::new(Inner::default()),
-            last_persist_ms: AtomicU64::new(0),
         };
         if path.exists() {
             let text = fs::read_to_string(&path)?;
@@ -252,7 +245,7 @@ impl AvailabilityStore {
                 }
             }
             merge_contiguous(&mut data.segments);
-            *store.lock() = Inner { data, dirty: false };
+            *store.lock() = Inner { data };
         }
         Ok(store)
     }
@@ -261,53 +254,16 @@ impl AvailabilityStore {
         self.inner.lock().unwrap_or_else(|e| e.into_inner())
     }
 
-    /// Atomic save: write tmp file, chmod 0600, rename over the target.
-    /// Takes a data SNAPSHOT cloned under the lock, so serialize + write
-    /// (21 MB at Dec 2026 segment volume) never blocks readers — the store
-    /// mutex previously stayed held across the whole write, stalling
-    /// /api/status availability reads for tens of seconds right after login.
-    fn persist(&self, data: &AvailData) -> Result<(), std::io::Error> {
-        if let Some(parent) = self.path.parent() {
-            fs::create_dir_all(parent)?;
-        }
-        let bytes = serde_json::to_vec(data)?;
-        let temporary = self.path.with_extension("tmp");
-        fs::write(&temporary, &bytes)?;
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            fs::set_permissions(&temporary, fs::Permissions::from_mode(0o600))?;
-        }
-        fs::rename(&temporary, &self.path)?;
-        Ok(())
+    /// Write pending changes to disk (blocking). The data is copied under
+    /// the lock and written outside it, so readers are never blocked by the
+    /// write. See `crate::persist`.
+    pub fn flush(&self) -> Result<(), std::io::Error> {
+        self.file.flush(|| self.lock().data.clone())
     }
 
-    fn now_ms() -> u64 {
-        SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .map(|d| d.as_millis() as u64)
-            .unwrap_or(0)
-    }
-
-    /// Persist immediately (real state transitions: begin/end/close_owner).
-    fn persist_now(&self, data: &AvailData) {
-        self.last_persist_ms.store(Self::now_ms(), Ordering::Relaxed);
-        let _ = self.persist(data);
-    }
-
-    /// Rebase-only persistence is throttled to REBASE_PERSIST_INTERVAL_MS:
-    /// the ticker calls tick() for every eligible worker every 15 s. Returns
-    /// true (and claims the slot) when a rebase may persist now, so tick()
-    /// only clones the data when it will write it. An occasional racing
-    /// double-persist is harmless.
-    fn claim_rebase_persist(&self) -> bool {
-        let now_ms = Self::now_ms();
-        let last = self.last_persist_ms.load(Ordering::Relaxed);
-        if now_ms.saturating_sub(last) < REBASE_PERSIST_INTERVAL_MS {
-            return false;
-        }
-        self.last_persist_ms.store(now_ms, Ordering::Relaxed);
-        true
+    /// Completed file writes since open.
+    pub fn disk_writes(&self) -> u64 {
+        self.file.writes()
     }
 
     /// Drop closed segments older than window + audit margin, then enforce
@@ -360,12 +316,8 @@ impl AvailabilityStore {
     /// re-registration never double-counts. `tps` sanitized: non-finite or
     /// negative => 0.0.
     pub fn begin(&self, owner: &str, name: &str, tps: f64, ts: f64) {
-        let data = {
-            let mut inner = self.lock();
-            self.apply_begin(&mut inner, owner, name, sanitize_tps(tps), ts);
-            inner.data.clone()
-        };
-        self.persist_now(&data);
+        let mut inner = self.lock();
+        self.apply_begin(&mut inner, owner, name, sanitize_tps(tps), ts);
     }
 
     /// Shared mutation for begin/tick: close any open segment for the key at
@@ -388,32 +340,29 @@ impl AvailabilityStore {
         if ts < *first {
             *first = ts;
         }
-        inner.dirty = true;
+        self.file.mark_dirty();
         Self::prune(&mut inner.data.segments, self.window_secs, self.max_segments);
     }
 
     /// Close the open segment for `(owner, name)` at `ts`. No-op if none
     /// open.
     pub fn end(&self, owner: &str, name: &str, ts: f64) {
-        let snapshot = {
-            let mut inner = self.lock();
-            let mut changed = false;
-            for seg in inner.data.segments.iter_mut() {
-                if seg.owner == owner && seg.name == name && seg.end.is_none() {
-                    seg.end = Some(ts);
-                    changed = true;
-                }
+        self.close_where(ts, |seg| seg.owner == owner && seg.name == name);
+    }
+
+    /// Close every open segment that `matches` at `ts`, then prune.
+    fn close_where(&self, ts: f64, matches: impl Fn(&AvailSegment) -> bool) {
+        let mut inner = self.lock();
+        let mut changed = false;
+        for seg in inner.data.segments.iter_mut() {
+            if seg.end.is_none() && matches(seg) {
+                seg.end = Some(ts);
+                changed = true;
             }
-            if !changed {
-                None
-            } else {
-                inner.dirty = true;
-                Self::prune(&mut inner.data.segments, self.window_secs, self.max_segments);
-                Some(inner.data.clone())
-            }
-        };
-        if let Some(data) = snapshot {
-            self.persist_now(&data);
+        }
+        if changed {
+            self.file.mark_dirty();
+            Self::prune(&mut inner.data.segments, self.window_secs, self.max_segments);
         }
     }
 
@@ -422,50 +371,24 @@ impl AvailabilityStore {
     /// Older segments keep the tps they were scored with (no retroactive
     /// re-benchmarking). This fires for every eligible worker every 15 s, so
     /// when the tps has not materially changed (see `rebase_is_material`) the
-    /// open segment simply keeps running and nothing is written. Persistence
-    /// is throttled.
+    /// open segment simply keeps running and the store stays clean.
     pub fn tick(&self, owner: &str, name: &str, tps: f64, ts: f64) {
         let tps = sanitize_tps(tps);
-        let snapshot = {
-            let mut inner = self.lock();
-            let open = inner.data.segments.iter()
-                .find(|s| s.owner == owner && s.name == name && s.end.is_none());
-            if let Some(seg) = open {
-                if !rebase_is_material(seg.tps, seg.start, tps, ts) {
-                    return;
-                }
+        let mut inner = self.lock();
+        let open = inner.data.segments.iter()
+            .find(|s| s.owner == owner && s.name == name && s.end.is_none());
+        if let Some(seg) = open {
+            if !rebase_is_material(seg.tps, seg.start, tps, ts) {
+                return;
             }
-            self.apply_begin(&mut inner, owner, name, tps, ts);
-            self.claim_rebase_persist().then(|| inner.data.clone())
-        };
-        if let Some(data) = snapshot {
-            let _ = self.persist(&data);
         }
+        self.apply_begin(&mut inner, owner, name, tps, ts);
     }
 
     /// Close ALL open segments for an owner at `ts` (owner fully offline or
     /// paused — capacity reserved for private use stops earning).
     pub fn close_owner(&self, owner: &str, ts: f64) {
-        let snapshot = {
-            let mut inner = self.lock();
-            let mut changed = false;
-            for seg in inner.data.segments.iter_mut() {
-                if seg.owner == owner && seg.end.is_none() {
-                    seg.end = Some(ts);
-                    changed = true;
-                }
-            }
-            if !changed {
-                None
-            } else {
-                inner.dirty = true;
-                Self::prune(&mut inner.data.segments, self.window_secs, self.max_segments);
-                Some(inner.data.clone())
-            }
-        };
-        if let Some(data) = snapshot {
-            self.persist_now(&data);
-        }
+        self.close_where(ts, |seg| seg.owner == owner);
     }
 
     /// Score at the current instant: Σ tps × duration over the owner's
@@ -644,6 +567,21 @@ impl AvailabilityStore {
     /// Number of segments currently retained (open + closed).
     pub fn segment_count(&self) -> usize {
         self.lock().data.segments.len()
+    }
+}
+
+impl Flush for AvailabilityStore {
+    fn flush(&self) -> std::io::Result<()> {
+        AvailabilityStore::flush(self)
+    }
+}
+
+impl Drop for AvailabilityStore {
+    /// Write what the saver has not written yet.
+    fn drop(&mut self) {
+        if let Err(e) = AvailabilityStore::flush(self) {
+            tracing::warn!("availability flush on drop failed: {e}");
+        }
     }
 }
 
@@ -1277,6 +1215,47 @@ mod tests {
         let _ = fs::remove_file(&path);
     }
 
+    // 27. begin, end and tick change memory only. They used to rewrite the
+    //     whole file (tens of MB at the segment cap) on every call.
+    #[test]
+    fn mutations_do_not_write_the_file() {
+        let path = temp_path("deferred");
+        let store = AvailabilityStore::open_with_config(
+            &path,
+            AVAILABILITY_WINDOW_SECS_DEFAULT,
+            DISCONNECT_GRACE_SECS_DEFAULT,
+            AVAILABILITY_MAX_SEGMENTS,
+        )
+        .unwrap();
+        let t0 = now() - 1000.0;
+        store.begin("alice", "w1", 10.0, t0);
+        store.tick("alice", "w1", 20.0, t0 + 120.0);
+        store.end("alice", "w1", t0 + 200.0);
+        store.close_owner("alice", t0 + 300.0);
+        assert!(!path.exists(), "a mutation wrote the file inline");
+        assert_eq!(store.segment_count(), 2);
+        store.flush().unwrap();
+        store.flush().unwrap();
+        assert_eq!(store.disk_writes(), 1, "a clean store is not written again");
+        // A no-op tick leaves the store clean.
+        store.begin("alice", "w1", 10.0, t0 + 400.0);
+        store.flush().unwrap();
+        store.tick("alice", "w1", 10.0, t0 + 415.0);
+        store.flush().unwrap();
+        assert_eq!(store.disk_writes(), 2);
+        drop(store);
+        let reopened = AvailabilityStore::open_with_config(
+            &path,
+            AVAILABILITY_WINDOW_SECS_DEFAULT,
+            DISCONNECT_GRACE_SECS_DEFAULT,
+            AVAILABILITY_MAX_SEGMENTS,
+        )
+        .unwrap();
+        assert_eq!(reopened.segment_count(), 3);
+        assert!(reopened.is_online("alice"));
+        let _ = fs::remove_file(&path);
+    }
+
     // 26. The store file is written compact. At the old segment volume the
     //     pretty-printed file was 28 MB, about twice the compact size.
     #[test]
@@ -1290,6 +1269,7 @@ mod tests {
         )
         .unwrap();
         store.begin("alice", "w1", 10.0, now() - 100.0);
+        store.flush().unwrap();
         let text = fs::read_to_string(&path).unwrap();
         assert!(!text.contains('\n'), "expected compact JSON, got: {text}");
         let _ = fs::remove_file(&path);

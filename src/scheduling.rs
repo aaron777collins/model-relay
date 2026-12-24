@@ -1644,8 +1644,9 @@ impl RelayCore {
                 }
                 actions
             };
-            // begin/end write the store file synchronously, so apply the
-            // actions on a blocking thread instead of stalling the runtime.
+            // begin/end/tick scan and prune every stored segment (up to the
+            // cap), so apply the actions on a blocking thread instead of
+            // stalling the runtime.
             let availability = self.availability.clone();
             let applied = tokio::task::spawn_blocking(move || {
                 let now = epoch();
@@ -4820,6 +4821,40 @@ mod contribution_tests {
 
     fn load(avail: usize, credit: usize) -> CallerLoad {
         CallerLoad { active: avail + credit, avail, credit }
+    }
+
+    /// A finished request runs record_stats on the worker's socket loop. It
+    /// used to rewrite the usage, ledger and abuse files there, one full
+    /// file write per store. It now changes memory only and the saver
+    /// writes the files later, off the runtime.
+    #[test]
+    fn record_stats_does_not_write_store_files() {
+        let tag = "no-inline-writes";
+        let f = fixture(tag);
+        let (tx, _rx) = mpsc::unbounded_channel();
+        let worker = f.core.attach(WorkerState::new(
+            "w1".to_string(), "bob".to_string(), 1,
+            vec!["m".to_string()], HashMap::new(), HashMap::new(), tx)).unwrap();
+        let (session, _rx) = Session::new(
+            Some("alice".to_string()), Some("key-1".to_string()), 0, "fast".to_string(), None,
+            false, "m".to_string(), serde_json::json!({"max_tokens": 100}), JobKind::Chat);
+        let lease = Arc::new(Lease::new(session, worker.id.clone()));
+        f.core.record_stats(&lease, 100, 4.0, Some(500), Some(200), Some(1.0));
+        // The request was counted in memory.
+        assert_eq!(f.core.usage.snapshot()["key-1"].requests, 1);
+        assert!(f.core.ledger.owner("bob").is_some());
+        let file = |store: &str| std::env::temp_dir()
+            .join(format!("sched-contrib-{tag}-{store}-{}.json", std::process::id()));
+        for store in ["usage", "ledger", "abuse"] {
+            assert!(!file(store).exists(), "record_stats wrote the {store} file inline");
+        }
+        // The saver writes them later.
+        f.core.usage.flush().unwrap();
+        f.core.ledger.flush().unwrap();
+        for store in ["usage", "ledger"] {
+            assert!(file(store).exists(), "flush did not write the {store} file");
+            let _ = std::fs::remove_file(file(store));
+        }
     }
 
     /// Spec test #1: a sole contributing requester can use ALL compatible spare

@@ -94,6 +94,10 @@ fn usage_records_totals_forget_and_persist() {
     assert!(!snapshot.contains_key("key-a"));
     assert_eq!(snapshot.len(), 1);
 
+    // Records stay in memory until the saver flushes them.
+    assert!(!path.exists(), "record wrote the usage file inline");
+    store.flush().unwrap();
+    assert_eq!(store.disk_writes(), 1);
     let reopened = UsageStore::open(&path).unwrap();
     let snapshot = reopened.snapshot();
     assert_eq!(snapshot["key-b"].completion_tokens, 7);
