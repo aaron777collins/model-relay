@@ -501,8 +501,9 @@ async fn proxy_job(id: String, body: Value, backend: String, client: reqwest::Cl
     let mut usage = StreamUsage::default();
     let mut tokens: u64 = 0;
     // Time-to-first-token for the prefill-speed measurement: elapsed when the
-    // first chunk carrying real content tokens arrives (role-only/empty deltas
-    // and the usage tail count zero tokens, so they are skipped naturally).
+    // first chunk carrying output arrives (content, reasoning or tool-call
+    // text; see delta_tokens). Role-only/empty deltas and the usage tail
+    // count zero tokens, so they are skipped naturally.
     let mut ttft: Option<f64> = None;
     if streaming {
         let mut stream = response.bytes_stream();
@@ -744,8 +745,23 @@ fn delta_tokens(line: &str, usage: &mut StreamUsage) -> u64 {
                 _ => {}
             }
         }
+        // An agent turn may stream nothing but tool calls. Each entry that
+        // carries a name or argument text is output, so ttft is recorded
+        // and the decode stall detector arms for these turns too.
+        if let Some(calls) = delta.get("tool_calls").and_then(Value::as_array) {
+            count += calls.iter().filter(|call| tool_call_has_text(call)).count() as u64;
+        }
     }
     count
+}
+
+fn tool_call_has_text(call: &Value) -> bool {
+    let Some(function) = call.get("function") else {
+        return false;
+    };
+    ["name", "arguments"].iter().any(|key| {
+        function.get(*key).and_then(Value::as_str).is_some_and(|text| !text.is_empty())
+    })
 }
 
 #[cfg(test)]
@@ -807,6 +823,21 @@ mod tests {
         assert_eq!(delta_tokens(empty, &mut usage), 0, "empty delta ignored");
         let done = "data: [DONE]";
         assert_eq!(delta_tokens(done, &mut usage), 0, "[DONE] ignored");
+    }
+
+    #[test]
+    fn tool_call_deltas_count_as_output_tokens() {
+        // An agent turn can stream only tool calls. Those deltas must count,
+        // or ttft is never recorded and the decode stall detector never arms.
+        let mut usage = StreamUsage::default();
+        let args = r#"data: {"choices":[{"index":0,"delta":{"tool_calls":[{"index":0,"function":{"arguments":"{\"a\""}}]}}]}"#;
+        assert_eq!(delta_tokens(args, &mut usage), 1, "tool-call arguments count");
+        let name = r#"data: {"choices":[{"index":0,"delta":{"tool_calls":[{"index":0,"id":"c1","type":"function","function":{"name":"f","arguments":""}}]}}]}"#;
+        assert_eq!(delta_tokens(name, &mut usage), 1, "tool-call name counts");
+        let blank = r#"data: {"choices":[{"index":0,"delta":{"tool_calls":[{"index":0,"function":{"name":"","arguments":""}}]}}]}"#;
+        assert_eq!(delta_tokens(blank, &mut usage), 0, "empty tool call ignored");
+        let role = r#"data: {"choices":[{"index":0,"delta":{"role":"assistant"}}]}"#;
+        assert_eq!(delta_tokens(role, &mut usage), 0, "role-only delta ignored");
     }
 
     #[test]
