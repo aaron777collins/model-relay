@@ -48,6 +48,8 @@ pub const LEASE_MAX: Duration = Duration::from_secs(3600);
 pub const BENCHMARK: Duration = Duration::from_secs(90);
 /// Vision probes are tiny; a backend that cannot take them answers fast.
 pub const PROBE: Duration = Duration::from_secs(60);
+/// How often models with no vision answer yet are probed again.
+pub const VISION_RETRY: Duration = Duration::from_secs(60);
 pub const MAX_WAITING: usize = 128;
 pub const MAX_WORKERS: usize = 128;
 pub const CHANNEL_CAPACITY: usize = 64;
@@ -1289,6 +1291,7 @@ impl RelayCore {
         });
         tokio::spawn(core.clone().reap_task());
         tokio::spawn(core.clone().availability_task());
+        tokio::spawn(core.clone().vision_task());
         core
     }
 
@@ -3226,18 +3229,16 @@ impl RelayCore {
             }
         };
         if lease.session.kind == JobKind::Probe {
-            // Probe finished without a usable answer (or with an error frame):
-            // the spawn loop already drained/timeout-ed; just release accounting.
-            let mut core = self.lock();
-            core.probing.remove(&lease.id);
-            if let Some(set) = core.probing_models.get_mut(worker_id) {
-                set.remove(&lease.session.model);
-                if set.is_empty() {
-                    core.probing_models.remove(worker_id);
-                }
-            }
-            self.drop_lease(&lease, &mut core);
-            self.changed.notify_waiters();
+            // Only a held 4xx gets here still running (route() finishes a
+            // probe on any other Headers). A clean client error means the
+            // model takes no images; a resource failure, an Error frame or
+            // an End with no Headers records no answer.
+            let status = lease.status.load(Ordering::Relaxed);
+            let no_images = kind == TerminalKind::End && (400..500).contains(&status) && {
+                let held = lease.held_error.lock().unwrap_or_else(|e| e.into_inner()).take();
+                !is_worker_fault(status, held.as_deref().unwrap_or_default())
+            };
+            self.finish_probe(&lease.id, no_images.then_some(false));
             return;
         }
         // Error-hold verdict (Dec 24 2026): a job that ended cleanly (End)
@@ -3453,21 +3454,17 @@ impl RelayCore {
                 let Some(lease) = self.lookup(worker_id, &id) else { return };
                 lease.touch();
                 if lease.session.kind == JobKind::Probe {
-                    // Probe answered: record the capability, release the lease.
-                    let model = lease.session.model.clone();
-                    let vision = (200..300).contains(&status);
-                    {
-                        let mut core = self.lock();
-                        core.probing.remove(&id);
-                        if let Some(set) = core.probing_models.get_mut(worker_id) {
-                            set.remove(&model);
-                            if set.is_empty() {
-                                core.probing_models.remove(worker_id);
-                            }
-                        }
-                        self.drop_lease(&lease, &mut core);
+                    if (400..500).contains(&status) && !is_worker_fault(status, b"") {
+                        // Either "this model takes no images" or a resource
+                        // failure dressed as a 4xx (llama.cpp's CUDA OOM is
+                        // a 400). Hold the body; the End frame decides.
+                        lease.status.store(status, Ordering::Relaxed);
+                        *lease.held_error.lock().unwrap_or_else(|e| e.into_inner()) = Some(Vec::new());
+                        return;
                     }
-                    self.finish_probe(worker_id, &model, vision).await;
+                    // A 2xx means vision. Anything else (5xx, 408, 429) says
+                    // nothing about the model: record no answer.
+                    self.finish_probe(&id, (200..300).contains(&status).then_some(true));
                     return;
                 }
                 lease.has_headers.store(true, Ordering::Relaxed);
@@ -3594,13 +3591,11 @@ impl RelayCore {
 
     /// Send a 1x1-image chat completion to a worker's backend through the
     /// standard job channel. The worker forwards it verbatim to its OpenAI-
-    /// compatible backend; a 2xx response means the backend accepted image
-    /// input => vision-capable, anything else => not. The probe job never
-    /// reaches a client, so its session channel is drained here.
+    /// compatible backend. A 2xx means vision, a clean 4xx means none, and
+    /// anything else (out of memory, still loading, no answer) records
+    /// nothing so the vision retry asks again. The probe job never reaches
+    /// a client, so its session channel is drained here.
     async fn send_probe(self: &Arc<Self>, worker: &Arc<WorkerState>, model: &str) {
-        if Self::suspended_now(worker) {
-            return; // suspended: do not probe a worker that may be wedged
-        }
         // Smallest valid PNG (1x1 transparent pixel), base64.
         const TINY_PNG: &str =
             "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8BQDwAEhQGAhKmMIQAAAABJRU5ErkJggg==";
@@ -3621,80 +3616,68 @@ impl RelayCore {
             body, JobKind::Probe);
         // Reserve WITHOUT competing with real traffic: probes may use a worker
         // even when busy, but never displace anything.
-        let lease = {
+        let (lease_id, job, command) = {
             let mut core = self.lock();
             let target = match core.workers.get(&worker.id) {
-                Some(w) if !w.closing.load(Ordering::Relaxed) => w.clone(),
-                _ => return,
+                // Suspended: do not probe a worker that may be wedged.
+                Some(w) if !w.closing.load(Ordering::Relaxed) && !Self::suspended_now(w) => w.clone(),
+                _ => {
+                    Self::clear_probing_model(&mut core, &worker.id, model);
+                    return;
+                }
             };
-            self.lease_locked(session.clone(), &target, Allocation::None, None, &mut core, None)
-        };
-        let command = { 
-            let core = self.lock();
-            core.workers.get(&worker.id).map(|w| w.cmd.clone())
-        };
-        let Some(command) = command else {
-            let mut core = self.lock();
-            Self::release_probe(&lease, &mut core);
-            return;
-        };
-        {
-            let mut core = self.lock();
+            let lease = self.lease_locked(session, &target, Allocation::None, None, &mut core, None);
             core.probing.insert(lease.id.clone(), (worker.id.clone(), model.to_string()));
+            let job = ServerFrame::Job { id: lease.id.clone(), body: lease.session.body.clone() };
+            (lease.id.clone(), job, target.cmd.clone())
+        };
+        if command.send(job).is_err() {
+            self.finish_probe(&lease_id, None);
+            return;
         }
-        let _ = command.send(ServerFrame::Job { id: lease.id.clone(), body: lease.session.body.clone() });
         let core = self.clone();
-        let lease_id = lease.id.clone();
-        let worker_id = worker.id.clone();
-        let model_name = model.to_string();
         tokio::spawn(async move {
-            // Drain the probe session; the first Headers frame decides.
+            // route() finishes the probe when it answers, which drops the
+            // session's sender and closes this channel. Hold only the id,
+            // never the lease, or the channel could not close.
             let deadline = tokio::time::Instant::now() + PROBE;
-            let mut vision = false;
-            loop {
-                match tokio::time::timeout_at(deadline, rx.recv()).await {
-                    Ok(Some(Downstream::Headers { status, .. })) => {
-                        vision = (200..300).contains(&status);
-                        break;
-                    }
-                    Ok(Some(Downstream::Failed(_))) | Ok(None) | Err(_) => break,
-                    Ok(Some(_)) => {}
-                }
-            }
-            if vision {
-                // Headers already recorded + lease dropped in route(); done.
-                return;
-            }
-            // No Headers frame arrived (error/timeout/disconnect). route_terminal
-            // handles Error/End frames; this covers the silent-timeout case.
-            let mut core_lock = core.lock();
-            core_lock.probing.remove(&lease_id);
-            if let Some(set) = core_lock.probing_models.get_mut(&worker_id) {
-                set.remove(&model_name);
-                if set.is_empty() {
-                    core_lock.probing_models.remove(&worker_id);
-                }
-            }
-            if let Some(lease) = core_lock.jobs.get(&lease_id).cloned() {
-                // release_probe, not drop_lease: probing bookkeeping was already
-                // cleared above and drop_lease would notify again.
-                Self::release_probe(&lease, &mut core_lock);
-            }
-            core.changed.notify_waiters();
+            while let Ok(Some(_)) = tokio::time::timeout_at(deadline, rx.recv()).await {}
+            // A no-op when route() already finished it; otherwise the
+            // probe timed out or was dropped without an answer.
+            core.finish_probe(&lease_id, None);
         });
     }
 
-    /// Record a probe result. Lease bookkeeping stays with route_terminal /
-    /// drop_lease so job counts are never double-decremented.
-    async fn finish_probe(&self, worker_id: &str, model: &str, vision: bool) {
-        if let Some(worker) = self.lock().workers.get(worker_id) {
-            let mut known = worker.vision.lock().unwrap_or_else(|e| e.into_inner());
-            known.insert(model.to_string(), vision);
+    /// End a probe exactly once: free its slot and its probing bookkeeping,
+    /// and record `answer` when there is one. None (the backend could not
+    /// answer) leaves the model unknown, so the vision retry asks again.
+    fn finish_probe(&self, lease_id: &str, answer: Option<bool>) {
+        {
+            let mut core = self.lock();
+            let Some((worker_id, model)) = core.probing.remove(lease_id) else { return };
+            Self::clear_probing_model(&mut core, &worker_id, &model);
+            if let Some(lease) = core.jobs.get(lease_id).cloned() {
+                Self::release_probe(&lease, &mut core);
+            }
+            if let (Some(vision), Some(worker)) = (answer, core.workers.get(&worker_id)) {
+                worker.vision.lock().unwrap_or_else(|e| e.into_inner())
+                    .insert(model, vision);
+            }
         }
         self.changed.notify_waiters();
     }
 
-    /// Remove a probe lease and free its slot (no double-notify).
+    /// Mark `model` on `worker_id` as no longer being probed.
+    fn clear_probing_model(core: &mut Core, worker_id: &str, model: &str) {
+        if let Some(set) = core.probing_models.get_mut(worker_id) {
+            set.remove(model);
+            if set.is_empty() {
+                core.probing_models.remove(worker_id);
+            }
+        }
+    }
+
+    /// Remove a probe lease and free its slot.
     fn release_probe(lease: &Arc<Lease>, core: &mut Core) {
         if core.jobs.remove(&lease.id).is_some() {
             if let Some(worker) = core.workers.get(&lease.worker) {
@@ -3707,35 +3690,29 @@ impl RelayCore {
     /// probed in the background; already-known ones are skipped unless `force`.
     /// Never blocks the caller — returns immediately.
     pub fn discover_vision(self: &Arc<Self>, worker: &Arc<WorkerState>, force: bool) {
-        let candidates: Vec<String> = {
-            let core = self.lock();
-            let known = worker.vision.lock().unwrap_or_else(|e| e.into_inner());
-            let busy = core.probing_models.get(&worker.id)
-                .map(|set| set.clone()).unwrap_or_default();
-            worker.models.iter()
-                .filter(|model| force || !known.contains_key(*model as &str))
-                .filter(|model| !busy.contains(*model))
-                .cloned()
-                .filter(|_| !Self::suspended_now(worker))
-                .collect()
-        };
-        if candidates.is_empty() {
+        if Self::suspended_now(worker) {
             return;
         }
-        {
+        // Pick and mark the models under one lock, so the vision retry and
+        // a registration running together never probe a model twice.
+        let candidates: Vec<String> = {
             let mut core = self.lock();
-            let set = core.probing_models.entry(worker.id.clone()).or_default();
-            for model in &candidates {
-                set.insert(model.clone());
+            let known = worker.vision.lock().unwrap_or_else(|e| e.into_inner());
+            let busy = core.probing_models.entry(worker.id.clone()).or_default();
+            let candidates: Vec<String> = worker.models.iter()
+                .filter(|model| force || !known.contains_key(model.as_str()))
+                .filter(|model| !busy.contains(model.as_str()))
+                .cloned()
+                .collect();
+            busy.extend(candidates.iter().cloned());
+            if busy.is_empty() {
+                core.probing_models.remove(&worker.id);
             }
-        }
+            candidates
+        };
         for model in candidates {
-            let worker = { 
-                let core = self.lock();
-                core.workers.get(&worker.id).cloned()
-            };
-            let Some(worker) = worker else { continue };
             let core = self.clone();
+            let worker = worker.clone();
             tokio::spawn(async move {
                 core.send_probe(&worker, &model).await;
             });
@@ -3763,12 +3740,30 @@ impl RelayCore {
 
     /// Rediscover vision for every connected worker (dashboard button).
     pub fn rediscover_all_vision(self: &Arc<Self>) {
+        self.discover_all_vision(true);
+    }
+
+    /// Run discover_vision for every connected worker.
+    fn discover_all_vision(self: &Arc<Self>, force: bool) {
         let workers: Vec<Arc<WorkerState>> = {
             let core = self.lock();
             core.workers.values().cloned().collect()
         };
         for worker in workers {
-            self.discover_vision(&worker, true);
+            self.discover_vision(&worker, force);
+        }
+    }
+
+    /// Every VISION_RETRY, probe the models whose vision is still unknown.
+    /// A probe the backend could not answer (out of memory, still loading,
+    /// timed out) records nothing; this is where it is asked again, so a
+    /// machine that recovers gets its image traffic back.
+    async fn vision_task(self: Arc<Self>) {
+        let mut tick = tokio::time::interval(VISION_RETRY);
+        tick.tick().await; // fires at once; registration already probes
+        loop {
+            tick.tick().await;
+            self.discover_all_vision(false);
         }
     }
 
@@ -6406,5 +6401,148 @@ mod reaper_tests {
         core.reap(LEASE_REAP, Duration::from_millis(50)).await;
         assert!(lease.abandoned.load(Ordering::Relaxed), "the endless job is given up");
         assert_eq!(failed(&mut rx).map(|err| err.status), Some(504));
+    }
+}
+
+#[cfg(test)]
+mod probe_tests {
+    use super::*;
+    use super::stats_features_tests::fixture;
+
+    /// A worker serving model "m" whose command channel the test can read.
+    fn worker_with_rx(core: &Arc<RelayCore>) -> (Arc<WorkerState>, mpsc::UnboundedReceiver<ServerFrame>) {
+        let (tx, rx) = mpsc::unbounded_channel();
+        let worker = core.attach(WorkerState::new(
+            "w1".to_string(), "alice".to_string(), 1,
+            vec!["m".to_string()], HashMap::new(), HashMap::new(), tx)).unwrap();
+        (worker, rx)
+    }
+
+    /// The id of the next probe job the hub sends the worker.
+    async fn next_probe(cmd: &mut mpsc::UnboundedReceiver<ServerFrame>) -> Option<String> {
+        loop {
+            match tokio::time::timeout(Duration::from_secs(1), cmd.recv()).await {
+                Ok(Some(ServerFrame::Job { id, .. })) => return Some(id),
+                Ok(Some(_)) => {}
+                _ => return None,
+            }
+        }
+    }
+
+    /// The worker answers a probe with `status` and `body`, then End.
+    async fn answer(core: &Arc<RelayCore>, worker: &WorkerState, id: &str, status: u16, body: &str) {
+        core.route(&worker.id, WorkerFrame::Headers {
+            id: id.to_string(), status, content_type: "application/json".to_string() }).await;
+        if !body.is_empty() {
+            core.route(&worker.id, WorkerFrame::Chunk {
+                id: id.to_string(), data: STANDARD.encode(body) }).await;
+        }
+        core.route(&worker.id, WorkerFrame::End { id: id.to_string() }).await;
+    }
+
+    fn vision(worker: &WorkerState) -> Option<bool> {
+        worker.vision.lock().unwrap().get("m").copied()
+    }
+
+    /// The live OOM worker answered every request with a 400 naming a CUDA
+    /// out-of-memory. Its probe must not record "no vision": that answer
+    /// says nothing about the model, and recording it locked image requests
+    /// out of the machine after it recovered.
+    #[tokio::test]
+    async fn a_probe_the_backend_could_not_answer_records_nothing() {
+        let oom = r#"{"error":{"type":"invalid_request_error","message":"cudaMemGetInfo: out of memory"}}"#;
+        for (status, body) in [(503, "loading model"), (500, ""), (429, ""), (400, oom)] {
+            let core = fixture(&format!("probe-unknown-{status}"));
+            let (worker, mut cmd) = worker_with_rx(&core);
+            core.discover_vision(&worker, false);
+            let id = next_probe(&mut cmd).await.expect("a probe is sent");
+            answer(&core, &worker, &id, status, body).await;
+            assert_eq!(vision(&worker), None, "a {status} probe answer leaves the model unknown");
+            assert!(!core.lock().jobs.contains_key(&id), "the probe's slot is free again");
+
+            core.discover_vision(&worker, false);
+            assert!(next_probe(&mut cmd).await.is_some(), "an unknown model is probed again");
+        }
+    }
+
+    /// A 503 while the model loads, then the backend's real answer.
+    #[tokio::test]
+    async fn a_retried_probe_records_the_real_answer() {
+        let core = fixture("probe-retry");
+        let (worker, mut cmd) = worker_with_rx(&core);
+        core.discover_vision(&worker, false);
+        let id = next_probe(&mut cmd).await.unwrap();
+        answer(&core, &worker, &id, 503, "").await;
+        assert_eq!(vision(&worker), None);
+
+        core.discover_vision(&worker, false);
+        let id = next_probe(&mut cmd).await.unwrap();
+        answer(&core, &worker, &id, 400,
+            r#"{"error":{"message":"this model does not support image inputs"}}"#).await;
+        assert_eq!(vision(&worker), Some(false), "a clean 400 means no vision");
+
+        core.discover_vision(&worker, false);
+        assert!(next_probe(&mut cmd).await.is_none(), "a known model is not probed again");
+    }
+
+    /// A probe that ends with no answer (an Error frame, or its lease
+    /// dropped by the reaper) leaves the model unknown and free to probe.
+    #[tokio::test]
+    async fn a_probe_with_no_answer_can_be_asked_again() {
+        let core = fixture("probe-no-answer");
+        let (worker, mut cmd) = worker_with_rx(&core);
+        core.discover_vision(&worker, false);
+        let id = next_probe(&mut cmd).await.unwrap();
+        core.route(&worker.id, WorkerFrame::Error { id: id.clone(), reason: None }).await;
+        assert_eq!(vision(&worker), None);
+
+        core.discover_vision(&worker, false);
+        let id = next_probe(&mut cmd).await.expect("probed again after an Error frame");
+        let lease = core.lock().jobs.get(&id).cloned().unwrap();
+        core.abandon(&lease);
+        core.route(&worker.id, WorkerFrame::Cancelled { id: id.clone() }).await;
+        assert!(!core.lock().jobs.contains_key(&id), "the probe's slot is free again");
+        core.discover_vision(&worker, false);
+        assert!(next_probe(&mut cmd).await.is_some(), "probed again after the lease was dropped");
+        assert_eq!(vision(&worker), None);
+    }
+
+    /// A backend that never answers the probe: at PROBE the drain loop
+    /// frees the slot, records nothing, and the model can be probed again.
+    #[tokio::test(start_paused = true)]
+    async fn a_probe_that_times_out_can_be_asked_again() {
+        let core = fixture("probe-timeout");
+        let (worker, mut cmd) = worker_with_rx(&core);
+        core.discover_vision(&worker, false);
+        let id = next_probe(&mut cmd).await.unwrap();
+        tokio::time::sleep(PROBE + Duration::from_secs(1)).await;
+        assert!(!core.lock().jobs.contains_key(&id), "the timed-out probe's slot is free");
+        assert_eq!(vision(&worker), None);
+        core.discover_vision(&worker, false);
+        assert!(next_probe(&mut cmd).await.is_some(), "probed again after the timeout");
+    }
+
+    #[tokio::test]
+    async fn a_probe_answered_200_records_vision() {
+        let core = fixture("probe-200");
+        let (worker, mut cmd) = worker_with_rx(&core);
+        core.discover_vision(&worker, false);
+        let id = next_probe(&mut cmd).await.unwrap();
+        answer(&core, &worker, &id, 200, r#"{"choices":[]}"#).await;
+        assert_eq!(vision(&worker), Some(true));
+        assert!(!core.lock().jobs.contains_key(&id), "the probe's slot is free again");
+    }
+
+    /// The background retry probes models with no answer yet, and only them.
+    #[tokio::test]
+    async fn the_vision_retry_probes_unknown_models_only() {
+        let core = fixture("probe-ticker");
+        let (worker, mut cmd) = worker_with_rx(&core);
+        core.discover_all_vision(false);
+        let id = next_probe(&mut cmd).await.expect("an unknown model is probed");
+        answer(&core, &worker, &id, 200, "").await;
+        assert_eq!(vision(&worker), Some(true));
+        core.discover_all_vision(false);
+        assert!(next_probe(&mut cmd).await.is_none(), "a known model is left alone");
     }
 }
