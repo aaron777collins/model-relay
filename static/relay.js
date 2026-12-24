@@ -1770,5 +1770,42 @@ showSection();
   }
 }
 
+// Poll /api/status while the console is up. Each status build costs the hub
+// lock time, so a hidden tab does not poll (it refreshes as soon as it is
+// shown again), and a slow status build pushes the next poll further out.
+function startPolling() {
+  const POLL_MS = 3000;
+  const POLL_MAX_MS = 30000;
+  let timer = null;
+  let polling = false;
+  const wanted = () => !byId('console').hidden || byId('signin').hidden;
+  const poll = async () => {
+    clearTimeout(timer);
+    timer = null;
+    if (polling || document.hidden) return;
+    polling = true;
+    let delay = POLL_MS;
+    try {
+      if (wanted()) {
+        const started = Date.now();
+        await refresh();
+        delay = Math.min(POLL_MAX_MS, Math.max(POLL_MS, (Date.now() - started) * 3));
+      }
+    } finally {
+      polling = false;
+      if (!document.hidden) timer = setTimeout(poll, delay);
+    }
+  };
+  document.addEventListener('visibilitychange', () => {
+    if (document.hidden) {
+      clearTimeout(timer);
+      timer = null;
+    } else {
+      poll();
+    }
+  });
+  if (!document.hidden) timer = setTimeout(poll, POLL_MS);
+}
+
 refresh();
-setInterval(() => { if (!byId('console').hidden || byId('signin').hidden) refresh(); }, 3000);
+startPolling();
