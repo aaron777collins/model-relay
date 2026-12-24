@@ -8,7 +8,8 @@
 //! 1. refuses to start unless it is idle (no job in flight) — busy workers
 //!    defer to the next check;
 //! 2. downloads the binary over the same relay connection (HTTPS/WSS origin)
-//!    into `<exe>.new`, hashing while it streams;
+//!    into `<exe>.new` (or `<exe>.new.new` when that is the running file),
+//!    hashing while it streams;
 //! 3. verifies the SHA-256 against the manifest BEFORE touching anything —
 //!    a mismatch deletes only the staged file and keeps the running binary;
 //! 4. runs the staged file with `--version` and checks that it starts and
@@ -169,13 +170,23 @@ pub fn canonical_exe(exe: &Path) -> PathBuf {
     exe.with_file_name(name)
 }
 
-/// Staged download path next to the canonical executable. Callers pass the
-/// canonical path (see [`canonical_exe`]); the staged file is always
-/// `<canonical>.new` no matter what the running process was launched from.
+/// Staged download path next to an executable: `<exe>.new`.
 pub fn staged_path(exe: &Path) -> PathBuf {
     let mut os = exe.as_os_str().to_os_string();
     os.push(".new");
     PathBuf::from(os)
+}
+
+/// Where the next build is downloaded: `<canonical>.new`, unless this
+/// process is itself running from that file. That happens on Windows when
+/// promotion failed (see [`promote_pending_update`]), and a running exe
+/// cannot be overwritten, so the build goes to `<canonical>.new.new`
+/// instead. [`canonical_exe`] strips both suffixes, so the new process
+/// retries the promotion at startup as usual, and the names alternate
+/// rather than stack.
+pub fn staging_path(canonical: &Path, running: &Path) -> PathBuf {
+    let staged = staged_path(canonical);
+    if staged == running { staged_path(&staged) } else { staged }
 }
 
 /// Rollback copy kept next to the current executable.
@@ -590,7 +601,11 @@ pub fn install_when_idle(busy: &Arc<BusyCounter>,
 pub struct UpdateConfig {
     pub manifest_url: url::Url,
     pub interval: Duration,
+    /// Canonical install path (see [`canonical_exe`]).
     pub exe: PathBuf,
+    /// The file this process is running from: usually `exe`, but
+    /// `<exe>.new` when a Windows promotion did not finish.
+    pub running_exe: PathBuf,
     pub args: Vec<OsString>,
     pub current_version: String,
 }
@@ -654,7 +669,7 @@ pub async fn check_once(client: &reqwest::Client, cfg: &UpdateConfig,
         return Ok(CheckOutcome::Deferred { available: target.version, busy_jobs });
     }
 
-    let staged = staged_path(&cfg.exe);
+    let staged = staging_path(&cfg.exe, &cfg.running_exe);
     let url = cfg
         .manifest_url
         .join(&target.url)
@@ -1110,18 +1125,20 @@ mod tests {
 
     #[test]
     fn staging_targets_the_canonical_path_from_a_suffixed_process() {
-        // A process running from `.new` (failed promotion) must stage the
-        // next update at `<canonical>.new`, NOT `<canonical>.new.new`.
-        let running = Path::new("C:/relay/relay-worker.exe.new");
-        assert_eq!(
-            staged_path(&canonical_exe(running)),
-            PathBuf::from("C:/relay/relay-worker.exe.new")
-        );
-        let running2 = Path::new("C:/relay/relay-worker.exe.new.new");
-        assert_eq!(
-            staged_path(&canonical_exe(running2)),
-            PathBuf::from("C:/relay/relay-worker.exe.new")
-        );
+        // The staged name derives from the canonical path, so suffixes do
+        // not stack (the Dec 22 2026 `.new.new.new` field bug), and it is
+        // never the file this process is running from (W13).
+        let canonical = Path::new("C:/relay/relay-worker.exe");
+        let new = PathBuf::from("C:/relay/relay-worker.exe.new");
+        let new_new = PathBuf::from("C:/relay/relay-worker.exe.new.new");
+        assert_eq!(staging_path(canonical, canonical), new);
+        assert_eq!(staging_path(canonical, &new), new_new);
+        assert_eq!(staging_path(canonical, &new_new), new);
+        for running in [&new, &new_new] {
+            let staged = staging_path(&canonical_exe(running), running);
+            assert_ne!(&staged, running);
+            assert_eq!(canonical_exe(&staged), canonical, "the next start promotes it");
+        }
     }
 
     #[test]
@@ -1200,6 +1217,36 @@ mod tests {
         let _ = fs::remove_dir_all(&dir);
     }
 
+    /// W13, Windows: a worker whose promotion failed keeps running from
+    /// `<exe>.new`, the very file the next update was staged at. A running
+    /// exe cannot be overwritten there, so every later update failed and the
+    /// machine never updated again. The next build must go somewhere else.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn check_once_never_stages_over_the_running_binary() {
+        let dir = temp_dir("check-once-running-new");
+        let exe = dir.join("relay-worker");
+        let running = staged_path(&exe);
+        fs::write(&exe, b"stale-build").unwrap();
+        fs::write(&running, b"running-build").unwrap();
+        let payload = b"#!/bin/sh\necho 'error while loading shared libraries' >&2\nexit 127\n";
+        let cfg = UpdateConfig {
+            manifest_url: serve_release("99.0.0", payload.to_vec()).await,
+            interval: Duration::from_secs(3600),
+            exe: exe.clone(),
+            running_exe: running.clone(),
+            args: Vec::new(),
+            current_version: "0.0.1".to_string(),
+        };
+        let err = check_once(&reqwest::Client::new(), &cfg, &BusyCounter::new())
+            .await
+            .unwrap_err();
+        assert!(err.contains("does not run here"), "the download was staged and tested: {err}");
+        assert_eq!(fs::read(&running).unwrap(), b"running-build", "the running binary is untouched");
+        assert_eq!(fs::read(&exe).unwrap(), b"stale-build");
+        let _ = fs::remove_dir_all(&dir);
+    }
+
     /// Serves a one-target manifest for this platform and the build itself,
     /// and returns the manifest URL.
     async fn serve_release(version: &str, payload: Vec<u8>) -> url::Url {
@@ -1248,6 +1295,7 @@ mod tests {
             manifest_url: serve_release("99.0.0", payload.to_vec()).await,
             interval: Duration::from_secs(3600),
             exe: exe.clone(),
+            running_exe: exe.clone(),
             args: Vec::new(),
             current_version: "0.0.1".to_string(),
         };

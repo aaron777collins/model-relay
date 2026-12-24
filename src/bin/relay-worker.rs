@@ -419,11 +419,12 @@ async fn main() -> Result<()> {
                     manifest_url,
                     interval: Duration::from_secs(minutes.saturating_mul(60)),
                     // Stage against the CANONICAL install path, not whatever
-                    // file this process was launched from — otherwise a
-                    // process left running from `<exe>.new` (a previously
-                    // failed promotion) stages its next update as
-                    // `<exe>.new.new` and the suffixes stack.
+                    // file this process was launched from, so a process left
+                    // running from `<exe>.new` (a failed promotion) does not
+                    // stack suffixes. The running path keeps the next build
+                    // from being staged over the running file.
                     exe: relay::autoupdate::canonical_exe(&exe),
+                    running_exe: exe,
                     args: std::env::args_os().skip(1).collect(),
                     current_version: env!("CARGO_PKG_VERSION").to_string(),
                 };
