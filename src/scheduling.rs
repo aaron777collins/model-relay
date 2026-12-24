@@ -3262,42 +3262,37 @@ impl RelayCore {
     }
 
     pub fn dispatch(&self, lease: &Arc<Lease>) -> Result<(), RelayError> {
-        let core = self.lock();
-        match core.workers.get(&lease.worker) {
-            Some(worker) => {
-                // Mark the worker's record as dispatched now: tie-breaking
-                // uses least-recently-dispatched, and the record itself is
-                // only replaced on success (failures clear it instead).
-                let now = epoch();
-                // Cache stats: the record is still the PREVIOUS request's, so
-                // scoring now measures how warm this request arrived for this
-                // backend — exactly what the router's prefix-match picked.
-                if lease.kind == JobKind::Chat {
-                    let incoming = lease.session.body.get("messages")
-                        .and_then(serde_json::Value::as_array);
-                    let score = {
-                        let record = worker.record.lock().unwrap_or_else(|e| e.into_inner());
-                        let record = record.as_ref();
-                        if same_scope(record, lease.session.caller.as_deref(), &lease.session.model) {
-                            match incoming {
-                                Some(messages) => matching_prefix(record, messages),
-                                None => 0,
-                            }
-                        } else {
-                            0
-                        }
-                    };
-                    lease.warm_score.store(score, Ordering::Relaxed);
-                }
-                if let Some(record) = worker.record.lock().unwrap_or_else(|e| e.into_inner()).as_mut() {
-                    record.dispatched = now;
-                }
-                worker.cmd
-                    .send(ServerFrame::Job { id: lease.id.clone(), body: lease.session.body.clone() })
-                    .map_err(|_| RelayError::new(502, "worker_disconnected", "The worker disconnected."))
+        // Only the worker lookup needs the core lock. The prefix match and
+        // the body copy below can be large, so they run after it is let go.
+        let worker = self.lock().workers.get(&lease.worker).cloned();
+        let Some(worker) = worker else {
+            return Err(RelayError::new(502, "worker_disconnected", "The worker disconnected."));
+        };
+        // Cache stats: the record is still the PREVIOUS request's, so scoring
+        // now measures how warm this request arrived for this backend,
+        // exactly what the router's prefix-match picked. Then mark the record
+        // as dispatched now: tie-breaking uses least-recently-dispatched, and
+        // the record itself is only replaced on success (failures clear it).
+        {
+            let mut record = worker.record.lock().unwrap_or_else(|e| e.into_inner());
+            if lease.kind == JobKind::Chat {
+                let incoming = lease.session.body.get("messages")
+                    .and_then(serde_json::Value::as_array);
+                let score = match incoming {
+                    Some(messages) if same_scope(record.as_ref(), lease.session.caller.as_deref(),
+                                                 &lease.session.model) =>
+                        matching_prefix(record.as_ref(), messages),
+                    _ => 0,
+                };
+                lease.warm_score.store(score, Ordering::Relaxed);
             }
-            None => Err(RelayError::new(502, "worker_disconnected", "The worker disconnected.")),
+            if let Some(record) = record.as_mut() {
+                record.dispatched = epoch();
+            }
         }
+        worker.cmd
+            .send(ServerFrame::Job { id: lease.id.clone(), body: lease.session.body.clone() })
+            .map_err(|_| RelayError::new(502, "worker_disconnected", "The worker disconnected."))
     }
 
     /// Accumulate response bytes for reply assembly (capped; over-cap marks
@@ -7768,5 +7763,38 @@ mod rank_tests {
             leases.push(lease);
         }
         assert_eq!(order, ["w-f", "w-b", "w-a", "w-c", "w-d", "w-e", "w-h"]);
+    }
+
+    /// dispatch() reads the worker's record (a prefix match) and copies the
+    /// request body, both of which can be large. Neither needs the core
+    /// lock, so dispatch must not hold it while it does them. Here the
+    /// record lock is held so dispatch stalls on it; the core must stay
+    /// free for everyone else meanwhile.
+    #[test]
+    fn dispatch_does_not_hold_the_core_lock_while_it_reads_the_record() {
+        let core = fixture("dispatch-unlocked");
+        let worker = attach_worker(&core, "alice", "w1");
+        let messages = vec![json!({"role": "user", "content": "hello"})];
+        warm(&worker, "alice", &messages, 1, 5.0);
+        let (session, _rx) = Session::with_pin(
+            None, Some("alice".to_string()), None, 0, "fast".to_string(), None, false,
+            "m".to_string(), json!({"messages": messages}), JobKind::Chat, false);
+        let lease = {
+            let mut c = core.lock();
+            core.lease_locked(session, &worker, Allocation::None, None, &mut c, None)
+        };
+        let record = worker.record.lock().unwrap();
+        let dispatcher = {
+            let (core, lease) = (core.clone(), lease.clone());
+            std::thread::spawn(move || core.dispatch(&lease).is_ok())
+        };
+        std::thread::sleep(Duration::from_millis(200));
+        let core_free = core.inner.try_lock().is_ok();
+        drop(record);
+        // The worker's command receiver is gone, so the send itself fails;
+        // only the lock scope matters here.
+        let _ = dispatcher.join();
+        assert!(core_free, "the core lock is free while dispatch waits on the record");
+        assert_eq!(lease.warm_score.load(Ordering::Relaxed), 1, "the warm score is still measured");
     }
 }
