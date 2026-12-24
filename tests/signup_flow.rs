@@ -25,7 +25,8 @@ fn page_source() -> String {
     [
         lift("async function api(", "\n}\n"),
         lift("function loggedOut(", "\n}\n"),
-        lift("async function refresh(", "\n}\n"),
+        lift("function refresh(", "\n}\n"),
+        lift("async function loadStatus(", "\n}\n"),
         lift("byId('login').addEventListener('submit'", "\n});\n"),
     ].join("\n")
 }
@@ -35,7 +36,7 @@ fn page_source() -> String {
 const PRELUDE: &str = r#"
 let sessionEpoch = 0;
 let generation;
-let refreshPending = false;
+let refreshing = null;
 let mySession = null;
 let loginMode = 'owner';
 let elements;

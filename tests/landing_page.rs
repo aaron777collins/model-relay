@@ -29,7 +29,8 @@ fn page_source() -> String {
         lift("function loggedOut(", "\n}\n"),
         lift("function showLanding(", "\n}\n"),
         lift("for (const id of ['landing-login'", "\n}\n"),
-        lift("async function refresh(", "\n}\n"),
+        lift("function refresh(", "\n}\n"),
+        lift("async function loadStatus(", "\n}\n"),
         lift("byId('login').addEventListener('submit'", "\n});\n"),
         lift("byId('logout').addEventListener('click'", "\n});\n"),
         // The poller and the start-up code run last, as on the real page.
@@ -68,7 +69,7 @@ async function advance(ms) {
 
 let sessionEpoch = 0;
 let generation;
-let refreshPending = false;
+let refreshing = null;
 let mySession = null;
 let loginMode = 'owner';
 let elements = {};
@@ -93,6 +94,7 @@ function render() {}
 
 let session = false;
 let latency = 0;
+let slowPaths = {};
 let calls = [];
 let inFlight = 0;
 const answer = (status, body) => ({ ok: status < 400, status, json: async () => body });
@@ -107,9 +109,10 @@ globalThis.fetch = (path) => {
   calls.push(`${now}:${path}`);
   // The hub decides when the request arrives and answers `latency` ms later.
   const response = route(path);
+  const delay = slowPaths[path] ?? latency;
   inFlight += 1;
   const land = (resolve) => { inFlight -= 1; resolve(response); };
-  return new Promise((resolve) => (latency ? setTimeout(() => land(resolve), latency) : land(resolve)));
+  return new Promise((resolve) => (delay ? setTimeout(() => land(resolve), delay) : land(resolve)));
 };
 
 // The page as served: the landing page up, the sign-in card and console hidden.
@@ -154,6 +157,22 @@ const SIGNED_IN: &str = r#"
 })();
 "#;
 
+/// Sign out from the console while a slow poll is in flight, then straight
+/// back in before it lands.
+const RELOGIN: &str = r#"
+(async () => {
+  slowPaths['/api/status'] = 3000;
+  await advance(4000);
+  for (let waited = 0; waited < 10000 && !inFlight; waited += 100) await advance(100);
+  await handlers['logout:click']();
+  handlers['landing-login:click']();
+  const done = signIn();
+  await advance(10000);
+  await done;
+  console.log(`relogin view=${view()} error=${JSON.stringify(byId('login-error').textContent)}`);
+})();
+"#;
+
 /// Runs the page with `setup` before its start-up code and `cases` after.
 fn run(setup: &str, cases: &str) -> Vec<String> {
     let script = format!("{PRELUDE}\n{setup}\n{}\n{cases}", page_source());
@@ -189,4 +208,12 @@ fn returning_visitor_goes_straight_to_the_console() {
     if lines.is_empty() { return; }
     // Loaded at once, then polled every 3 seconds while the console is up.
     assert_eq!(lines, ["returning view=console role=admin status_calls=4"]);
+}
+
+#[test]
+fn signing_back_in_waits_out_a_poll_in_flight() {
+    let lines = run("session = true;", RELOGIN);
+    if lines.is_empty() { return; }
+    // The old poll is dropped, and the sign-in loads the console itself.
+    assert_eq!(lines, ["relogin view=console error=\"\""]);
 }

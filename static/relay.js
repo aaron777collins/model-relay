@@ -2,7 +2,8 @@ const byId = id => document.getElementById(id);
 const time = new Intl.DateTimeFormat(undefined, { timeStyle: 'medium' });
 let sessionEpoch = 0;
 let generation;
-let refreshPending = false;
+// The /api/status load in flight, if any (see refresh()).
+let refreshing = null;
 let lastStatus = null;
 // Per-user dashboard session (Dec 16): {role: 'admin'|'user', owner: name|null}.
 // null until /api/me resolves after login.
@@ -1330,9 +1331,14 @@ function renderWorkerTable(workers, data) {
   byId('worker-rows').replaceChildren(...workerRows);
 }
 
-async function refresh() {
-  if (refreshPending) return;
-  refreshPending = true;
+// Load /api/status and show the console. A call while a load is in flight
+// shares that load instead of starting a second one.
+function refresh() {
+  refreshing ??= loadStatus().finally(() => { refreshing = null; });
+  return refreshing;
+}
+
+async function loadStatus() {
   const epoch = sessionEpoch;
   try {
     const response = await api('/api/status', { signal: AbortSignal.timeout(15000) });
@@ -1366,8 +1372,6 @@ async function refresh() {
       byId('connection').classList.add('stale');
       setText('connection', 'Reconnecting');
     }
-  } finally {
-    refreshPending = false;
   }
 }
 
@@ -1444,6 +1448,9 @@ byId('login').addEventListener('submit', async event => {
       const me = await (await fetch('/api/me')).json();
       if (me.authenticated) applyRole(me.role, me.owner);
     } catch { /* identity resolves on first status poll */ }
+    // A load that began before this sign-in has no session to show. Let it
+    // finish, then load the console with the new one.
+    await refreshing;
     await refresh();
   } catch (error) {
     setText('login-error', error.message);
