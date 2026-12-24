@@ -375,12 +375,15 @@ async fn main() -> Result<()> {
         .filter(|value| !value.trim().is_empty())
         .context("provide --token or set RELAY_OWNER_PASSWORD")?;
     let name = cli.name.clone().unwrap_or_else(default_hostname);
-    let slots = cli.slots.clamp(1, MAX_SLOTS);
+    let (slots, clamped) = clamp_slots(cli.slots);
 
     tracing_subscriber::fmt()
         .with_env_filter(tracing_subscriber::EnvFilter::try_from_default_env()
             .unwrap_or_else(|_| tracing_subscriber::EnvFilter::new("info")))
         .init();
+    if clamped {
+        tracing::warn!("--slots {} is outside 1..={MAX_SLOTS}; using {slots}", cli.slots);
+    }
 
     // If an earlier update launched us from a staged `<exe>.new` copy
     // (Windows path — a running .exe cannot be replaced in place), move the
@@ -494,6 +497,12 @@ async fn main() -> Result<()> {
             advert = next;
         }
     }
+}
+
+/// --slots held to 1..=MAX_SLOTS, and whether it had to be changed.
+fn clamp_slots(requested: u32) -> (u32, bool) {
+    let slots = requested.clamp(1, MAX_SLOTS);
+    (slots, slots != requested)
 }
 
 /// What the worker registers with the hub.
@@ -1478,7 +1487,7 @@ fn tool_call_has_text(call: &Value) -> bool {
 mod tests {
     use super::{await_registration, backend_answers, backoff_after_drop, clean_hostname,
                 delta_tokens, detect_models, error_chain, jittered, parse_decode_idle_secs,
-                proxy_job, random_roll, resolve_overrides, MAX_BACKOFF,
+                proxy_job, random_roll, resolve_overrides, clamp_slots, MAX_BACKOFF, MAX_SLOTS,
                 resolve_hostname, valid_server, worker_endpoint, Advert, Detector, Rejected,
                 StreamUsage, UsageTailFilter, watch_health};
     use std::time::{Duration, Instant};
@@ -2323,5 +2332,15 @@ mod tests {
         assert_eq!(advert.vision, HashMap::from([("qwen4:latest".to_string(), true)]));
         assert_eq!(detector.unmatched(&advert.models),
                    ["--vision gone matches no advertised model; models are: qwen4:latest"]);
+    }
+
+    #[test]
+    fn slots_out_of_range_are_clamped_and_reported() {
+        // W14: --slots 0 or 99 was clamped with no message.
+        assert_eq!(clamp_slots(4), (4, false));
+        assert_eq!(clamp_slots(1), (1, false));
+        assert_eq!(clamp_slots(MAX_SLOTS), (MAX_SLOTS, false));
+        assert_eq!(clamp_slots(0), (1, true));
+        assert_eq!(clamp_slots(99), (MAX_SLOTS, true));
     }
 }
