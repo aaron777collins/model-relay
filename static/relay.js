@@ -1185,6 +1185,9 @@ function renderWorkerTable(workers, data) {
   const workerRows = workers.map(worker => {
     const suspendedLeft = worker.suspended_remaining_secs || 0;
     const failed = worker.failures || 0;
+    // Timeouts in a row (absent on old relays): the backend sent nothing
+    // for 5 min. One is allowed as a long query; more count as failures.
+    const timedOut = worker.timeouts || 0;
     const pill = document.createElement('button');
     pill.type = 'button';
     let pillClass = 'worker-toggle';
@@ -1204,6 +1207,13 @@ function renderWorkerTable(workers, data) {
       pillClass += ' bad';
       pillText = `Bad (${failed})`;
       pillTitle = `${failed} consecutive failed job(s) — suspends after 3. One healthy job clears it.`;
+    } else if (timedOut > 0) {
+      pillText = 'Online (timed out)';
+      pillTitle = 'The last job got no answer for 5 min. Another timeout in a row counts as a failure. ' +
+        'One healthy job clears it.';
+    }
+    if (timedOut > 1 && !worker.paused) {
+      pillTitle += ` ${timedOut} timeouts in a row.`;
     }
     pill.className = pillClass;
     pill.textContent = pillText;

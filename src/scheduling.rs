@@ -24,6 +24,10 @@ pub const REISSUE_WAIT: Duration = Duration::from_secs(8);
 pub const JOB: Duration = Duration::from_secs(600);
 /// Bad-worker detection: consecutive failures that trigger suspension.
 pub const BAD_STRIKES: u32 = 3;
+/// Worker "timeout" errors in a row that start counting as strikes. One is
+/// tolerated as a long prefill; a second in a row looks like a wedged
+/// backend, so it strikes for itself and for the first one.
+pub const TIMEOUT_STRIKES: u32 = 2;
 /// How long a bad worker is suspended (out of routing) after BAD_STRIKES
 /// consecutive failures. Decays automatically; one healthy job clears strikes.
 pub const SUSPEND_SECS: u64 = 300;
@@ -232,9 +236,10 @@ enum AvailTick {
 enum TerminalKind {
     End,
     /// `budget: true` = the worker reported this failure as a time-budget
-    /// expiry on an otherwise-healthy job (reason "timeout": a long query,
-    /// typically a large fresh prefill). Not a broken-backend failure, so
-    /// it must not count toward suspension. `reason` is the worker's raw
+    /// expiry (reason "timeout": no bytes from the backend for 300s). One
+    /// may be a long query (a large fresh prefill), so it does not strike;
+    /// a run of them is a wedged backend and does (see note_timeout).
+    /// `reason` is the worker's raw
     /// reason string (None for old workers): it feeds the comms outcome
     /// and the hang-failure tracker verbatim.
     Error { budget: bool, reason: Option<String> },
@@ -672,6 +677,11 @@ pub struct WorkerState {
     /// timeouts, backend errors). Reset to zero on the first success.
     /// SUSPEND after BAD_STRIKES.
     pub failures: AtomicU32,
+    /// Timeouts in a row (worker Error frames with reason "timeout": no
+    /// bytes from the backend for 300s). Reset to zero by a real answer.
+    /// One is tolerated as a long prefill; from TIMEOUT_STRIKES in a row on
+    /// each one is a strike, because that is how a wedged backend looks.
+    pub timeouts: AtomicU32,
     /// Epoch-seconds suspension marker. A worker is bad while this is in the
     /// future; decays to eligible once the suspension passes, then one probe
     /// request either resets the failures or re-suspends it.
@@ -736,6 +746,7 @@ impl WorkerState {
             paused: AtomicBool::new(false),
             job_count: AtomicUsize::new(0),
             failures: AtomicU32::new(0),
+            timeouts: AtomicU32::new(0),
             suspended_until: AtomicU64::new(0),
             suspensions: AtomicU32::new(0),
             generation: AtomicU64::new(0),
@@ -1315,6 +1326,29 @@ impl RelayCore {
         self.changed.notify_waiters();
     }
 
+    /// A worker Error frame with reason "timeout": its backend sent nothing
+    /// for 300s. One is tolerated as a long prefill. TIMEOUT_STRIKES in a
+    /// row is a wedged backend (hung CUDA, deadlocked engine): that
+    /// timeout strikes for the whole run so far, and every later one in the
+    /// run strikes too, so BAD_STRIKES timeouts in a row suspend it.
+    fn note_timeout(&self, worker: &Arc<WorkerState>) {
+        let run = worker.timeouts.fetch_add(1, Ordering::Relaxed) + 1;
+        let strikes = match run {
+            n if n < TIMEOUT_STRIKES => 0,
+            n if n == TIMEOUT_STRIKES => TIMEOUT_STRIKES,
+            _ => 1,
+        };
+        if strikes == 0 {
+            tracing::info!(
+                worker = %worker.name,
+                "job exceeded the overall time budget (maybe a long query); not counted as a failure yet"
+            );
+        }
+        for _ in 0..strikes {
+            self.note_failure(worker, "repeated_timeout");
+        }
+    }
+
     /// Clear failure strikes AND any suspension on evidence the worker is
     /// serving again: one healthy completed job fully recovers it. Without
     /// clearing suspended_until here, a suspended worker could never earn
@@ -1322,6 +1356,7 @@ impl RelayCore {
     /// a pinned probe, and the decay timer alone would leave strikes intact
     /// for the next failure to re-suspend instantly).
     pub fn note_success(&self, worker: &Arc<WorkerState>) {
+        worker.timeouts.store(0, Ordering::Relaxed);
         let strikes = worker.failures.swap(0, Ordering::Relaxed);
         let was_suspended = worker.suspended_until.swap(0, Ordering::Relaxed) > epoch() as u64;
         let ladder = worker.suspensions.swap(0, Ordering::Relaxed);
@@ -1598,6 +1633,7 @@ impl RelayCore {
         for existing in core.workers.values() {
             if existing.name == worker.name && existing.owner == worker.owner {
                 worker.failures.store(existing.failures.load(Ordering::Relaxed), Ordering::Relaxed);
+                worker.timeouts.store(existing.timeouts.load(Ordering::Relaxed), Ordering::Relaxed);
                 worker.suspended_until.store(existing.suspended_until.load(Ordering::Relaxed), Ordering::Relaxed);
                 worker.suspensions.store(existing.suspensions.load(Ordering::Relaxed), Ordering::Relaxed);
                 // Inherit the connection/pause/last-request identity too:
@@ -3214,22 +3250,17 @@ impl RelayCore {
         // worker-fault HTTP error is a backend failure: count a strike
         // toward suspension. A healthy response (see `healthy` above)
         // clears the strike counter; anything else leaves it alone.
-        // EXCEPTION: a "timeout" reason means the job simply exceeded the
-        // overall 300s budget while the backend stayed healthy (large fresh
-        // prefill — a long query, not a broken machine): no strike. Callers
-        // are already protected by the per-request budget.
+        // EXCEPTION: a "timeout" reason means the backend sent nothing for
+        // 300s. Once that is a long prefill, not a broken machine, so the
+        // first one is free; a run of them is a wedged backend and strikes
+        // (see note_timeout).
         let worker: Option<Arc<WorkerState>> = {
             let core = self.lock();
             let worker = core.workers.get(worker_id).cloned();
             drop(core);
             if let Some(worker) = &worker {
                 match &kind {
-                    TerminalKind::Error { budget: true, .. } => {
-                        tracing::info!(
-                            worker = %worker.name,
-                            "job exceeded the overall time budget on a healthy backend (long query); not counted as a failure"
-                        );
-                    }
+                    TerminalKind::Error { budget: true, .. } => self.note_timeout(worker),
                     TerminalKind::Error { budget: false, .. } =>
                         self.note_failure(worker, "worker_error"),
                     TerminalKind::End if worker_fault =>
@@ -3288,7 +3319,7 @@ impl RelayCore {
         }
         if !abandoned {
             // Error frames now fail the caller immediately (504 for a
-            // healthy-backend time budget, 502 otherwise) instead of leaving
+            // worker time budget, 502 otherwise) instead of leaving
             // the session to the 300s job timeout — and failover-eligible
             // errors never reach here at all.
             let item = match &kind {
@@ -3818,6 +3849,7 @@ impl RelayCore {
             // clear its strikes, suspension, and the backoff ladder so it
             // starts from a clean 300s base, exactly like a fresh recovery.
             worker.failures.store(0, Ordering::Relaxed);
+            worker.timeouts.store(0, Ordering::Relaxed);
             worker.suspended_until.store(0, Ordering::Relaxed);
             worker.suspensions.store(0, Ordering::Relaxed);
             worker.generation.fetch_add(1, Ordering::Relaxed);
@@ -3965,6 +3997,8 @@ impl RelayCore {
                 "cooldown_remaining_secs": worker.cooldown_remaining(cooldown_minutes),
                 "last_client": worker.last_client.load(Ordering::Relaxed),
                 "failures": failures,
+                // Timeouts in a row (see WorkerState::timeouts).
+                "timeouts": worker.timeouts.load(Ordering::Relaxed),
                 // Cumulative lifetime hang failures (never reset by success,
                 // unlike the consecutive strikes above). Visible to all
                 // roles: your machine's reliability history.
@@ -6047,6 +6081,69 @@ mod strike_tests {
         let lease = core.reserve(session, false, Duration::from_millis(50), Some(clean.id.clone()))
             .await.unwrap();
         assert_eq!(lease.worker, striked.id, "a striked worker still serves when it is the only one");
+    }
+
+    fn timeout_frame(lease: &Arc<Lease>) -> WorkerFrame {
+        WorkerFrame::Error { id: lease.id.clone(), reason: Some("timeout".to_string()) }
+    }
+
+    /// A lease that cannot fail over, so a test is not held up waiting
+    /// REISSUE_WAIT for a second worker that does not exist.
+    fn final_lease_for(core: &Arc<RelayCore>, worker: &Arc<WorkerState>) -> Arc<Lease> {
+        let lease = lease_for(core, worker);
+        lease.session.attempts.store(core.failover_attempts, Ordering::Relaxed);
+        lease
+    }
+
+    /// A worker that answers "timeout" (no bytes from its backend for 300s)
+    /// on every job has a wedged backend. One timeout is tolerated as a long
+    /// prefill, but a run of them must strike and then suspend it. Before,
+    /// every timeout was strike-free and a hung machine stayed in rotation.
+    #[tokio::test]
+    async fn consecutive_timeouts_suspend_a_hung_worker() {
+        let core = fixture("strike-timeouts");
+        let worker = attach_worker(&core, "alice", "w1");
+
+        let lease = final_lease_for(&core, &worker);
+        core.route(&worker.id, timeout_frame(&lease)).await;
+        assert_eq!(strikes(&worker), 0, "one timeout may be a long prefill");
+        assert_eq!(worker.timeouts.load(Ordering::Relaxed), 1);
+        assert!(!suspended(&worker));
+
+        let lease = final_lease_for(&core, &worker);
+        core.route(&worker.id, timeout_frame(&lease)).await;
+        assert_eq!(strikes(&worker), 2, "a second timeout in a row counts both as strikes");
+        assert!(!suspended(&worker));
+
+        let lease = final_lease_for(&core, &worker);
+        core.route(&worker.id, timeout_frame(&lease)).await;
+        assert_eq!(strikes(&worker), BAD_STRIKES);
+        assert!(suspended(&worker), "{BAD_STRIKES} timeouts in a row suspend the worker");
+        assert_eq!(core.status()["workers"][0]["timeouts"].as_u64(), Some(3),
+            "the dashboard sees the run of timeouts");
+
+        // Suspended: routing skips it.
+        let (session, _rx) = chat_session(false);
+        assert!(core.reserve(session, false, Duration::from_millis(50), None).await.is_err());
+    }
+
+    /// A worker that is only slow, with a real answer between timeouts, is
+    /// never struck: the success ends the run.
+    #[tokio::test]
+    async fn a_success_between_timeouts_keeps_a_slow_worker_clean() {
+        let core = fixture("strike-timeouts-ok");
+        let worker = attach_worker(&core, "alice", "w1");
+        for _ in 0..(BAD_STRIKES * 2) {
+            let lease = final_lease_for(&core, &worker);
+            core.route(&worker.id, timeout_frame(&lease)).await;
+            let lease = lease_for(&core, &worker);
+            core.route(&worker.id, WorkerFrame::Headers {
+                id: lease.id.clone(), status: 200, content_type: "application/json".to_string() }).await;
+            core.route(&worker.id, WorkerFrame::End { id: lease.id.clone() }).await;
+            assert_eq!(worker.timeouts.load(Ordering::Relaxed), 0, "a success clears the run");
+        }
+        assert_eq!(strikes(&worker), 0);
+        assert!(!suspended(&worker));
     }
 
     /// Control: a real response (Headers, then End) clears strikes and the
