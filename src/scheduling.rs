@@ -488,6 +488,20 @@ pub struct SelectionTiming {
     pub cache_ms: Option<f64>,
 }
 
+/// Send a session the item that ends its answer (End or Failed). The
+/// channel is full when the client is behind, so the item then waits for
+/// room on its own task instead of being dropped: a client that catches up
+/// must still learn how its answer ended, or its stream would wait forever.
+/// The wait ends when the client reads or goes away (its receiver drops).
+fn send_last(session: &Session, item: Downstream) {
+    if let Err(mpsc::error::TrySendError::Full(item)) = session.tx.try_send(item) {
+        let tx = session.tx.clone();
+        tokio::spawn(async move {
+            let _ = tx.send(item).await;
+        });
+    }
+}
+
 fn selection_timing(find_start: Instant, queue_ms: f64, cache_ms: Option<f64>) -> SelectionTiming {
     SelectionTiming {
         select_ms: find_start.elapsed().as_secs_f64() * 1000.0,
@@ -1472,8 +1486,8 @@ impl RelayCore {
                 self.failover(&lease, "timeout", "The worker did not respond in time.").await;
             } else {
                 self.abandon(&lease);
-                let _ = lease.session.tx.try_send(Downstream::Failed(RelayError::new(
-                    504, "timeout", "The worker did not respond in time.")));
+                self.fail_session(&lease.session, RelayError::new(
+                    504, "timeout", "The worker did not respond in time."));
             }
         }
     }
@@ -1954,8 +1968,8 @@ impl RelayCore {
                 reissue.push(lease);
             } else if !already_failing_over {
                 lease.abandoned.store(true, Ordering::Relaxed);
-                let _ = lease.session.tx.try_send(Downstream::Failed(RelayError::new(
-                    502, "worker_disconnected", "The worker disconnected.")));
+                self.fail_session(&lease.session, RelayError::new(
+                    502, "worker_disconnected", "The worker disconnected."));
             }
             // already_failing_over && !eligible: an in-flight failover owns
             // this session — it continues its own reissue after the worker
@@ -2583,7 +2597,7 @@ impl RelayCore {
     }
 
     fn fail_session(&self, session: &Arc<Session>, error: RelayError) {
-        let _ = session.tx.try_send(Downstream::Failed(error));
+        send_last(session, Downstream::Failed(error));
     }
 
     /// Fail the caller with `error`, unless a worker's own error response
@@ -3107,25 +3121,26 @@ impl RelayCore {
     /// Send one item to the client without waiting: this runs on the
     /// worker's frame loop, which must keep reading that worker's other
     /// frames. A client that is gone (its receiver dropped) or so far behind
-    /// that its channel is full gets its job cancelled on the worker. A
-    /// terminal item needs no cancel, since the lease ends right after; it
-    /// is the lease's last item, so when the channel is full it waits up to
-    /// 2 seconds for room on its own task.
+    /// that its channel is full gets its job cancelled on the worker, and
+    /// its answer ends as failed once it catches up. A terminal item needs
+    /// no cancel, since the lease ends right after; it goes as the session's
+    /// last item (send_last).
     fn forward(self: &Arc<Self>, lease: &Arc<Lease>, item: Downstream) {
         let content = matches!(item, Downstream::Headers { .. } | Downstream::Chunk(_));
-        if content {
-            lease.session.response_started.store(true, Ordering::Relaxed);
+        if !content {
+            send_last(&lease.session, item);
+            return;
         }
-        match lease.session.tx.try_send(item) {
-            Ok(()) => {}
-            Err(_) if content => self.client_gone(&lease.session),
-            Err(mpsc::error::TrySendError::Full(item)) => {
-                let tx = lease.session.tx.clone();
-                tokio::spawn(async move {
-                    let _ = tokio::time::timeout(Duration::from_secs(2), tx.send(item)).await;
-                });
-            }
-            Err(mpsc::error::TrySendError::Closed(_)) => {}
+        lease.session.response_started.store(true, Ordering::Relaxed);
+        // An abandoned lease was already given up (release_held can forward
+        // a second item after the first found no room): end it only once.
+        if lease.session.tx.try_send(item).is_err() && !lease.abandoned.load(Ordering::Relaxed) {
+            self.client_gone(&lease.session);
+            // The cancelled lease forwards nothing more, and the stream
+            // keeps the sender alive, so without this the client would read
+            // what is buffered and then wait forever.
+            self.fail_session(&lease.session, RelayError::new(502, "client_too_slow",
+                "The answer was stopped because the client fell too far behind reading it."));
         }
     }
 
@@ -6441,6 +6456,65 @@ mod client_gone_tests {
             "a slow client is not the worker's fault");
         core.route(&worker.id, WorkerFrame::Cancelled { id: lease.id.clone() }).await;
         assert!(!core.lock().jobs.contains_key(&lease.id), "the slot is free again");
+    }
+
+    /// Read everything a client's channel still delivers and return the
+    /// last item and how many came. A channel that goes quiet for 30
+    /// seconds while its sender is still alive is a stream that would hang.
+    async fn drain(rx: &mut mpsc::Receiver<Downstream>) -> (Downstream, usize) {
+        let mut items = 0;
+        loop {
+            let item = tokio::time::timeout(Duration::from_secs(30), rx.recv()).await
+                .expect("the stream ends instead of hanging").expect("the channel is open");
+            items += 1;
+            if !matches!(item, Downstream::Headers { .. } | Downstream::Chunk(_)) {
+                return (item, items);
+            }
+        }
+    }
+
+    /// A client that fell so far behind that its job was cancelled must
+    /// still see its answer end once it reads again. Before, nothing
+    /// terminal was ever sent: the cancelled lease forwards nothing more,
+    /// and the stream's guard keeps the sender alive, so the client read
+    /// the 64 buffered items and then waited forever.
+    #[tokio::test(start_paused = true)]
+    async fn a_client_that_fell_behind_sees_its_answer_fail() {
+        let core = fixture("client-gone-slow-ends");
+        let (worker, _cmd) = worker_with_rx(&core, "w1");
+        let (session, mut rx) = chat_session(false);
+        let lease = lease_on(&core, &worker, session);
+        core.route(&worker.id, WorkerFrame::Headers {
+            id: lease.id.clone(), status: 200, content_type: "text/event-stream".to_string() }).await;
+        for _ in 0..CHANNEL_CAPACITY {
+            stream_chunk(&core, &worker, &lease).await;
+        }
+        assert!(lease.abandoned.load(Ordering::Relaxed), "the stuck client gives the lease up");
+        core.route(&worker.id, WorkerFrame::Cancelled { id: lease.id.clone() }).await;
+        let (last, items) = drain(&mut rx).await;
+        assert!(matches!(last, Downstream::Failed(_)), "the answer ends as failed");
+        assert_eq!(items, CHANNEL_CAPACITY + 1, "what was buffered, then the failure");
+    }
+
+    /// A terminal item that finds the channel full waits for the client
+    /// however long it takes to read. Before, it gave up after 2 seconds,
+    /// and a client that caught up later never got its End.
+    #[tokio::test(start_paused = true)]
+    async fn a_full_channel_gets_the_end_after_a_long_pause() {
+        let core = fixture("client-gone-end-late");
+        let (worker, _cmd) = worker_with_rx(&core, "w1");
+        let (session, mut rx) = chat_session(false);
+        let lease = lease_on(&core, &worker, session);
+        core.route(&worker.id, WorkerFrame::Headers {
+            id: lease.id.clone(), status: 200, content_type: "text/event-stream".to_string() }).await;
+        for _ in 1..CHANNEL_CAPACITY {
+            stream_chunk(&core, &worker, &lease).await;
+        }
+        core.route(&worker.id, WorkerFrame::End { id: lease.id.clone() }).await;
+        tokio::time::sleep(Duration::from_secs(10)).await;
+        let (last, items) = drain(&mut rx).await;
+        assert!(matches!(last, Downstream::End), "the client gets a clean End");
+        assert_eq!(items, CHANNEL_CAPACITY + 1, "nothing was dropped");
     }
 
     /// A client that stops reading must not stall its worker's frame loop.
