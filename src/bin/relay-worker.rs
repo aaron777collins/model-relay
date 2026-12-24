@@ -842,8 +842,9 @@ mod tests {
 
     /// Runs one job against a fake backend that answers every request with
     /// `status` and `body`, and returns the frames the worker sent.
-    async fn frames_for(status: u16, body: &'static str) -> Vec<WorkerFrame> {
+    async fn frames_for(status: u16, body: &str) -> Vec<WorkerFrame> {
         use axum::{http::StatusCode, routing::post, Router};
+        let body = body.to_string();
         let app = Router::new().route("/v1/chat/completions", post(move || async move {
             (StatusCode::from_u16(status).unwrap(),
              [("content-type", "application/json")], body)
@@ -903,6 +904,48 @@ mod tests {
                 assert_eq!(sent, body.as_bytes());
             }
             other => panic!("expected Headers, the body and End, got {other:?}"),
+        }
+    }
+
+    /// The decoded bytes of every Chunk frame, in order. Panics on a Chunk
+    /// the hub would refuse: empty, or over CHUNK_SIZE.
+    fn chunk_bytes(frames: &[WorkerFrame]) -> Vec<u8> {
+        use base64::{engine::general_purpose::STANDARD, Engine as _};
+        let mut sent = Vec::new();
+        for frame in frames {
+            if let WorkerFrame::Chunk { data, .. } = frame {
+                let piece = STANDARD.decode(data).unwrap();
+                assert!(!piece.is_empty(), "the hub refuses an empty chunk");
+                assert!(piece.len() <= relay::protocol::CHUNK_SIZE,
+                    "the hub refuses a chunk of {} bytes", piece.len());
+                sent.extend_from_slice(&piece);
+            }
+        }
+        sent
+    }
+
+    #[tokio::test]
+    async fn large_non_streaming_reply_is_split_at_chunk_size() {
+        // W2: the whole reply used to go out as one Chunk frame, and the hub
+        // refused anything over CHUNK_SIZE with a 502 bad_chunk.
+        let body = format!(r#"{{"choices":[{{"message":{{"content":"{}"}}}}]}}"#,
+                           "z".repeat(200_000));
+        let frames = frames_for(200, &body).await;
+        assert!(matches!(frames.first(), Some(WorkerFrame::Headers { status: 200, .. })),
+            "{:?}", frames.first());
+        assert!(matches!(frames.last(), Some(WorkerFrame::End { .. })), "{:?}", frames.last());
+        assert_eq!(chunk_bytes(&frames), body.as_bytes());
+    }
+
+    #[tokio::test]
+    async fn empty_reply_sends_no_chunk() {
+        // W2: an empty body used to go out as one empty Chunk, which the hub
+        // also refused. Headers then End is a complete empty reply.
+        for status in [200, 400] {
+            let frames = frames_for(status, "").await;
+            assert!(matches!(frames.as_slice(),
+                [WorkerFrame::Headers { status: s, .. }, WorkerFrame::End { .. }] if *s == status),
+                "{status}: {frames:?}");
         }
     }
 

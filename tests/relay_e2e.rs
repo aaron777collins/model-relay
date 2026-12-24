@@ -4056,12 +4056,12 @@ async fn old_worker_single_chunk_large_reply_is_delivered() {
 
 /// Mock OpenAI backend for the real relay-worker binary. The vision probe
 /// (max_tokens 8) gets a text-only 400, the streaming benchmark gets a
-/// short SSE answer, and every other request gets `answer` as one plain
-/// JSON completion.
-async fn start_mock_backend(answer: String) -> u16 {
+/// short SSE answer, and every other request gets `reply` verbatim as a
+/// 200 application/json body.
+async fn start_mock_backend(reply: String) -> u16 {
     use axum::response::IntoResponse;
     let handler = move |axum::Json(body): axum::Json<Value>| {
-        let answer = answer.clone();
+        let reply = reply.clone();
         async move {
             if body["max_tokens"].as_u64() == Some(8) {
                 let error = serde_json::json!({ "error": {
@@ -4076,7 +4076,7 @@ async fn start_mock_backend(answer: String) -> u16 {
                 return ([(axum::http::header::CONTENT_TYPE, "text/event-stream")], sse)
                     .into_response();
             }
-            axum::Json(completion_body(&answer)).into_response()
+            ([(axum::http::header::CONTENT_TYPE, "application/json")], reply).into_response()
         }
     };
     let app = axum::Router::new()
@@ -4097,7 +4097,7 @@ async fn real_worker_delivers_a_large_non_streaming_reply() {
     server.ledger.credit_owner_for_test("alice", 100_000.0);
     let key = owner_api_key(server.port, "alice", "alice-password-1").await;
     let answer = "z".repeat(200 * 1024);
-    let backend = start_mock_backend(answer.clone()).await;
+    let backend = start_mock_backend(completion_body(&answer).to_string()).await;
     let _worker = tokio::process::Command::new(env!("CARGO_BIN_EXE_relay-worker"))
         .args(["--server", &format!("ws://127.0.0.1:{}/worker", server.port),
                "--owner", "alice", "--name", "w-real",
@@ -4116,6 +4116,48 @@ async fn real_worker_delivers_a_large_non_streaming_reply() {
     assert_eq!(body["choices"][0]["message"]["content"].as_str().map(str::len),
         Some(answer.len()));
     let worker = worker_status(&server, "w-real");
+    assert_eq!(worker["hang_failures"].as_u64(), Some(0), "no strike: {worker}");
+
+    let _ = std::fs::remove_file(&server.path);
+}
+
+/// W2: the real relay-worker binary used to send an empty backend reply
+/// as one empty Chunk frame, which the hub refused: a 502 bad_chunk and a
+/// hang strike on a healthy worker. It now sends Headers then End, and the
+/// client gets the backend's empty 200.
+#[tokio::test]
+async fn real_worker_delivers_an_empty_non_streaming_reply() {
+    let server = start_server("empty-real-worker", &[("alice", "alice-password-1")]).await;
+    server.ledger.credit_owner_for_test("alice", 100_000.0);
+    let key = owner_api_key(server.port, "alice", "alice-password-1").await;
+    let backend = start_mock_backend(String::new()).await;
+    let _worker = tokio::process::Command::new(env!("CARGO_BIN_EXE_relay-worker"))
+        .args(["--server", &format!("ws://127.0.0.1:{}/worker", server.port),
+               "--owner", "alice", "--name", "w-empty",
+               "--backend", &format!("http://127.0.0.1:{backend}/v1"),
+               "--models", "empty-model", "--context", "empty-model=8k",
+               "--no-auto-update"])
+        .env("RELAY_OWNER_PASSWORD", &key)
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .kill_on_drop(true)
+        .spawn().unwrap();
+    wait_for_free_workers(&server, 1).await;
+
+    let response = reqwest::Client::new()
+        .post(format!("http://127.0.0.1:{}/v1/chat/completions", server.port))
+        .bearer_auth(&key)
+        .json(&serde_json::json!({
+            "model": "empty-model",
+            "messages": [{ "role": "user", "content": "hi" }],
+            "stream": false,
+        }))
+        .send().await.unwrap();
+    let status = response.status().as_u16();
+    let body = response.text().await.unwrap();
+    assert_eq!(status, 200, "the empty reply is delivered: {body}");
+    assert_eq!(body, "");
+    let worker = worker_status(&server, "w-empty");
     assert_eq!(worker["hang_failures"].as_u64(), Some(0), "no strike: {worker}");
 
     let _ = std::fs::remove_file(&server.path);
