@@ -4717,3 +4717,38 @@ fn worker_binary_prints_its_version() {
     let stdout = String::from_utf8_lossy(&output.stdout);
     assert_eq!(stdout.trim(), format!("relay-worker {}", env!("CARGO_PKG_VERSION")));
 }
+
+/// W12: a freshly installed update is marked unconfirmed so the next update
+/// keeps the known-good `.prev`. The worker clears the mark once it has
+/// registered, and leaves the rollback copy alone.
+#[tokio::test]
+async fn real_worker_confirms_its_update_after_registering() {
+    let server = start_server("confirm-update", &[("alice", "alice-password-1")]).await;
+    let key = owner_api_key(server.port, "alice", "alice-password-1").await;
+    let dir = temp_releases_dir("confirm-update-install");
+    let exe = dir.join("relay-worker");
+    std::fs::copy(env!("CARGO_BIN_EXE_relay-worker"), &exe).unwrap();
+    let marker = dir.join("relay-worker.unconfirmed");
+    std::fs::write(&marker, b"").unwrap();
+    std::fs::write(dir.join("relay-worker.prev"), b"known-good").unwrap();
+    let worker = tokio::process::Command::new(&exe)
+        .args(["--server", &format!("ws://127.0.0.1:{}/worker", server.port),
+               "--owner", "alice", "--name", "w-confirm", "--models", "m",
+               "--no-auto-update"])
+        .env("RELAY_OWNER_PASSWORD", &key)
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .kill_on_drop(true)
+        .spawn().unwrap();
+    wait_for_free_workers(&server, 1).await;
+    let confirmed = tokio::time::timeout(std::time::Duration::from_secs(10), async {
+        while marker.exists() {
+            tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        }
+    }).await;
+    assert!(confirmed.is_ok(), "the worker clears the unconfirmed mark after registering");
+    assert_eq!(std::fs::read(dir.join("relay-worker.prev")).unwrap(), b"known-good");
+    drop(worker);
+    let _ = std::fs::remove_dir_all(&dir);
+    let _ = std::fs::remove_file(&server.path);
+}

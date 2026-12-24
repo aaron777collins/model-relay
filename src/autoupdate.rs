@@ -16,8 +16,13 @@
 //!    machine is deleted and the running binary is kept;
 //! 5. re-checks the idle gate (a job may have arrived during the download);
 //! 6. atomically swaps: current binary -> `<exe>.prev` (rollback copy),
-//!    staged file -> `<exe>`;
-//! 7. re-executes itself with the original argv.
+//!    staged file -> `<exe>`, and writes `<exe>.unconfirmed`;
+//! 7. re-executes itself with the original argv, and rolls the swap back if
+//!    that fails.
+//!
+//! The new build deletes `<exe>.unconfirmed` once it has registered with the
+//! relay. Until then `.prev` is the last known-good build, and a further
+//! update replaces the unproven build instead of rotating it over `.prev`.
 //!
 //! Platform behavior:
 //! - Unix (Linux/macOS): the running binary may be renamed/overwritten in
@@ -178,34 +183,70 @@ pub fn prev_path(exe: &Path) -> PathBuf {
     PathBuf::from(os)
 }
 
+/// Marker kept next to the binary from the moment an update is installed
+/// until that build first registers with the relay. While it exists the
+/// installed build is unproven and `<exe>.prev` is the last build known to
+/// work, so the next update must not replace `.prev`.
+pub fn unconfirmed_marker_path(exe: &Path) -> PathBuf {
+    let mut os = exe.as_os_str().to_os_string();
+    os.push(".unconfirmed");
+    PathBuf::from(os)
+}
+
+/// True while the installed build has not registered yet AND a rollback
+/// copy exists, meaning `.prev` is the only known-good build.
+fn prev_is_last_known_good(exe: &Path) -> bool {
+    unconfirmed_marker_path(exe).exists() && prev_path(exe).exists()
+}
+
+/// Records that the installed build works (it registered with the relay),
+/// so a later update may rotate it into `.prev`. Returns true when this
+/// cleared a pending marker.
+pub fn confirm_installed(exe: &Path) -> bool {
+    fs::remove_file(unconfirmed_marker_path(exe)).is_ok()
+}
+
 /// Promotes a staged binary when the worker was launched from `<exe>.new`
 /// (the Windows update path): renames the current binary to `<exe>.prev`
-/// and `<exe>.new` to `<exe>`. Returns the promoted path on success.
+/// and `<exe>.new` to `<exe>`. Returns the promoted path on success. If the
+/// binary being replaced never registered, it is dropped instead and the
+/// existing `.prev` is kept as the known-good copy.
 ///
 /// Retries briefly because on Windows the old process may still hold the
 /// canonical executable open for a moment after spawning its successor.
 pub fn promote_pending_update(current_exe: &Path) -> Option<PathBuf> {
     let canonical = canonical_exe(current_exe);
     if canonical.as_os_str() == current_exe.as_os_str() {
-        // Launched from the canonical name — nothing staged to promote.
+        // Launched from the canonical name, so nothing staged to promote.
         return None;
     }
     let prev = prev_path(&canonical);
+    let marker = unconfirmed_marker_path(&canonical);
     for attempt in 0..20 {
         if attempt > 0 {
             std::thread::sleep(Duration::from_millis(250));
         }
         if canonical.exists() {
-            if prev.exists() {
-                let _ = fs::remove_file(&prev);
-            }
-            if let Err(err) = fs::rename(&canonical, &prev) {
+            let set_aside = if prev_is_last_known_good(&canonical) {
+                fs::remove_file(&canonical)
+            } else {
+                if prev.exists() {
+                    let _ = fs::remove_file(&prev);
+                }
+                fs::rename(&canonical, &prev)
+            };
+            if let Err(err) = set_aside {
                 tracing::debug!("promote: cannot move {} aside yet: {err}", canonical.display());
                 continue;
             }
         }
         match fs::rename(current_exe, &canonical) {
-            Ok(()) => return Some(canonical),
+            Ok(()) => {
+                if let Err(err) = fs::write(&marker, b"") {
+                    tracing::warn!("promote: cannot write {}: {err}", marker.display());
+                }
+                return Some(canonical);
+            }
             Err(err) => {
                 tracing::debug!("promote: cannot move staged binary into place yet: {err}");
                 // Put the previous binary back if we already moved it aside.
@@ -218,20 +259,28 @@ pub fn promote_pending_update(current_exe: &Path) -> Option<PathBuf> {
     None
 }
 
-/// Atomic swap on Unix: current -> `.prev`, staged -> current.
+/// Atomic swap on Unix: current -> `.prev`, staged -> current, and marks the
+/// new build unconfirmed. If the current build is itself unconfirmed, the
+/// staged file replaces it directly and `.prev` (the last known-good build)
+/// is kept.
 pub fn swap_binary(exe: &Path, staged: &Path) -> std::io::Result<()> {
     let prev = prev_path(exe);
-    if exe.exists() {
+    let marker = unconfirmed_marker_path(exe);
+    let keep_prev = prev_is_last_known_good(exe);
+    if exe.exists() && !keep_prev {
         if prev.exists() {
             fs::remove_file(&prev)?;
         }
         fs::rename(exe, &prev)?;
     }
-    if let Err(err) = fs::rename(staged, exe) {
-        // Second half failed: restore the working binary so we never leave
-        // the install without a runnable executable.
+    if let Err(err) = fs::write(&marker, b"").and_then(|()| fs::rename(staged, exe)) {
+        // Restore the working binary so we never leave the install without
+        // a runnable executable.
         if prev.exists() && !exe.exists() {
             let _ = fs::rename(&prev, exe);
+        }
+        if !keep_prev {
+            let _ = fs::remove_file(&marker);
         }
         return Err(err);
     }
@@ -241,6 +290,42 @@ pub fn swap_binary(exe: &Path, staged: &Path) -> std::io::Result<()> {
         let _ = fs::set_permissions(exe, fs::Permissions::from_mode(0o755));
     }
     Ok(())
+}
+
+/// Undoes [`swap_binary`] when the new build could not be started: moves
+/// the rollback copy back to `exe` and clears the pending marker.
+pub fn rollback_swap(exe: &Path) -> std::io::Result<()> {
+    let prev = prev_path(exe);
+    if prev.exists() {
+        fs::rename(&prev, exe)?;
+    }
+    match fs::remove_file(unconfirmed_marker_path(exe)) {
+        Err(err) if err.kind() != std::io::ErrorKind::NotFound => Err(err),
+        _ => Ok(()),
+    }
+}
+
+/// Swaps the staged build in and restarts into it. `restart` only returns
+/// when it failed (on Unix it is `exec`); the swap is then rolled back so
+/// the bad build is not left installed for the next check to rotate over
+/// the good `.prev`. Returns the error to report.
+pub fn swap_and_restart(exe: &Path, staged: &Path,
+                        restart: impl FnOnce(&Path) -> std::io::Error) -> String {
+    if let Err(err) = swap_binary(exe, staged) {
+        return format!("binary swap failed: {err}");
+    }
+    tracing::info!(
+        "release check: installed {} (previous kept at {}); restarting",
+        exe.display(),
+        prev_path(exe).display()
+    );
+    let err = restart(exe);
+    match rollback_swap(exe) {
+        Ok(()) => format!("exec of updated binary failed: {err}; restored the previous binary"),
+        Err(rollback) => format!(
+            "exec of updated binary failed: {err}; could not restore the previous binary: {rollback}"
+        ),
+    }
 }
 
 /// Streaming download + SHA-256 verification into `dest`. Writes to `dest`
@@ -549,15 +634,8 @@ pub async fn check_once(client: &reqwest::Client, cfg: &UpdateConfig,
 
     #[cfg(unix)]
     {
-        swap_binary(&cfg.exe, &staged).map_err(|err| format!("binary swap failed: {err}"))?;
-        tracing::info!(
-            "release check: swapped {} -> {} (previous kept at {}); restarting",
-            cfg.current_version,
-            target.version,
-            prev_path(&cfg.exe).display()
-        );
-        let err = restart_self(&cfg.exe, &cfg.args);
-        Err(format!("exec of updated binary failed: {err}"))
+        tracing::info!("release check: updating {} -> {}", cfg.current_version, target.version);
+        Err(swap_and_restart(&cfg.exe, &staged, |exe| restart_self(exe, &cfg.args)))
     }
     #[cfg(windows)]
     {
@@ -775,8 +853,12 @@ mod tests {
         assert_eq!(fs::read(&exe).unwrap(), b"new-build");
         assert_eq!(fs::read(prev_path(&exe)).unwrap(), b"old-build");
         assert!(!staged.exists());
+        assert!(unconfirmed_marker_path(&exe).exists(), "the new build is unproven");
 
-        // A second swap replaces the rollback copy with the then-current build.
+        // Once the new build has registered, the next swap replaces the
+        // rollback copy with it.
+        assert!(confirm_installed(&exe));
+        assert!(!unconfirmed_marker_path(&exe).exists());
         fs::write(&staged, b"newer-build").unwrap();
         swap_binary(&exe, &staged).unwrap();
         assert_eq!(fs::read(&exe).unwrap(), b"newer-build");
@@ -794,6 +876,73 @@ mod tests {
         assert!(swap_binary(&exe, &staged).is_err());
         assert_eq!(fs::read(&exe).unwrap(), b"old-build");
         assert!(!prev_path(&exe).exists());
+        assert!(!unconfirmed_marker_path(&exe).exists());
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// W12: an update installed over a build that never registered must not
+    /// rotate that unproven build over `.prev`, the last known-good copy.
+    #[test]
+    fn swap_keeps_the_known_good_copy_while_the_installed_build_is_unproven() {
+        let dir = temp_dir("swap-unproven");
+        let exe = dir.join("relay-worker");
+        let staged = staged_path(&exe);
+        fs::write(&exe, b"good").unwrap();
+        fs::write(prev_path(&exe), b"good-old").unwrap();
+        fs::write(&staged, b"unproven").unwrap();
+        swap_binary(&exe, &staged).unwrap();
+        assert_eq!(fs::read(prev_path(&exe)).unwrap(), b"good");
+
+        // "unproven" never registers; the next release arrives.
+        fs::write(&staged, b"next").unwrap();
+        swap_binary(&exe, &staged).unwrap();
+        assert_eq!(fs::read(&exe).unwrap(), b"next");
+        assert_eq!(fs::read(prev_path(&exe)).unwrap(), b"good", "the known-good copy is kept");
+        assert!(unconfirmed_marker_path(&exe).exists());
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// W12: when exec of the new build failed, the bad build stayed at `exe`
+    /// and the next hourly check rotated it over the good `.prev`. A failed
+    /// restart now puts the previous binary back, every time.
+    #[test]
+    fn failed_restart_restores_the_previous_binary() {
+        let dir = temp_dir("restart-fails");
+        let exe = dir.join("relay-worker");
+        let staged = staged_path(&exe);
+        fs::write(&exe, b"good").unwrap();
+        fs::write(prev_path(&exe), b"good-old").unwrap();
+        for check in 0..2 {
+            fs::write(&staged, b"bad").unwrap();
+            let mut restarted_into = None;
+            let err = swap_and_restart(&exe, &staged, |path| {
+                restarted_into = Some(fs::read(path).unwrap());
+                std::io::Error::new(std::io::ErrorKind::PermissionDenied, "exec format error")
+            });
+            assert_eq!(restarted_into.as_deref(), Some(&b"bad"[..]), "check {check}");
+            assert!(err.contains("restored the previous binary"), "check {check}: {err}");
+            assert_eq!(fs::read(&exe).unwrap(), b"good", "check {check}");
+            assert!(!staged.exists(), "check {check}");
+            assert!(!unconfirmed_marker_path(&exe).exists(), "check {check}");
+        }
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// W12, Windows path: promotion over a build that never registered keeps
+    /// the known-good `.prev` and drops the unproven build.
+    #[test]
+    fn promote_keeps_the_known_good_copy_while_the_installed_build_is_unproven() {
+        let dir = temp_dir("promote-unproven");
+        let canonical = dir.join("relay-worker.exe");
+        let staged = staged_path(&canonical);
+        fs::write(&canonical, b"unproven").unwrap();
+        fs::write(unconfirmed_marker_path(&canonical), b"").unwrap();
+        fs::write(prev_path(&canonical), b"good").unwrap();
+        fs::write(&staged, b"next").unwrap();
+        assert_eq!(promote_pending_update(&staged), Some(canonical.clone()));
+        assert_eq!(fs::read(&canonical).unwrap(), b"next");
+        assert_eq!(fs::read(prev_path(&canonical)).unwrap(), b"good");
+        assert!(unconfirmed_marker_path(&canonical).exists(), "the promoted build is unproven");
         let _ = fs::remove_dir_all(&dir);
     }
 
@@ -809,6 +958,7 @@ mod tests {
         assert_eq!(fs::read(&canonical).unwrap(), b"new-build");
         assert_eq!(fs::read(prev_path(&canonical)).unwrap(), b"old-build");
         assert!(!staged.exists());
+        assert!(unconfirmed_marker_path(&canonical).exists());
         // A canonical path (no ".new" suffix) is left alone.
         assert!(promote_pending_update(&canonical).is_none());
         let _ = fs::remove_dir_all(&dir);

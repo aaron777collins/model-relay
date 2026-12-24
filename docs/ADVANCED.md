@@ -102,11 +102,21 @@ curl -s https://openmytoken.com/api/worker-release | python3 -m json.tool
   mismatch or download error the staged file is deleted, the running binary is
   never touched, the worker logs loudly (error level), and retries with
   exponential backoff (up to 16× the poll interval).
+- **Smoke test**: before anything is swapped, the worker runs the staged file
+  with `--version`. If it does not exit within 10 seconds or does not report
+  the advertised version (for example a build that needs a newer glibc or a
+  missing shared library), the staged file is deleted and the current binary
+  keeps running.
 - **Swap + restart**: current binary → `<exe>.prev` (rollback copy), staged →
   `<exe>`, then on Linux/macOS the worker `exec()`s the new binary with its
   original argv (same PID). On **Windows** a running `.exe` cannot be replaced:
   the worker spawns the verified `<exe>.new` with the same argv and exits; the
-  new process promotes itself into the canonical path at startup.
+  new process promotes itself into the canonical path at startup. If the
+  `exec()` itself fails, the worker moves `<exe>.prev` back into place.
+- **Known-good copy**: the swap writes `<exe>.unconfirmed`, and the new build
+  deletes it once it has registered with the relay. While that file exists,
+  `<exe>.prev` is the last build known to work, so a further update replaces
+  the unproven build and keeps `.prev`.
 - The worker needs write access to the directory holding its binary; if the
   swap fails it logs the error and keeps running the current version.
 - The worker sends its binary version in the `Register` frame (optional
@@ -116,10 +126,12 @@ curl -s https://openmytoken.com/api/worker-release | python3 -m json.tool
 
 ### Rollback
 
-One machine (manual, using the `.prev` copy kept from the last update):
+One machine (manual, using the `.prev` copy kept from the last update; if
+`relay-worker.unconfirmed` is present, the current build never registered):
 
 ```bash
 mv relay-worker relay-worker.broken && mv relay-worker.prev relay-worker && chmod +x relay-worker
+rm -f relay-worker.unconfirmed
 # restart the worker (systemd / supervisor)
 ```
 

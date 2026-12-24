@@ -837,6 +837,14 @@ async fn run_connection(endpoint: &str, cli: &Cli, password: &str, name: &str, s
 
     let worker_id = await_registration(&mut ws, REGISTER_TIMEOUT).await?;
     tracing::info!("registered worker {worker_id} as {name} ({slots} slot(s))");
+    // This build has now proven it works, so the next update may replace
+    // the rollback copy with it.
+    if let Ok(exe) = std::env::current_exe() {
+        let exe = relay::autoupdate::canonical_exe(&exe);
+        if relay::autoupdate::confirm_installed(&exe) {
+            tracing::info!("update confirmed: {} registered with the relay", exe.display());
+        }
+    }
 
     let (frame_tx, mut frame_rx) = mpsc::unbounded_channel::<WorkerFrame>();
     let mut jobs: HashMap<String, JoinHandle<()>> = HashMap::new();
