@@ -18,6 +18,7 @@ use relay::protocol::{
     parse_context_size, ServerFrame, WorkerFrame, CHUNK_SIZE, MAX_CONTEXT, MAX_SLOTS,
     MAX_WS_MESSAGE,
 };
+use relay::scheduling::is_worker_fault;
 
 #[derive(Parser)]
 #[command(name = "relay-worker", about = "Attach a local model machine to a model relay")]
@@ -496,6 +497,11 @@ async fn proxy_job(id: String, body: Value, backend: String, client: reqwest::Cl
         .unwrap_or("application/json")
         .split(';').next().unwrap_or("application/json")
         .trim().to_string();
+    let model = body.get("model").and_then(Value::as_str).unwrap_or("?").to_string();
+    if status >= 400 {
+        forward_error_reply(id, status, content_type, response, &tx).await;
+        return;
+    }
     let _ = tx.send(WorkerFrame::Headers { id: id.clone(), status, content_type });
 
     let mut usage = StreamUsage::default();
@@ -589,7 +595,7 @@ async fn proxy_job(id: String, body: Value, backend: String, client: reqwest::Cl
         tokens = usage.completion.unwrap_or(tokens);
     }
     let seconds = started.elapsed().as_secs_f64();
-    tracing::info!("job {id} completed: {tokens} tokens in {seconds:.1}s");
+    tracing::info!("job {id} completed: HTTP {status}, model {model}, {tokens} tokens in {seconds:.1}s");
     if tokens > 0 || usage.prompt.is_some() {
         // Prefill measurement: only meaningful when the job streamed and the
         // first content token landed strictly before the request completed.
@@ -604,6 +610,69 @@ async fn proxy_job(id: String, body: Value, backend: String, client: reqwest::Cl
         });
     }
     let _ = tx.send(WorkerFrame::End { id });
+}
+
+/// How much of a backend error body the worker reads before it decides
+/// whether the backend failed or the request was bad. Error bodies are
+/// small; anything past this is forwarded without being looked at.
+const ERROR_PEEK: usize = 8 * 1024;
+
+/// Handles a backend reply with an HTTP error status. A backend failure
+/// (see backend_failure) becomes an Error frame with no Headers, so every
+/// hub, old ones included, strikes this worker and fails the job over. A
+/// caller error (bad request, context too long, unknown model) reaches the
+/// client verbatim: Headers, the body, End.
+async fn forward_error_reply(id: String, status: u16, content_type: String,
+                             response: reqwest::Response,
+                             tx: &mpsc::UnboundedSender<WorkerFrame>) {
+    let mut stream = response.bytes_stream();
+    let mut head = Vec::new();
+    let mut read_error = None;
+    while head.len() < ERROR_PEEK {
+        match stream.next().await {
+            Some(Ok(chunk)) => head.extend_from_slice(&chunk),
+            Some(Err(e)) => {
+                read_error = Some(if e.is_timeout() { "timeout" } else { "stall" });
+                break;
+            }
+            None => break,
+        }
+    }
+    let text = String::from_utf8_lossy(&head);
+    let preview: String = text.chars().take(300).collect();
+    tracing::warn!("job {id}: backend returned HTTP {status}: {preview}");
+    let failure = backend_failure(status, &head).or(read_error);
+    if let Some(reason) = failure {
+        let _ = tx.send(WorkerFrame::Error { id, reason: Some(reason.to_string()) });
+        return;
+    }
+    let _ = tx.send(WorkerFrame::Headers { id: id.clone(), status, content_type });
+    send_chunks(&id, &head, tx);
+    while let Some(chunk) = stream.next().await {
+        match chunk {
+            Ok(chunk) => send_chunks(&id, &chunk, tx),
+            Err(e) => {
+                let reason = if e.is_timeout() { "timeout" } else { "stall" };
+                let _ = tx.send(WorkerFrame::Error { id, reason: Some(reason.to_string()) });
+                return;
+            }
+        }
+    }
+    let _ = tx.send(WorkerFrame::End { id });
+}
+
+/// The Error reason for a backend error reply that is the backend's
+/// fault, or None when the request itself was bad. The hub's own rule
+/// (is_worker_fault) decides, so both sides agree: any 5xx, 408 or 429,
+/// or a 4xx that names a resource failure. llama.cpp reports a CUDA
+/// out-of-memory as a 400 invalid_request_error, so the body matters.
+fn backend_failure(status: u16, body: &[u8]) -> Option<&'static str> {
+    if !is_worker_fault(status, body) {
+        return None;
+    }
+    let text = String::from_utf8_lossy(body).to_ascii_lowercase();
+    let oom = ["out of memory", "malloc", "alloc"].iter().any(|marker| text.contains(marker));
+    Some(if oom { "backend_oom" } else { "backend_status" })
 }
 
 /// Forwards response bytes as Chunk frames of at most CHUNK_SIZE bytes, the
@@ -766,8 +835,76 @@ fn tool_call_has_text(call: &Value) -> bool {
 
 #[cfg(test)]
 mod tests {
-    use super::{delta_tokens, parse_decode_idle_secs, valid_server, worker_endpoint, StreamUsage,
-                UsageTailFilter};
+    use super::{delta_tokens, parse_decode_idle_secs, proxy_job, valid_server, worker_endpoint,
+                StreamUsage, UsageTailFilter};
+    use relay::protocol::WorkerFrame;
+    use tokio::sync::mpsc;
+
+    /// Runs one job against a fake backend that answers every request with
+    /// `status` and `body`, and returns the frames the worker sent.
+    async fn frames_for(status: u16, body: &'static str) -> Vec<WorkerFrame> {
+        use axum::{http::StatusCode, routing::post, Router};
+        let app = Router::new().route("/v1/chat/completions", post(move || async move {
+            (StatusCode::from_u16(status).unwrap(),
+             [("content-type", "application/json")], body)
+        }));
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let backend = format!("http://{}/v1", listener.local_addr().unwrap());
+        tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        let job = serde_json::json!({"model": "m", "messages": []});
+        proxy_job("j1".into(), job, backend, reqwest::Client::new(), tx).await;
+        let mut frames = Vec::new();
+        while let Ok(frame) = rx.try_recv() {
+            frames.push(frame);
+        }
+        frames
+    }
+
+    fn only_error(frames: &[WorkerFrame]) -> Option<&str> {
+        match frames {
+            [WorkerFrame::Error { reason, .. }] => reason.as_deref(),
+            _ => None,
+        }
+    }
+
+    #[tokio::test]
+    async fn backend_out_of_memory_is_a_job_error_not_a_reply() {
+        // Live bug, Dec 24 2026: llama.cpp reports a CUDA out-of-memory as a
+        // 400 invalid_request_error. Passed through as Headers and End, the
+        // hub saw a healthy reply and kept routing to the broken machine.
+        let oom = r#"{"error":{"type":"invalid_request_error","message":"cudaMemGetInfo: out of memory"}}"#;
+        let frames = frames_for(400, oom).await;
+        assert_eq!(only_error(&frames), Some("backend_oom"), "{frames:?}");
+    }
+
+    #[tokio::test]
+    async fn backend_server_errors_are_job_errors() {
+        let crashed = r#"{"error":"llama runner process has terminated: cudaMalloc failed"}"#;
+        assert_eq!(only_error(&frames_for(500, crashed).await), Some("backend_oom"));
+        for (status, body) in [(503, r#"{"error":"loading model"}"#), (500, "{}"),
+                               (429, "{}"), (408, "{}")] {
+            let frames = frames_for(status, body).await;
+            assert_eq!(only_error(&frames), Some("backend_status"), "{status}: {frames:?}");
+        }
+    }
+
+    #[tokio::test]
+    async fn caller_errors_still_reach_the_client_verbatim() {
+        let body = r#"{"error":{"type":"invalid_request_error","message":"context length exceeded"}}"#;
+        let frames = frames_for(400, body).await;
+        match frames.as_slice() {
+            [WorkerFrame::Headers { status: 400, .. }, chunks @ .., WorkerFrame::End { .. }] => {
+                use base64::{engine::general_purpose::STANDARD, Engine as _};
+                let sent: Vec<u8> = chunks.iter().flat_map(|frame| match frame {
+                    WorkerFrame::Chunk { data, .. } => STANDARD.decode(data).unwrap(),
+                    other => panic!("unexpected frame {other:?}"),
+                }).collect();
+                assert_eq!(sent, body.as_bytes());
+            }
+            other => panic!("expected Headers, the body and End, got {other:?}"),
+        }
+    }
 
     #[test]
     fn usage_tail_filter_drops_only_the_usage_chunk_even_when_split() {
