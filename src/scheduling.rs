@@ -7773,6 +7773,30 @@ mod reconnect_tests {
         assert_eq!(new.generation.load(Ordering::Relaxed),
                    old.generation.load(Ordering::Relaxed) + 1);
     }
+
+    /// State is keyed by owner and name, which is why each machine needs its
+    /// own default name: a reconnect under the same name inherits the
+    /// suspension and pause, while a second machine of the same owner under
+    /// a different name starts clean.
+    #[test]
+    fn only_the_same_name_inherits_suspension_and_pause() {
+        let core = fixture("reconnect-names");
+        let bad = attach_worker(&core, "alice", "gpu-box");
+        bad.suspended_until.store(epoch() as u64 + 600, Ordering::Relaxed);
+        bad.failures.store(3, Ordering::Relaxed);
+        bad.paused.store(true, Ordering::Relaxed);
+
+        let other_machine = attach_worker(&core, "alice", "laptop");
+        assert_eq!(other_machine.suspended_until.load(Ordering::Relaxed), 0);
+        assert_eq!(other_machine.failures.load(Ordering::Relaxed), 0);
+        assert!(!other_machine.paused.load(Ordering::Relaxed));
+
+        let reconnect = attach_worker(&core, "alice", "gpu-box");
+        assert_eq!(reconnect.suspended_until.load(Ordering::Relaxed),
+                   bad.suspended_until.load(Ordering::Relaxed));
+        assert_eq!(reconnect.failures.load(Ordering::Relaxed), 3);
+        assert!(reconnect.paused.load(Ordering::Relaxed));
+    }
 }
 
 /// The worker's prefix-cache record after a whole request goes through

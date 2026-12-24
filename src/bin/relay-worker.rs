@@ -36,7 +36,7 @@ struct Cli {
     /// OpenAI-compatible backend base URL
     #[arg(long, default_value = "http://127.0.0.1:11434/v1")]
     backend: String,
-    /// Friendly machine name shown on the dashboard
+    /// Friendly machine name shown on the dashboard (default: the host name)
     #[arg(long)]
     name: Option<String>,
     /// Maximum concurrent jobs
@@ -91,11 +91,86 @@ fn worker_endpoint(server: &str) -> Result<String> {
     Ok(url.to_string())
 }
 
+/// The hub rejects worker names longer than this.
+const MAX_NAME_CHARS: usize = 64;
+
+/// The worker's name when --name is not given.
 fn default_hostname() -> String {
-    std::env::var("COMPUTERNAME")
-        .or_else(|_| std::env::var("HOSTNAME"))
-        .unwrap_or_else(|_| "worker".to_string())
-        .to_lowercase()
+    resolve_hostname(|key| std::env::var(key).ok(), os_hostname, machine_id)
+}
+
+/// Picks a default worker name, first usable source wins: the COMPUTERNAME
+/// and HOSTNAME environment variables, then the operating system's host
+/// name, then "worker-" plus a short hash of the machine id. Neither
+/// variable is set on macOS or under systemd or launchd, and the hub keys a
+/// worker by owner and name, so a bare "worker" on two machines would merge
+/// them into one entry that shares suspension and pause.
+fn resolve_hostname(env: impl Fn(&str) -> Option<String>,
+                    os_hostname: impl FnOnce() -> Option<String>,
+                    machine_id: impl FnOnce() -> Option<String>) -> String {
+    for key in ["COMPUTERNAME", "HOSTNAME"] {
+        if let Some(name) = env(key).as_deref().and_then(clean_hostname) {
+            return name;
+        }
+    }
+    if let Some(name) = os_hostname().as_deref().and_then(clean_hostname) {
+        return name;
+    }
+    match machine_id().map(|id| id.trim().to_string()).filter(|id| !id.is_empty()) {
+        Some(id) => {
+            use sha2::{Digest, Sha256};
+            format!("worker-{}", &hex::encode(Sha256::digest(id.as_bytes()))[..8])
+        }
+        None => "worker".to_string(),
+    }
+}
+
+/// Lowercases and trims a host name, drops the mDNS ".local" suffix, and
+/// cuts it to the hub's length limit. Empty and "localhost" names say
+/// nothing about the machine, so they count as missing.
+fn clean_hostname(raw: &str) -> Option<String> {
+    let name = raw.trim().trim_end_matches('.').to_lowercase();
+    let name = name.strip_suffix(".local").unwrap_or(&name);
+    if name.is_empty() || name == "localhost" || name == "localhost.localdomain" {
+        return None;
+    }
+    Some(name.chars().take(MAX_NAME_CHARS).collect())
+}
+
+/// Trimmed stdout of a command, or None when it fails or prints nothing.
+fn command_output(program: &str, args: &[&str]) -> Option<String> {
+    let output = std::process::Command::new(program).args(args)
+        .stderr(std::process::Stdio::null()).output().ok()?;
+    let text = String::from_utf8(output.stdout).ok()?;
+    let text = text.trim();
+    (output.status.success() && !text.is_empty()).then(|| text.to_string())
+}
+
+fn read_trimmed(path: &str) -> Option<String> {
+    let text = std::fs::read_to_string(path).ok()?;
+    let text = text.trim();
+    (!text.is_empty()).then(|| text.to_string())
+}
+
+/// The operating system's host name: the `hostname` command, then the Linux
+/// files that hold it, then `uname -n`.
+fn os_hostname() -> Option<String> {
+    command_output("hostname", &[])
+        .or_else(|| read_trimmed("/etc/hostname"))
+        .or_else(|| read_trimmed("/proc/sys/kernel/hostname"))
+        .or_else(|| command_output("uname", &["-n"]))
+}
+
+/// A stable per-machine id: systemd's machine id on Linux, the platform
+/// UUID on macOS.
+fn machine_id() -> Option<String> {
+    read_trimmed("/etc/machine-id")
+        .or_else(|| read_trimmed("/var/lib/dbus/machine-id"))
+        .or_else(|| {
+            let ioreg = command_output("ioreg", &["-rd1", "-c", "IOPlatformExpertDevice"])?;
+            let line = ioreg.lines().find(|line| line.contains("IOPlatformUUID"))?;
+            line.split('"').nth(3).map(str::to_string)
+        })
 }
 
 async fn detect_models(client: &reqwest::Client, backend: &str) -> Result<Vec<String>> {
@@ -835,8 +910,9 @@ fn tool_call_has_text(call: &Value) -> bool {
 
 #[cfg(test)]
 mod tests {
-    use super::{delta_tokens, parse_decode_idle_secs, proxy_job, valid_server, worker_endpoint,
-                StreamUsage, UsageTailFilter};
+    use super::{clean_hostname, delta_tokens, parse_decode_idle_secs, proxy_job,
+                resolve_hostname, valid_server, worker_endpoint, StreamUsage,
+                UsageTailFilter};
     use relay::protocol::WorkerFrame;
     use tokio::sync::mpsc;
 
@@ -860,6 +936,47 @@ mod tests {
             frames.push(frame);
         }
         frames
+    }
+
+    /// Resolves a name from a fake environment, OS host name and machine id.
+    fn name_from(env: &[(&str, &str)], os: Option<&str>, id: Option<&str>) -> String {
+        resolve_hostname(
+            |key| env.iter().find(|(k, _)| *k == key).map(|(_, v)| v.to_string()),
+            || os.map(str::to_string),
+            || id.map(str::to_string))
+    }
+
+    #[test]
+    fn default_name_prefers_computername_then_hostname() {
+        let both = [("COMPUTERNAME", "DESKTOP-A"), ("HOSTNAME", "box-b")];
+        assert_eq!(name_from(&both, Some("os-c"), Some("id")), "desktop-a");
+        assert_eq!(name_from(&[("HOSTNAME", "Box-B")], Some("os-c"), Some("id")), "box-b");
+        // A blank variable counts as unset.
+        assert_eq!(name_from(&[("COMPUTERNAME", "  ")], Some("os-c"), None), "os-c");
+    }
+
+    #[test]
+    fn default_name_uses_os_hostname_when_no_variable_is_set() {
+        assert_eq!(name_from(&[], Some("Aarons-MacBook-Pro.local\n"), Some("id")),
+                   "aarons-macbook-pro");
+        assert_eq!(name_from(&[], Some("gpu-box"), None), "gpu-box");
+    }
+
+    #[test]
+    fn default_name_falls_back_to_a_stable_machine_suffix() {
+        let first = name_from(&[], None, Some("4c4c4544-0042-3510-8051-b2c04f4e3332"));
+        assert!(first.starts_with("worker-") && first.len() == "worker-".len() + 8, "{first}");
+        assert_eq!(first, name_from(&[], Some("localhost"), Some("4c4c4544-0042-3510-8051-b2c04f4e3332")));
+        assert_ne!(first, name_from(&[], None, Some("another-machine")));
+        assert_eq!(name_from(&[], None, None), "worker");
+    }
+
+    #[test]
+    fn clean_hostname_fits_the_hub_name_limit() {
+        let long = "a".repeat(100);
+        assert_eq!(clean_hostname(&long).unwrap().chars().count(), 64);
+        assert_eq!(clean_hostname("localhost.localdomain"), None);
+        assert_eq!(clean_hostname(""), None);
     }
 
     fn only_error(frames: &[WorkerFrame]) -> Option<&str> {
