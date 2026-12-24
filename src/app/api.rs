@@ -1,5 +1,6 @@
 use std::convert::Infallible;
 use std::sync::Arc;
+use std::sync::atomic::Ordering;
 use std::time::Instant;
 
 use axum::body::{to_bytes, Body};
@@ -75,12 +76,13 @@ fn not_found() -> axum::response::Response {
     error_response(RelayError::new(404, "not_found", "No such endpoint."))
 }
 
-fn record(state: &AppState, session: &Session, worker: &str, started: Instant, status: u16) {
+fn record(state: &AppState, session: &Session, worker: &str, started: Instant, status: u16,
+          lease: Option<&Arc<Lease>>) {
     let (client, cache_key) = match session.cache_key.as_deref() {
         Some(key) => (Some(state.core.client_number(key)), Some(key.to_string())),
         None => (None, None),
     };
-    state.core.record_completion(Activity {
+    let id = state.core.record_completion(Activity {
         timestamp: epoch_secs(),
         model: session.model.clone(),
         preference: session.preference.clone(),
@@ -90,7 +92,19 @@ fn record(state: &AppState, session: &Session, worker: &str, started: Instant, s
         status,
         worker: worker.to_string(),
         ms: started.elapsed().as_millis() as u64,
+        id: 0,
+        tokens: None,
+        secs: None,
+        ttft: None,
+        queue_ms: None,
+        select_ms: None,
+        cache_ms: None,
     }, status);
+    // Feature B: remember the activity entry's id on the lease so the
+    // Stats frame can enrich that entry when it arrives.
+    if let Some(lease) = lease {
+        lease.activity_id.store(id, Ordering::Relaxed);
+    }
 }
 
 fn downstream_stream(rx: mpsc::Receiver<Downstream>, guard: LeaseGuard)
@@ -313,20 +327,26 @@ pub async fn chat_completions(State(state): State<AppState>, request: Request) -
             }
         }
     }
+    // Opt-in per-request relay_stats SSE event: only the explicit
+    // `x-relay-stats: 1` header enables it; everything else is unchanged.
+    let stats_optin = headers.get("x-relay-stats")
+        .and_then(|v| v.to_str().ok())
+        .map(|v| v.trim() == "1")
+        .unwrap_or(false);
     let (session, rx) = Session::with_pin(
         pinned, caller, key_id, options.min_context, preference.clone(), cache_key, vision,
-        model.clone(), parsed, JobKind::Chat);
+        model.clone(), parsed, JobKind::Chat, stats_optin);
     let started = Instant::now();
     let lease = match state.core.reserve(session.clone(), allow_preempt,
                                          crate::scheduling::WAIT, None).await {
         Ok(lease) => lease,
         Err(err) => {
-            record(&state, &session, "", started, err.status);
+            record(&state, &session, "", started, err.status, None);
             return error_response(err);
         }
     };
     if let Err(err) = state.core.dispatch(&lease) {
-        record(&state, &session, &lease.worker, started, err.status);
+        record(&state, &session, &lease.worker, started, err.status, Some(&lease));
         return error_response(err);
     }
     decision_response(&state, &session, &lease, rx, started).await
@@ -337,23 +357,23 @@ async fn decision_response(state: &AppState, session: &Session, lease: &Arc<Leas
     let (status, content_type, stream) = loop {
         match tokio::time::timeout(crate::scheduling::JOB, rx.recv()).await {
             Ok(Some(Downstream::Headers { status, content_type })) => {
-                record(state, session, &lease.worker, started, status);
+                record(state, session, &lease.worker, started, status, Some(lease));
                 let guard = LeaseGuard::new(state.core.clone(), lease.clone());
                 break (status, content_type, downstream_stream(rx, guard));
             }
             Ok(Some(Downstream::Failed(err))) => {
-                record(state, session, &lease.worker, started, err.status);
+                record(state, session, &lease.worker, started, err.status, Some(lease));
                 return error_response(err);
             }
             Ok(Some(Downstream::Moved)) => continue,
             Ok(Some(Downstream::Chunk(_))) | Ok(Some(Downstream::End)) => {
                 let err = state.core.backend_failed();
-                record(state, session, &lease.worker, started, err.status);
+                record(state, session, &lease.worker, started, err.status, Some(lease));
                 return error_response(err);
             }
             Ok(None) | Err(_) => {
                 let err = RelayError::new(504, "timeout", "The worker did not respond in time.");
-                record(state, session, &lease.worker, started, err.status);
+                record(state, session, &lease.worker, started, err.status, Some(lease));
                 return error_response(err);
             }
         }

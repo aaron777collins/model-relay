@@ -1,0 +1,188 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width,initial-scale=1">
+  <title>Share your machine — OpenMyToken</title>
+  <meta name="description" content="Download the OpenMyToken worker and turn any spare computer into a token-earning machine. One download, one command.">
+  <link rel="canonical" href="https://openmytoken.com/download">
+  <link rel="icon" type="image/x-icon" href="/favicon.ico">
+  <link rel="stylesheet" href="/static/relay.css">
+  <style>
+    .dl-grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(240px,1fr));gap:14px}
+    .dl-card{border:1px solid var(--line);border-radius:10px;background:var(--surface);padding:18px;display:grid;gap:9px;align-content:start}
+    .dl-card h3{margin:0;font-size:16px;letter-spacing:-.02em}
+    .dl-card .dl-meta{font-size:12px;color:var(--muted);display:grid;gap:3px}
+    .dl-card .dl-meta code{font-size:11px;overflow-wrap:anywhere;color:var(--muted)}
+    a.dl-btn{display:inline-flex;align-items:center;justify-content:center;gap:9px;padding:11px 14px;border-radius:9px;background:var(--green);color:#fff;font-weight:660;font-size:14px;text-decoration:none}
+    a.dl-btn:hover{background:#194c38}
+    a.dl-btn span.os{font-weight:400;font-size:12px;opacity:.85}
+    .dl-note{font-size:13px;color:var(--muted)}
+    .dl-unavailable{font-size:12px;color:var(--rust)}
+    .cmd{display:grid;grid-template-columns:minmax(0,1fr) auto;gap:6px 8px;align-items:start;border:1px solid var(--line);border-radius:9px;background:#f4f7f2;padding:12px 14px;margin:0}
+    .cmd code{grid-column:1;overflow-wrap:anywhere;font-size:12.5px;line-height:1.6;white-space:pre-wrap;color:var(--ink)}
+    .cmd .copy{grid-column:2;grid-row:1}
+    .os-tabs{display:flex;gap:6px;flex-wrap:wrap;margin-bottom:10px}
+    .os-tabs button{padding:7px 13px;border-radius:8px;border:1px solid var(--line);background:#fff;color:var(--muted);font-weight:600;font-size:13px;cursor:pointer}
+    .os-tabs button[aria-pressed="true"]{background:var(--pale);color:var(--green);border-color:#bcd8c6}
+    .steps{counter-reset:step;display:grid;gap:16px}
+    .steps h3{margin:0}
+  </style>
+</head>
+<body>
+  <div class="landing">
+    <header class="landing-nav">
+      <a class="brand" href="/"><img class="mark mark-light" src="/static/img/logo-light.png" alt="" aria-hidden="true"><img class="mark mark-dark" src="/static/img/logo-dark.png" alt="" aria-hidden="true">OpenMyToken</a>
+      <nav aria-label="Download">
+        <a href="/#how">How it works</a>
+        <a href="/docs/HOW-TO-ADD-A-WORKER.md">Full guide</a>
+        <a href="/docs/AGENT-ONBOARDING.md">For AI agents</a>
+      </nav>
+    </header>
+    <main>
+      <section class="hero">
+        <h1>Share your machine.</h1>
+        <p class="hero-sub">Three steps: download the worker, run one command with your API key, and your machine&rsquo;s idle capacity starts earning tokens for you. No port forwarding, no firewall changes &mdash; the worker connects out to the network on its own.</p>
+        <div class="hero-actions">
+          <a class="primary big" href="#download">Download</a>
+          <a class="secondary big" href="/docs/HOW-TO-ADD-A-WORKER.md">Full setup guide</a>
+        </div>
+      </section>
+
+      <section id="download" class="landing-panel">
+        <header class="section-header"><h2>1 · Download the worker</h2><span id="dl-latest">checking versions&hellip;</span></header>
+        <div class="landing-copy">
+          <div class="dl-grid" id="dl-grid"></div>
+          <p class="dl-note">Every download is served straight from this website and its SHA-256 checksum is published in the
+            <a href="/api/worker-release">release manifest</a>. Once installed, the worker keeps itself up to date automatically &mdash; new versions are downloaded, checksum-verified, and applied while idle.</p>
+          <p class="dl-note">Prefer to build it yourself? The source is on
+            <a href="https://github.com/Dougie777/model-relay" target="_blank" rel="noopener">GitHub</a> &mdash;
+            <code>cargo build --release</code> produces the same binary (see the full guide).</p>
+        </div>
+      </section>
+
+      <section id="run" class="landing-panel">
+        <header class="section-header"><h2>2 · Run one command</h2><span>with your API key from the dashboard</span></header>
+        <div class="landing-copy">
+          <p>First, <a href="/">log in to the dashboard</a> and mint an API key under <strong>Keys &amp; usage</strong> (it starts with <code>relay-</code>). You also need a local model server the worker can serve from &mdash; Ollama, LM Studio, vLLM, llama-swap, anything with an OpenAI-compatible API. Then pick your platform:</p>
+          <div class="os-tabs" role="tablist" aria-label="Platform">
+            <button type="button" data-os="win" aria-pressed="true">Windows</button>
+            <button type="button" data-os="unix" aria-pressed="false">Linux / macOS</button>
+          </div>
+          <div class="steps">
+            <div class="cmd"><code id="cmd-win" class="cmd-code">.\relay-worker.exe `
+  --server wss://openmytoken.com/worker `
+  --owner your-name `
+  --token "relay-YOUR-API-KEY" `
+  --backend http://127.0.0.1:11434/v1</code><button class="secondary copy" type="button" data-target="cmd-win" aria-label="Copy Windows command">Copy</button></div>
+            <div class="cmd" hidden><code id="cmd-unix" class="cmd-code">./relay-worker \
+  --server wss://openmytoken.com/worker \
+  --owner your-name \
+  --token "relay-YOUR-API-KEY" \
+  --backend http://127.0.0.1:11434/v1</code><button class="secondary copy" type="button" data-target="cmd-unix" aria-label="Copy Linux/macOS command">Copy</button></div>
+          </div>
+          <p class="dl-note">Models are auto-detected from your model server. Keep the terminal open for a first test; when you&rsquo;re happy, install it as a service (Task Scheduler on Windows, systemd on Linux) so it survives reboots &mdash; the <a href="/docs/HOW-TO-ADD-A-WORKER.md">full guide</a> shows how.</p>
+        </div>
+      </section>
+
+      <section class="landing-panel">
+        <header class="section-header"><h2>3 · Watch it earn</h2><span>your machine, your tokens</span></header>
+        <div class="landing-copy">
+          <p>Within seconds your machine appears on the <a href="/">dashboard</a> with its models and a measured speed. Every job it serves for the network earns tokens to your account &mdash; and your own requests always get your machines first.</p>
+        </div>
+      </section>
+
+      <footer class="landing-footer">
+        <span>OpenMyToken &mdash; an open network for sharing AI compute.</span>
+        <a class="ghost" href="/">Back to the home page</a>
+      </footer>
+    </main>
+  </div>
+  <script>
+  (function () {
+    "use strict";
+    var NAMES = {
+      "windows-x86_64": "Windows",
+      "windows-aarch64": "Windows (ARM)",
+      "linux-x86_64": "Linux",
+      "linux-aarch64": "Linux (ARM64)",
+      "macos-aarch64": "macOS (Apple Silicon)",
+      "macos-x86_64": "macOS (Intel)"
+    };
+    var grid = document.getElementById("dl-grid");
+    fetch("/api/worker-release").then(function (r) { return r.json(); }).then(function (manifest) {
+      var latest = document.getElementById("dl-latest");
+      latest.textContent = "latest version " + (manifest.latest || "?");
+      var targets = (manifest.targets || []).slice().sort(function (a, b) {
+        return (NAMES[a.platform] || a.platform).localeCompare(NAMES[b.platform] || b.platform);
+      });
+      if (!targets.length) {
+        grid.innerHTML = '<p class="dl-unavailable">No worker builds are published yet &mdash; build from source instead.</p>';
+        return;
+      }
+      targets.forEach(function (t) {
+        var card = document.createElement("article");
+        card.className = "dl-card";
+        var name = NAMES[t.platform] || t.platform;
+        var h = document.createElement("h3");
+        h.textContent = name;
+        card.appendChild(h);
+        var btn = document.createElement("a");
+        btn.className = "dl-btn";
+        btn.href = t.url;
+        btn.setAttribute("download", "");
+        btn.innerHTML = "Download worker <span class=\"os\">" + name + " · v" + (t.version || "?") + "</span>";
+        card.appendChild(btn);
+        var meta = document.createElement("div");
+        meta.className = "dl-meta";
+        var file = document.createElement("span");
+        file.textContent = (t.url || "").split("/").pop() || "";
+        var sha = document.createElement("code");
+        sha.textContent = "SHA-256 " + (t.sha256 || "");
+        meta.appendChild(file);
+        meta.appendChild(sha);
+        card.appendChild(meta);
+        grid.appendChild(card);
+      });
+    }).catch(function () {
+      document.getElementById("dl-latest").textContent = "could not load the release list";
+      grid.innerHTML = '<p class="dl-unavailable">The release list is unavailable right now. Try the <a href="/docs/HOW-TO-ADD-A-WORKER.md">full guide</a> for direct download links.</p>';
+    });
+
+    var tabs = document.querySelectorAll(".os-tabs button");
+    var cmds = document.querySelectorAll(".cmd");
+    tabs.forEach(function (tab) {
+      tab.addEventListener("click", function () {
+        tabs.forEach(function (t) { t.setAttribute("aria-pressed", String(t === tab)); });
+        cmds.forEach(function (c) { c.hidden = c.querySelector("code").id !== "cmd-" + tab.dataset.os; });
+      });
+    });
+
+    document.querySelectorAll(".copy").forEach(function (button) {
+      button.addEventListener("click", function () {
+        var target = document.getElementById(button.dataset.target);
+        if (!target) return;
+        var text = target.textContent;
+        var done = function () {
+          var old = button.textContent;
+          button.textContent = "Copied";
+          setTimeout(function () { button.textContent = old; }, 1400);
+        };
+        if (navigator.clipboard && navigator.clipboard.writeText) {
+          navigator.clipboard.writeText(text).then(done, done);
+        } else {
+          var range = document.createRange();
+          range.selectNodeContents(target);
+          var sel = window.getSelection();
+          sel.removeAllRanges();
+          sel.addRange(range);
+          document.execCommand("copy");
+          sel.removeAllRanges();
+          done();
+        }
+      });
+    });
+  })();
+  </script>
+</body>
+</html>

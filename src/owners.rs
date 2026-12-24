@@ -11,7 +11,14 @@ use uuid::Uuid;
 
 use crate::protocol::{constant_time_eq, MAX_OWNERS, MAX_OWNER_NAME, MAX_PASSWORD, MIN_PASSWORD};
 
-const ROUNDS: u32 = 600_000;
+/// PBKDF2 work factor for NEW and lazily-upgraded hashes. Doug, Dec 23:
+/// "I don't think we need so much brute force protection" — 600k cost 2-5s
+/// per login under load; 100k keeps a real work factor (OWASP's long-time
+/// recommendation) at a sub-second login.
+const ROUNDS: u32 = 100_000;
+/// Legacy records (no `rounds` field) were hashed at this work factor and
+/// verify at it until their next successful login re-hashes them.
+const LEGACY_ROUNDS: u32 = 600_000;
 const DIGEST_LEN: usize = 32;
 /// How long an email-verification or password-reset token stays valid.
 pub const TOKEN_TTL_SECS: f64 = 24.0 * 60.0 * 60.0;
@@ -44,6 +51,11 @@ pub struct Owner {
 struct Record {
     salt: String,
     digest: String,
+    /// PBKDF2 round count this digest was hashed with. None = legacy record
+    /// from before the field existed (600k rounds); set on every new hash
+    /// and lazily upgraded on the next successful login.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    rounds: Option<u32>,
     created_at: f64,
     /// SHA-256 of the current dashboard session token (set on owner login,
     /// cleared on logout / password reset / deletion). None = no active
@@ -94,8 +106,9 @@ impl Record {
     }
 
     fn verify(&self, password: &str) -> bool {
+        let rounds = self.rounds.unwrap_or(LEGACY_ROUNDS);
         hex::decode(&self.digest)
-            .is_ok_and(|stored| constant_time_eq(&hash(password, &self.salt), &stored))
+            .is_ok_and(|stored| constant_time_eq(&hash_with_rounds(password, &self.salt, rounds), &stored))
     }
 
     /// Copy the display fields out before the record is consumed by save().
@@ -136,8 +149,12 @@ impl RegistryError {
 }
 
 fn hash(password: &str, salt: &str) -> [u8; DIGEST_LEN] {
+    hash_with_rounds(password, salt, ROUNDS)
+}
+
+fn hash_with_rounds(password: &str, salt: &str, rounds: u32) -> [u8; DIGEST_LEN] {
     let mut out = [0u8; DIGEST_LEN];
-    pbkdf2_hmac::<Sha256>(password.as_bytes(), salt.as_bytes(), ROUNDS, &mut out);
+    pbkdf2_hmac::<Sha256>(password.as_bytes(), salt.as_bytes(), rounds, &mut out);
     out
 }
 
@@ -318,7 +335,7 @@ impl Registry {
         let digest = hex::encode(hash(password, &salt));
         let created_at = now();
         inner.records.insert(name.clone(), Record {
-            salt, digest, created_at, session_hash: None, email: email.clone(),
+            salt, digest, rounds: Some(ROUNDS), created_at, session_hash: None, email: email.clone(),
             email_verified: None, verify_token_hash: None, verify_token_expire: None,
             reset_token_hash: None, reset_token_expire: None,
             verify_code_hash: None, verify_code_expire: None, verify_code_attempts: None,
@@ -363,7 +380,7 @@ impl Registry {
         let verify_token_hash = sha256_hex(&token);
         let code = generate_code();
         inner.records.insert(name.clone(), Record {
-            salt, digest, created_at, session_hash: None, email: Some(email.clone()),
+            salt, digest, rounds: Some(ROUNDS), created_at, session_hash: None, email: Some(email.clone()),
             email_verified: Some(false), verify_token_hash: Some(verify_token_hash),
             verify_token_expire: Some(now() + TOKEN_TTL_SECS),
             reset_token_hash: None, reset_token_expire: None,
@@ -507,6 +524,7 @@ impl Registry {
         let salt = Uuid::new_v4().simple().to_string();
         record.salt = salt.clone();
         record.digest = hex::encode(hash(password, &salt));
+        record.rounds = Some(ROUNDS);
         record.reset_token_hash = None;
         record.reset_token_expire = None;
         record.session_hash = None;
@@ -538,7 +556,7 @@ impl Registry {
         let email = inner.records[name].email.clone();
         let email_verified = inner.records[name].email_verified;
         inner.records.insert(name.to_string(), Record {
-            salt, digest, created_at, session_hash: None, email, email_verified,
+            salt, digest, rounds: Some(ROUNDS), created_at, session_hash: None, email, email_verified,
             verify_token_hash: None, verify_token_expire: None,
             reset_token_hash: None, reset_token_expire: None,
             verify_code_hash: None, verify_code_expire: None, verify_code_attempts: None,
@@ -558,6 +576,13 @@ impl Registry {
             .find(|(_, record)| record.email.as_deref() == Some(email.as_str()))?;
         if !record.verify(password) {
             return None;
+        }
+        // Lazy work-factor upgrade: legacy records (hashed at 600k) are
+        // re-hashed at the current ROUNDS on this successful login, so the
+        // slow verify happens at most once per account.
+        if record.rounds != Some(ROUNDS) {
+            record.digest = hex::encode(hash(password, &record.salt));
+            record.rounds = Some(ROUNDS);
         }
         // Only explicitly-unverified accounts (Some(false), i.e. created
         // through self-signup) are blocked. Legacy accounts (None) predate

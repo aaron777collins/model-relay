@@ -48,6 +48,7 @@
 
 use std::fs;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Mutex;
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -61,6 +62,13 @@ pub const DISCONNECT_GRACE_SECS_DEFAULT: f64 = 300.0;
 /// Hard cap on retained segments. Over the cap, oldest-ended first is
 /// pruned on save; open segments are never pruned.
 pub const AVAILABILITY_MAX_SEGMENTS: usize = 200_000;
+/// Minimum wall-clock interval between rebase-triggered full-file persists.
+/// The 15s availability ticker rebase-fires EVERY eligible worker, and a
+/// full-file write per worker per round is ~8 x 21 MB / 15 s of write
+/// amplification at Dec 2026 segment volume. A crash between throttled
+/// persists loses at most one interval of rebase tps on the open segment —
+/// irrelevant to scoring. begin/end (real state transitions) always persist.
+pub const REBASE_PERSIST_INTERVAL_MS: u64 = 60_000;
 /// Closed segments whose end is older than window + this margin are dropped
 /// on save (30-day audit margin).
 const AUDIT_MARGIN_SECS: f64 = 30.0 * 86400.0;
@@ -94,7 +102,7 @@ pub struct AvailSegment {
     pub end: Option<f64>,
 }
 
-#[derive(Debug, Default, Serialize, Deserialize)]
+#[derive(Debug, Default, Clone, Serialize, Deserialize)]
 struct AvailData {
     #[serde(default)]
     segments: Vec<AvailSegment>,
@@ -147,6 +155,8 @@ pub struct AvailabilityStore {
     grace_secs: f64,
     max_segments: usize,
     inner: Mutex<Inner>,
+    /// Epoch-ms of the last full-file persist (rebase throttle).
+    last_persist_ms: AtomicU64,
 }
 
 impl AvailabilityStore {
@@ -181,6 +191,7 @@ impl AvailabilityStore {
             grace_secs,
             max_segments,
             inner: Mutex::new(Inner::default()),
+            last_persist_ms: AtomicU64::new(0),
         };
         if path.exists() {
             let text = fs::read_to_string(&path)?;
@@ -204,11 +215,15 @@ impl AvailabilityStore {
     }
 
     /// Atomic save: write tmp file, chmod 0600, rename over the target.
-    fn save(&self, inner: &Inner) -> Result<(), std::io::Error> {
+    /// Takes a data SNAPSHOT cloned under the lock, so serialize + write
+    /// (21 MB at Dec 2026 segment volume) never blocks readers — the store
+    /// mutex previously stayed held across the whole write, stalling
+    /// /api/status availability reads for tens of seconds right after login.
+    fn persist(&self, data: &AvailData) -> Result<(), std::io::Error> {
         if let Some(parent) = self.path.parent() {
             fs::create_dir_all(parent)?;
         }
-        let text = serde_json::to_string_pretty(&inner.data)?;
+        let text = serde_json::to_string_pretty(data)?;
         let temporary = self.path.with_extension("tmp");
         fs::write(&temporary, text.as_bytes())?;
         #[cfg(unix)]
@@ -218,6 +233,33 @@ impl AvailabilityStore {
         }
         fs::rename(&temporary, &self.path)?;
         Ok(())
+    }
+
+    fn now_ms() -> u64 {
+        SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_millis() as u64)
+            .unwrap_or(0)
+    }
+
+    /// Persist immediately (real state transitions: begin/end/close_owner).
+    fn persist_now(&self, data: &AvailData) {
+        self.last_persist_ms.store(Self::now_ms(), Ordering::Relaxed);
+        let _ = self.persist(data);
+    }
+
+    /// Rebase-only persistence, throttled to REBASE_PERSIST_INTERVAL_MS: the
+    /// ticker calls tick() for every eligible worker every 15 s, and a
+    /// full-file write per call was ~170 MB / 15 s of write amplification.
+    /// An occasional racing double-persist is harmless.
+    fn persist_throttled(&self, data: &AvailData) {
+        let now_ms = Self::now_ms();
+        let last = self.last_persist_ms.load(Ordering::Relaxed);
+        if now_ms.saturating_sub(last) < REBASE_PERSIST_INTERVAL_MS {
+            return;
+        }
+        self.last_persist_ms.store(now_ms, Ordering::Relaxed);
+        let _ = self.persist(data);
     }
 
     /// Drop closed segments older than window + audit margin, then enforce
@@ -270,6 +312,13 @@ impl AvailabilityStore {
     /// re-registration never double-counts. `tps` sanitized: non-finite or
     /// negative => 0.0.
     pub fn begin(&self, owner: &str, name: &str, tps: f64, ts: f64) {
+        let data = self.apply_begin(owner, name, tps, ts);
+        self.persist_now(&data);
+    }
+
+    /// Shared mutation for begin/tick. Returns a post-mutation data snapshot
+    /// so the caller can persist OUTSIDE the lock.
+    fn apply_begin(&self, owner: &str, name: &str, tps: f64, ts: f64) -> AvailData {
         let tps = sanitize_tps(tps);
         let mut inner = self.lock();
         for seg in inner.data.segments.iter_mut() {
@@ -291,53 +340,67 @@ impl AvailabilityStore {
         }
         inner.dirty = true;
         Self::prune(&mut inner.data.segments, self.window_secs, self.max_segments);
-        let _ = self.save(&inner);
+        inner.data.clone()
     }
 
     /// Close the open segment for `(owner, name)` at `ts`. No-op if none
     /// open.
     pub fn end(&self, owner: &str, name: &str, ts: f64) {
-        let mut inner = self.lock();
-        let mut changed = false;
-        for seg in inner.data.segments.iter_mut() {
-            if seg.owner == owner && seg.name == name && seg.end.is_none() {
-                seg.end = Some(ts);
-                changed = true;
+        let snapshot = {
+            let mut inner = self.lock();
+            let mut changed = false;
+            for seg in inner.data.segments.iter_mut() {
+                if seg.owner == owner && seg.name == name && seg.end.is_none() {
+                    seg.end = Some(ts);
+                    changed = true;
+                }
             }
+            if !changed {
+                None
+            } else {
+                inner.dirty = true;
+                Self::prune(&mut inner.data.segments, self.window_secs, self.max_segments);
+                Some(inner.data.clone())
+            }
+        };
+        if let Some(data) = snapshot {
+            self.persist_now(&data);
         }
-        if !changed {
-            return;
-        }
-        inner.dirty = true;
-        Self::prune(&mut inner.data.segments, self.window_secs, self.max_segments);
-        let _ = self.save(&inner);
     }
 
     /// Verified throughput rebase: close the open segment at its OLD tps,
     /// open a new one at the new tps. If none is open, behaves like `begin`.
     /// Older segments keep the tps they were scored with (no retroactive
-    /// re-benchmarking).
+    /// re-benchmarking). Persistence is throttled — this fires for every
+    /// eligible worker every 15 s.
     pub fn tick(&self, owner: &str, name: &str, tps: f64, ts: f64) {
-        self.begin(owner, name, tps, ts);
+        let data = self.apply_begin(owner, name, tps, ts);
+        self.persist_throttled(&data);
     }
 
     /// Close ALL open segments for an owner at `ts` (owner fully offline or
     /// paused — capacity reserved for private use stops earning).
     pub fn close_owner(&self, owner: &str, ts: f64) {
-        let mut inner = self.lock();
-        let mut changed = false;
-        for seg in inner.data.segments.iter_mut() {
-            if seg.owner == owner && seg.end.is_none() {
-                seg.end = Some(ts);
-                changed = true;
+        let snapshot = {
+            let mut inner = self.lock();
+            let mut changed = false;
+            for seg in inner.data.segments.iter_mut() {
+                if seg.owner == owner && seg.end.is_none() {
+                    seg.end = Some(ts);
+                    changed = true;
+                }
             }
+            if !changed {
+                None
+            } else {
+                inner.dirty = true;
+                Self::prune(&mut inner.data.segments, self.window_secs, self.max_segments);
+                Some(inner.data.clone())
+            }
+        };
+        if let Some(data) = snapshot {
+            self.persist_now(&data);
         }
-        if !changed {
-            return;
-        }
-        inner.dirty = true;
-        Self::prune(&mut inner.data.segments, self.window_secs, self.max_segments);
-        let _ = self.save(&inner);
     }
 
     /// Score at the current instant: Σ tps × duration over the owner's

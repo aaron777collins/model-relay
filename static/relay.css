@@ -120,6 +120,9 @@ textarea{resize:vertical}
 .worker-toggle.paused{background:var(--peach);color:var(--rust);border-color:#e7c9bb}
 .worker-toggle.bad{background:#fde8e8;color:#b3261e;border-color:#f0b6b1}
 .worker-toggle.bad::before{animation:pulse 2s infinite}
+/* Status pill on another owner's machine: visible, not clickable */
+.worker-toggle.locked,.worker-toggle:disabled{cursor:default;opacity:.75}
+.worker-toggle.locked:hover{filter:none}
 @keyframes pulse{0%{opacity:1}50%{opacity:.35}100%{opacity:1}}
 
 /* Vision badges: tri-state, clickable to re-probe */

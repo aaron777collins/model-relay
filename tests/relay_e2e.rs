@@ -69,6 +69,13 @@ async fn owner_api_key(port: u16, name: &str, password: &str) -> String {
 }
 
 async fn start_server(tag: &str, owners: &[(&str, &str)]) -> Server {
+    start_server_with_admins(tag, owners, &[]).await
+}
+
+/// Same as `start_server`, but with RELAY_ADMIN_OWNERS set (admin-owner
+/// sessions: role "admin", full control, see owner_scoped_worker_pause).
+async fn start_server_with_admins(tag: &str, owners: &[(&str, &str)],
+                                  admin_owners: &[&str]) -> Server {
     let path = temp_path(tag);
     let registry = Arc::new(Registry::open(&path).unwrap());
     for (name, password) in owners {
@@ -111,7 +118,8 @@ async fn start_server(tag: &str, owners: &[(&str, &str)]) -> Server {
         releases,
         comms.clone(),
         Config { dashboard_password: "dashboard-password-123".to_string(), api_token: None,
-            admin_owners: vec![], public_url: "http://127.0.0.1".to_string() },
+            admin_owners: admin_owners.iter().map(|s| s.to_string()).collect(),
+            public_url: "http://127.0.0.1".to_string() },
         None,
     );
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -746,6 +754,12 @@ async fn suspension_backoff_ladder_and_reset() {
     assert_eq!(attached.failures.load(std::sync::atomic::Ordering::Relaxed), 0);
     assert_eq!(attached.suspended_until.load(std::sync::atomic::Ordering::Relaxed), 0);
     assert_eq!(attached.suspensions.load(std::sync::atomic::Ordering::Relaxed), 0);
+    // worker_owner: the registry lookup the dashboard uses to scope
+    // pause/unpause to a non-admin owner's OWN machines (Dec 23 2026).
+    assert_eq!(core.worker_owner(&attached.id).as_deref(), Some("alice"),
+        "worker_owner returns the registered owner");
+    assert_eq!(core.worker_owner("no-such-worker"), None,
+        "worker_owner is None for an unknown id");
     let _ = std::fs::remove_file(temp_path("backoff"));
 }
 
@@ -1566,6 +1580,156 @@ async fn owner_login_and_scoped_status() {
     let owners = master_status["owners"].as_array().cloned().unwrap_or_default();
     assert_eq!(owners.len(), 2, "master sees all owners");
     assert!(!master_status["ledger"].is_null(), "master sees the ledger");
+
+    let _ = std::fs::remove_file(&server.path);
+}
+
+#[tokio::test]
+async fn owner_scoped_worker_pause() {
+    // Dec 23 2026: non-admin owners can pause/unpause their OWN workers via
+    // the dashboard toggle. Other owners' machines are 403 (and untouched),
+    // unknown ids 404, no session 401 — and master sessions keep full
+    // control of every worker.
+    let server = start_server("owner-pause", &[
+        ("alice", "alice-password-1"),
+        ("bob", "bob-password-1"),
+    ]).await;
+    let base = format!("http://127.0.0.1:{}", server.port);
+    let client = reqwest::Client::new();
+
+    // One worker each for alice and bob, registered through the real WS
+    // handshake so the core has live registry entries.
+    let alice_key = owner_api_key(server.port, "alice", "alice-password-1").await;
+    let bob_key = owner_api_key(server.port, "bob", "bob-password-1").await;
+    let (a_tx, mut a_rx) = mpsc::channel::<()>(1);
+    let (b_tx, mut b_rx) = mpsc::channel::<()>(1);
+    tokio::spawn(fake_worker(
+        format!("ws://127.0.0.1:{}/worker", server.port),
+        alice_key.clone(), "alice".to_string(), "alice-gpu".to_string(),
+        vec!["pause-model".to_string()], HashMap::new(),
+        "alice reply".to_string(), a_tx));
+    tokio::spawn(fake_worker(
+        format!("ws://127.0.0.1:{}/worker", server.port),
+        bob_key.clone(), "bob".to_string(), "bob-gpu".to_string(),
+        vec!["pause-model".to_string()], HashMap::new(),
+        "bob reply".to_string(), b_tx));
+    a_rx.recv().await.unwrap();
+    b_rx.recv().await.unwrap();
+
+    let alice_cookie = owner_cookie(server.port, "alice", "alice-password-1").await;
+
+    // Worker ids from alice's scoped status: her machine in own_workers,
+    // bob's in other_workers.
+    let status: Value = client.get(format!("{base}/api/status"))
+        .header("Cookie", &alice_cookie).send().await.unwrap().json().await.unwrap();
+    let find = |list: &str, name: &str| -> String {
+        status[list].as_array().unwrap().iter()
+            .find(|w| w["name"] == name).expect("worker listed in scoped status")
+            ["id"].as_str().unwrap().to_string()
+    };
+    let alice_worker = find("own_workers", "alice-gpu");
+    let bob_worker = find("other_workers", "bob-gpu");
+
+    // Alice pauses her own worker.
+    let response = client.post(format!("{base}/api/workers/{alice_worker}/toggle"))
+        .header("Cookie", &alice_cookie).send().await.unwrap();
+    assert_eq!(response.status(), 200, "owner pauses her own worker");
+    let body: Value = response.json().await.unwrap();
+    assert_eq!(body["ok"], true);
+    assert_eq!(body["paused"], true, "first toggle pauses");
+
+    // The paused state is visible in her scoped status.
+    let status: Value = client.get(format!("{base}/api/status"))
+        .header("Cookie", &alice_cookie).send().await.unwrap().json().await.unwrap();
+    let row = status["own_workers"].as_array().unwrap().iter()
+        .find(|w| w["id"] == alice_worker.as_str()).unwrap();
+    assert_eq!(row["paused"], true, "paused state visible to the owner");
+
+    // Alice cannot pause bob's worker — 403, and the state must not flip
+    // (the toggle endpoint flips a boolean, so a leaky gate would take
+    // bob's machine offline, not just fail the request).
+    let response = client.post(format!("{base}/api/workers/{bob_worker}/toggle"))
+        .header("Cookie", &alice_cookie).send().await.unwrap();
+    assert_eq!(response.status(), 403, "cross-owner pause is forbidden");
+    let status: Value = client.get(format!("{base}/api/status"))
+        .header("Cookie", &alice_cookie).send().await.unwrap().json().await.unwrap();
+    let row = status["other_workers"].as_array().unwrap().iter()
+        .find(|w| w["id"] == bob_worker.as_str()).unwrap();
+    assert_eq!(row["paused"], false, "forbidden toggle must not change any state");
+
+    // No session => 401; unknown worker id => 404 (both roles).
+    let response = client.post(format!("{base}/api/workers/{alice_worker}/toggle"))
+        .send().await.unwrap();
+    assert_eq!(response.status(), 401, "unauthenticated toggle is rejected");
+    let response = client.post(format!("{base}/api/workers/no-such-worker/toggle"))
+        .header("Cookie", &alice_cookie).send().await.unwrap();
+    assert_eq!(response.status(), 404, "unknown worker id 404s for scoped owners");
+
+    // Alice un-pauses: second toggle flips back (and resets the ladder).
+    let response = client.post(format!("{base}/api/workers/{alice_worker}/toggle"))
+        .header("Cookie", &alice_cookie).send().await.unwrap();
+    assert_eq!(response.status(), 200);
+    let body: Value = response.json().await.unwrap();
+    assert_eq!(body["paused"], false, "second toggle un-pauses");
+
+    // Master session keeps full control of anyone's worker.
+    let master = dashboard_cookie(server.port).await;
+    let response = client.post(format!("{base}/api/workers/{bob_worker}/toggle"))
+        .header("Cookie", &master).send().await.unwrap();
+    assert_eq!(response.status(), 200, "master toggles any worker");
+    let body: Value = response.json().await.unwrap();
+    assert_eq!(body["paused"], true);
+    let response = client.post(format!("{base}/api/workers/{bob_worker}/toggle"))
+        .header("Cookie", &master).send().await.unwrap();
+    assert_eq!(response.status(), 200, "master restores bob's worker");
+    let body: Value = response.json().await.unwrap();
+    assert_eq!(body["paused"], false);
+
+    let _ = std::fs::remove_file(&server.path);
+}
+
+#[tokio::test]
+async fn admin_owner_controls_all_workers() {
+    // Dec 23 2026: owners listed in RELAY_ADMIN_OWNERS keep full pause
+    // control over every worker — same power as master sessions, only a
+    // scoped owner (role "user") is limited to her own machines.
+    let server = start_server_with_admins("admin-owner-pause",
+        &[("alice", "alice-password-1"), ("carol", "carol-password-1")],
+        &["carol"]).await;
+    let base = format!("http://127.0.0.1:{}", server.port);
+    let client = reqwest::Client::new();
+
+    let alice_key = owner_api_key(server.port, "alice", "alice-password-1").await;
+    let (a_tx, mut a_rx) = mpsc::channel::<()>(1);
+    tokio::spawn(fake_worker(
+        format!("ws://127.0.0.1:{}/worker", server.port),
+        alice_key.clone(), "alice".to_string(), "alice-gpu".to_string(),
+        vec!["pause-model".to_string()], HashMap::new(),
+        "alice reply".to_string(), a_tx));
+    a_rx.recv().await.unwrap();
+
+    // Carol is an admin owner: her session reports role "admin".
+    let carol_cookie = owner_cookie(server.port, "carol", "carol-password-1").await;
+    let me: Value = client.get(format!("{base}/api/me"))
+        .header("Cookie", &carol_cookie).send().await.unwrap().json().await.unwrap();
+    assert_eq!(me["role"], "admin", "RELAY_ADMIN_OWNERS member logs in as admin");
+
+    // She can pause and restore alice's worker.
+    let status: Value = client.get(format!("{base}/api/status"))
+        .header("Cookie", &carol_cookie).send().await.unwrap().json().await.unwrap();
+    let alice_worker = status["workers"].as_array().unwrap().iter()
+        .find(|w| w["name"] == "alice-gpu").expect("worker listed")
+        ["id"].as_str().unwrap().to_string();
+    let response = client.post(format!("{base}/api/workers/{alice_worker}/toggle"))
+        .header("Cookie", &carol_cookie).send().await.unwrap();
+    assert_eq!(response.status(), 200, "admin owner toggles any worker");
+    let body: Value = response.json().await.unwrap();
+    assert_eq!(body["paused"], true);
+    let response = client.post(format!("{base}/api/workers/{alice_worker}/toggle"))
+        .header("Cookie", &carol_cookie).send().await.unwrap();
+    assert_eq!(response.status(), 200);
+    let body: Value = response.json().await.unwrap();
+    assert_eq!(body["paused"], false);
 
     let _ = std::fs::remove_file(&server.path);
 }
@@ -2542,5 +2706,212 @@ async fn closing_a_worker_terminates_its_socket() {
     assert!(workers.iter().all(|w| w["name"] != "zombie-worker"),
         "worker is out of routing after close");
     w.abort();
+    let _ = std::fs::remove_file(&server.path);
+}
+
+/// Serializes the e2e tests that mutate process-wide env vars: cargo test
+/// runs this binary's tests in parallel on one process, and the affinity
+/// window is read from the environment at routing time.
+fn env_lock() -> std::sync::MutexGuard<'static, ()> {
+    static LOCK: std::sync::OnceLock<std::sync::Mutex<()>> = std::sync::OnceLock::new();
+    LOCK.get_or_init(|| std::sync::Mutex::new(()))
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+}
+
+/// Owner affinity (Feature 1) through the real HTTP path: after the machine
+/// owner's request uses her own worker, a GUEST request routes to a
+/// DIFFERENT worker even though the owner's worker still has a free slot
+/// and is the guest's warm choice. RELAY_OWNER_AFFINITY_SECS=4 shortens the
+/// window so the expiry can be exercised too.
+#[tokio::test]
+async fn owner_affinity_routes_guests_off_the_owner_warmed_worker() {
+    let _env = env_lock();
+    unsafe { std::env::set_var("RELAY_OWNER_AFFINITY_SECS", "4") };
+    let server = start_server("owner-affinity", &[
+        ("alice", "alice-password-1"),
+        ("bob", "bob-password-1"),
+        ("carol", "carol-password-1"),
+    ]).await;
+    // bob draws on network capacity (seeded credits, no own worker).
+    server.exchange.record_exchange("bob", "alice", 5_000.0, "seed-aff-bob");
+    let alice_key = owner_api_key(server.port, "alice", "alice-password-1").await;
+    let bob_key = owner_api_key(server.port, "bob", "bob-password-1").await;
+    let carol_key = owner_api_key(server.port, "carol", "carol-password-1").await;
+
+    // alice's 2-slot node answers "served by bumpable" and can hold jobs
+    // ("hold" content); carol's idle node is the other aff-model worker.
+    let (a_tx, mut a_rx) = mpsc::channel(1);
+    let (seen_tx, _seen_rx) = mpsc::unbounded_channel::<String>();
+    let alice_worker = tokio::spawn(bumpable_worker(
+        format!("ws://127.0.0.1:{}/worker", server.port), alice_key.clone(),
+        "alice".to_string(), "aff-alice-w".to_string(), 2, "aff-model".to_string(),
+        a_tx, seen_tx,
+    ));
+    a_rx.recv().await.unwrap();
+    let (c_tx, mut c_rx) = mpsc::channel(1);
+    let carol_worker = tokio::spawn(fake_worker(
+        format!("ws://127.0.0.1:{}/worker", server.port), carol_key.clone(),
+        "carol".to_string(), "aff-carol-w".to_string(),
+        vec!["aff-model".to_string()], HashMap::new(), "carol-machine".to_string(), c_tx,
+    ));
+    c_rx.recv().await.unwrap();
+
+    // Warm-up: bob's conversation lands on alice's node (name tie-break) and
+    // its reply record makes alice's node the warm choice for follow-ups.
+    let (status, body) = chat_status_with_content(server.port, &bob_key, "aff-model", "hi").await;
+    assert_eq!(status, 200);
+    assert_eq!(body["choices"][0]["message"]["content"], "served by bumpable");
+    let (status, body) = chat_status_with_content(server.port, &bob_key, "aff-model", "hi").await;
+    assert_eq!(status, 200);
+    assert_eq!(body["choices"][0]["message"]["content"], "served by bumpable",
+        "bob's conversation is warm on alice's node");
+
+    // The machine owner starts a job that stays in flight on her node: the
+    // affinity window opens (anchored at dispatch) while her second slot
+    // stays free. Wait for the job to land (busy=1) and the window to open
+    // (owner_last_request becomes non-null in the status JSON).
+    let port = server.port;
+    let alice_key_task = alice_key.clone();
+    let held = tokio::spawn(async move {
+        chat_status_with_content(port, &alice_key_task, "aff-model", "hold").await
+    });
+    let mut landed = false;
+    for _ in 0..40 {
+        let workers = server.core.status()["workers"].as_array().unwrap().clone();
+        let alice_w = workers.iter().find(|w| w["name"] == "aff-alice-w")
+            .expect("alice's worker listed");
+        if alice_w["busy"].as_u64() == Some(1) && alice_w["owner_last_request"].is_u64() {
+            landed = true;
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+    }
+    assert!(landed, "owner job lands on her node and opens the affinity window");
+
+    // bob (a guest on alice's node) is affinity-excluded: his request routes
+    // to carol's node even though alice's node has a free, warmer slot.
+    let (status, body) = chat_status_with_content(server.port, &bob_key, "aff-model", "hi").await;
+    assert_eq!(status, 200, "the guest is served elsewhere");
+    assert_eq!(body["choices"][0]["message"]["content"], "carol-machine",
+        "the owner-warmed worker is affinity-excluded for guests");
+
+    // Window expiry (RELAY_OWNER_AFFINITY_SECS=4): once it passes, bob's
+    // warm record pulls him back onto alice's node.
+    tokio::time::sleep(std::time::Duration::from_millis(4300)).await;
+    let (status, body) = chat_status_with_content(server.port, &bob_key, "aff-model", "hi").await;
+    assert_eq!(status, 200);
+    assert_eq!(body["choices"][0]["message"]["content"], "served by bumpable",
+        "after the affinity window expires the warm node is eligible again");
+
+    // alice's held job never completes; aborting the client abandons it.
+    held.abort();
+    alice_worker.abort();
+    carol_worker.abort();
+    unsafe { std::env::remove_var("RELAY_OWNER_AFFINITY_SECS") };
+    let _ = std::fs::remove_file(&server.path);
+}
+
+/// Preemption slot-hold (Feature 2) through the real HTTP path: an owner
+/// request preempts a borrowed job on the owner's worker and the freed slot
+/// goes to the owner, not to the guests parked waiting for it. Without the
+/// hold, the woken waiters steal the slot, the owner pre-empts their jobs
+/// in turn, and the freed capacity churns through the queue.
+#[tokio::test]
+async fn owner_preemption_gives_freed_slot_to_owner_not_waiters() {
+    let server = start_server("preempt-hold-e2e", &[
+        ("alice", "alice-password-1"),
+        ("bob", "bob-password-1"),
+        ("carol", "carol-password-1"),
+        ("dave", "dave-password-1"),
+        ("erin", "erin-password-1"),
+    ]).await;
+    let alice_key = owner_api_key(server.port, "alice", "alice-password-1").await;
+    let bob_key = owner_api_key(server.port, "bob", "bob-password-1").await;
+    let carol_key = owner_api_key(server.port, "carol", "carol-password-1").await;
+    let dave_key = owner_api_key(server.port, "dave", "dave-password-1").await;
+    let erin_key = owner_api_key(server.port, "erin", "erin-password-1").await;
+
+    // bob's single-slot node is the contested machine.
+    let (b_tx, mut b_rx) = mpsc::channel(1);
+    let (seen_tx, mut seen_rx) = mpsc::unbounded_channel::<String>();
+    let bob_worker = tokio::spawn(bumpable_worker(
+        format!("ws://127.0.0.1:{}/worker", server.port), bob_key.clone(),
+        "bob".to_string(), "ph-bob-w".to_string(), 1, "ph-model".to_string(),
+        b_tx, seen_tx,
+    ));
+    b_rx.recv().await.unwrap();
+    // alice and the three guests each own a node on ANOTHER model: that
+    // exempts them from the contribution gate without adding ph-model
+    // capacity (same pattern as the bump e2e). The guests hold no credits,
+    // so nothing but the owner's recall can preempt.
+    let mut gate_exempt = Vec::new();
+    for (key, owner, name) in [
+        (alice_key.clone(), "alice".to_string(), "ph-alice-other".to_string()),
+        (carol_key.clone(), "carol".to_string(), "ph-carol-other".to_string()),
+        (dave_key.clone(), "dave".to_string(), "ph-dave-other".to_string()),
+        (erin_key.clone(), "erin".to_string(), "ph-erin-other".to_string()),
+    ] {
+        let (tx, mut rx) = mpsc::channel(1);
+        gate_exempt.push(tokio::spawn(fake_worker(
+            format!("ws://127.0.0.1:{}/worker", server.port), key,
+            owner, name, vec!["other-model".to_string()], HashMap::new(),
+            "ok".to_string(), tx,
+        )));
+        rx.recv().await.unwrap();
+    }
+
+    // alice's borrowed job holds bob's only slot.
+    let port = server.port;
+    let alice_key_task = alice_key.clone();
+    let held = tokio::spawn(async move {
+        chat_status_with_content(port, &alice_key_task, "ph-model", "hold").await
+    });
+    let job = tokio::time::timeout(std::time::Duration::from_secs(2), seen_rx.recv()).await
+        .expect("borrowed job reaches bob's node").expect("job id");
+    assert!(!job.is_empty());
+    // Three guests park, waiting for a ph-model slot.
+    let mut guests = Vec::new();
+    for key in [carol_key, dave_key, erin_key] {
+        let port = server.port;
+        guests.push(tokio::spawn(async move {
+            chat_status_with_content(port, &key, "ph-model", "hi").await
+        }));
+    }
+    tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+    // bob (the machine owner) recalls his machine.
+    let (status, body) = chat_status_with_content(server.port, &bob_key, "ph-model", "hi").await;
+    assert_eq!(status, 200, "the owner's request is served after the recall");
+    assert_eq!(body["choices"][0]["message"]["content"], "served by bumpable");
+
+    // The preempted caller gets the retryable 503 preempted.
+    let (alice_status, alice_body) = tokio::time::timeout(
+        std::time::Duration::from_secs(5), held,
+    ).await.expect("preempted request returns").expect("join");
+    assert_eq!(alice_status, 503);
+    assert_eq!(alice_body["error"]["code"], "preempted");
+
+    // The freed slot went to the owner, not the parked guests: none of them
+    // completed within a second of bob being served.
+    for guest in &mut guests {
+        match tokio::time::timeout(std::time::Duration::from_secs(1), guest).await {
+            Err(_) => {} // still pending — the guest did not steal the slot
+            Ok(done) => {
+                let (status, body) = done.expect("guest join");
+                panic!("a parked guest stole the freed slot: status {status}, body {body}");
+            }
+        }
+    }
+    for guest in guests {
+        guest.abort();
+    }
+    // Exactly one preemption (alice's job) — no chain through the guests.
+    assert_eq!(server.core.status()["counts"]["preempts"].as_u64(), Some(1),
+        "the recall preempted exactly one job");
+
+    bob_worker.abort();
+    for worker in gate_exempt {
+        worker.abort();
+    }
     let _ = std::fs::remove_file(&server.path);
 }

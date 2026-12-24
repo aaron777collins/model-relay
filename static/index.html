@@ -17,6 +17,7 @@
       <nav aria-label="Landing">
         <a href="#how">Get started</a>
         <a href="#api">API</a>
+        <a href="/docs/AGENT-ONBOARDING.md">For AI agents</a>
         <button id="landing-login" class="primary" type="button">Log in</button>
       </nav>
     </header>
@@ -26,7 +27,7 @@
         <p class="hero-sub">OpenMyToken is an open network for sharing AI compute. Machines join the pool with their own model backends, and every request you send is matched to a machine that can serve it. Swap your tokens: <strong>trade out</strong> to run multiple agents at once, <strong>trade up</strong> to swap your slow tokens for faster but fewer, or <strong>trade down</strong> to swap your fast tokens for more tokens at a slower speed. Or just use them at the same speed you contributed.</p>
         <div class="hero-actions">
           <button id="hero-login" class="primary big" type="button">Log in to the dashboard</button>
-          <a class="secondary big" href="/docs/HOW-TO-ADD-A-WORKER.md">Share a machine</a>
+          <a class="secondary big" href="/download">Share a machine</a>
         </div>
       </section>
       <section id="video" class="landing-panel">
@@ -58,7 +59,9 @@
           </ul>
           <p>These work on <code>/v1/chat/completions</code> and <code>/v1/models</code>. The same prefixes are also available as an <code>x-relay-preference</code> header if you prefer not to change the base URL.</p>
           <p class="landing-docs">
-            <a href="/docs/HOW-TO-ADD-A-WORKER.md">Add a worker</a> ·
+            <a href="/download">Share a machine</a> ·
+            <a href="/docs/HOW-TO-ADD-A-WORKER.md">Worker guide</a> ·
+            <a href="/docs/AGENT-ONBOARDING.md">For AI agents</a> ·
             <a href="/docs/HOW-TO-SETUP-A-SERVER.md">Set up a server</a> ·
             <a href="/docs/STRATA-NODE-SETUP-GUIDE.md">Set up a Strata node</a> ·
             <a href="/docs/HOW-TOKENS-ARE-EARNED-AND-EXCHANGED.md">How tokens are earned &amp; exchanged</a> ·
@@ -105,7 +108,8 @@
       </form>
       <p class="signin-docs">
         <a href="https://github.com/Dougie777/model-relay" target="_blank" rel="noopener">Source &amp; docs on GitHub (fork)</a> ·
-        <a href="/docs/HOW-TO-ADD-A-WORKER.md">Add a worker</a> ·
+        <a href="/download">Share a machine</a> ·
+        <a href="/docs/HOW-TO-ADD-A-WORKER.md">Worker guide</a> ·
         <a href="/docs/HOW-TO-SETUP-A-SERVER.md">Set up a server</a> ·
         <a href="/docs/STRATA-NODE-SETUP-GUIDE.md">Set up a Strata node</a> ·
         <a href="/docs/HOW-TOKENS-ARE-EARNED-AND-EXCHANGED.md">How tokens are earned &amp; exchanged</a>
@@ -128,6 +132,7 @@
         <a href="#contribution" id="nav-contribution" hidden>Exchange</a>
         <a href="#playground">Playground</a>
         <a href="#activity">Activity</a>
+        <a href="/download" target="_blank" rel="noopener">Share a machine</a>
         <a href="/README.md" target="_blank" rel="noopener">Docs (GitHub)</a>
       </nav>
       <button id="logout" class="ghost" type="button">Sign out</button>
@@ -271,7 +276,7 @@
       <section id="workers" class="panel">
         <header class="section-header"><h2>Connected workers</h2><span>Measured tok/s from recent queries</span><button id="rediscover-vision" type="button" class="secondary" title="Re-probe every worker backend for vision support">Rediscover vision</button></header>
         <div class="table-wrap"><table>
-          <thead><tr><th>Worker</th><th>Owner</th><th>Models</th><th>Busy / slots</th><th>Last request</th><th title="Prompt tokens ÷ time-to-first-token, last 10 chat jobs">Prefill tok/s</th><th title="Completion tokens ÷ generation time (prompt processing excluded) — the machine's raw decode speed">Raw tok/s</th><th class="effective" title="Full-cost speed clamped to [10 tok/s, 3× the 30-day bar] — the speed credits are paid on">Effective tok/s</th><th title="Cumulative failed attempts routed to this backend (hung/stalled/disconnected jobs)">Failed</th><th>Status</th></tr></thead>
+          <thead><tr><th>Worker</th><th>Owner</th><th>Models</th><th>Busy / slots</th><th>Last request</th><th>Find worker</th><th>Find cache</th><th title="Prompt tokens ÷ time-to-first-token, last 10 chat jobs">Prefill tok/s</th><th title="Completion tokens ÷ generation time (prompt processing excluded) — the machine's raw decode speed">Raw tok/s</th><th class="effective" title="Full-cost speed clamped to [10 tok/s, 3× the 30-day bar] — the speed credits are paid on">Effective tok/s</th><th title="Cumulative failed attempts routed to this backend (hung/stalled/disconnected jobs)">Failed</th><th>Status</th><th id="worker-stats-head" title="Reset a worker's accumulated measured stats (admin only)">Stats</th></tr></thead>
           <tbody id="worker-rows"></tbody>
         </table></div>
       </section>
@@ -311,7 +316,7 @@
           <tbody id="key-rows"></tbody>
         </table></div>
         <form id="key-form" class="owner-form">
-          <select id="key-owner" aria-label="Key owner" required></select>
+          <select id="key-owner" aria-label="Key owner"></select>
           <input id="key-label" placeholder="label (optional)" autocomplete="off" maxlength="64">
           <button class="primary" type="submit">Create key</button>
         </form>
@@ -407,7 +412,7 @@
       <section id="activity" class="panel">
         <header class="section-header"><h2>Recent requests</h2><span>Since relay startup</span></header>
         <div class="table-wrap"><table>
-          <thead><tr><th>Time</th><th>Model</th><th>Speed</th><th>Caller</th><th>Client</th><th>Worker</th><th>Status</th><th>Duration</th></tr></thead>
+          <thead><tr><th>Time</th><th>Model</th><th>Speed</th><th>Caller</th><th>Client</th><th>Worker</th><th>Status</th><th>Duration</th><th>Find worker</th><th>Find cache</th></tr></thead>
           <tbody id="activity-rows"></tbody>
         </table></div>
       </section>

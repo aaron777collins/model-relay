@@ -1002,12 +1002,38 @@ pub async fn revoke_key(State(state): State<AppState>, headers: HeaderMap,
 }
 pub async fn toggle_worker_pause(State(state): State<AppState>, headers: HeaderMap,
                                   Path(worker_id): Path<String>) -> Response {
-    if let Err(response) = admin_only(&state, &headers) {
-        return response;
+    // Owner-scoped pause (Dec 23 2026): non-admin owners may pause/unpause
+    // their OWN workers — pausing your machine before reconfiguring its
+    // backend is a node-owner operation, not an admin one. Master sessions
+    // and RELAY_ADMIN_OWNERS keep full control of every worker.
+    match session(&state, &headers) {
+        Some(Session::Master) | Some(Session::Owner(_, true)) => {}
+        Some(Session::Owner(owner, false)) => {
+            match state.core.worker_owner(&worker_id) {
+                Some(worker_owner) if worker_owner == owner.name => {}
+                Some(_) => return error_response(RelayError::new(403, "forbidden",
+                    "You can only pause or unpause your own workers.")),
+                None => return error_response(
+                    RelayError::new(404, "not_found", "No such worker.")),
+            }
+        }
+        None => return unauthorized("Sign in to manage workers."),
     }
     match state.core.toggle_pause(&worker_id) {
         Some(paused) => (StatusCode::OK, Json(json!({"ok": true, "paused": paused}))).into_response(),
         None => error_response(RelayError::new(404, "not_found", "No such worker.")),
+    }
+}
+
+pub async fn reset_worker_stats(State(state): State<AppState>, headers: HeaderMap,
+                                Path(worker_id): Path<String>) -> Response {
+    if let Err(response) = admin_only(&state, &headers) {
+        return response;
+    }
+    if state.core.reset_worker_stats(&worker_id) {
+        (StatusCode::OK, Json(json!({"ok": true}))).into_response()
+    } else {
+        error_response(RelayError::new(404, "not_found", "No such worker."))
     }
 }
 

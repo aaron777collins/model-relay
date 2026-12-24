@@ -21,6 +21,7 @@
     .msg.assistant{align-self:flex-start;background:var(--surface);border:1px solid var(--line);border-bottom-left-radius:4px}
     .msg.error{align-self:flex-start;background:var(--peach);color:var(--rust);border:1px solid #e7c9bb}
     .msg .meta{display:block;margin-top:6px;font-size:11px;opacity:.75}
+    .msg .meta.speed-meta{margin-top:2px;font-variant-numeric:tabular-nums}
     .chat-form{display:flex;gap:9px;padding:12px 16px;border-top:1px solid var(--line);background:var(--surface)}
     .chat-form textarea{flex:1;min-height:44px;max-height:140px;resize:vertical}
     .chat-form button{align-self:flex-end}
@@ -95,6 +96,62 @@
     function fmtTokens(n) {
       n = Number(n || 0);
       return n >= 1000 ? `${(n / 1000).toFixed(1)}k` : String(n);
+    }
+
+    // Speed formatting for relay_stats: one decimal below 1000, k above.
+    function fmtRate(value) {
+      if (!Number.isFinite(value) || value <= 0) return null;
+      if (value >= 1000) {
+        const k = value / 1000;
+        return `${k % 1 === 0 ? k.toFixed(0) : k.toFixed(1)}k`;
+      }
+      return value.toFixed(1);
+    }
+
+    // Per-response meta line from the optional `relay_stats` SSE event.
+    // Older relays never send it: return null and render nothing.
+    function speedStatsLine(stats) {
+      if (!stats || typeof stats !== 'object') return null;
+      const num = value => (typeof value === 'number' && Number.isFinite(value) ? value : null);
+      const tokens = num(stats.tokens);
+      const promptTokens = num(stats.prompt_tokens);
+      const cachedTokens = num(stats.cached_tokens);
+      const seconds = num(stats.seconds);
+      const ttft = num(stats.ttft_secs);
+      const genSecs = ttft != null && ttft > 0 && seconds != null && seconds > ttft
+        ? seconds - ttft
+        : seconds;
+      const segments = [];
+      if (tokens > 0 && genSecs > 0) {
+        const rate = fmtRate(tokens / genSecs);
+        if (rate) segments.push(`⚡ ${rate} tok/s`);
+      }
+      if (promptTokens > 0 && ttft > 0) {
+        const rate = fmtRate(promptTokens / ttft);
+        if (rate) segments.push(`prefill ${rate} tok/s`);
+      }
+      if (cachedTokens > 0 && ttft > 0) {
+        const rate = fmtRate(cachedTokens / ttft);
+        if (rate) segments.push(`cache ${rate} tok/s`);
+      }
+      if (tokens > 0 && seconds > 0) {
+        const rate = fmtRate(tokens / seconds);
+        if (rate) segments.push(`${rate} tok/s e2e`);
+      }
+      if (!segments.length) return null;
+      const raw = [];
+      if (tokens != null) raw.push(`tokens ${tokens}`);
+      if (promptTokens != null) raw.push(`prompt ${promptTokens}`);
+      if (cachedTokens != null) raw.push(`cached ${cachedTokens}`);
+      if (seconds != null) raw.push(`total ${seconds} s`);
+      if (ttft != null) raw.push(`TTFT ${ttft} s`);
+      const line = document.createElement('span');
+      line.className = 'meta speed-meta';
+      line.textContent = segments.join(' · ');
+      line.title = (raw.length ? raw.join(' · ') + '\n' : '')
+        + 'tokens incl. reasoning; prefill = prompt tok/s over time-to-first-token; '
+        + 'cache = cached-prefix tok/s; e2e = completion tok/s over total seconds';
+      return line;
     }
 
     // Live cache stats for the pinned worker, straight from /api/status.
@@ -172,9 +229,13 @@
       byId('stop').hidden = false;
       const headers = { 'Content-Type': 'application/json' };
       if (pinned) headers['X-Relay-Worker'] = workerId;
+      // Ask the relay for a final `relay_stats` SSE event; older relays
+      // ignore the header and simply stream no stats.
+      headers['x-relay-stats'] = '1';
       const started = performance.now();
       let reply = '';
       let usage = null;
+      let relayStats = null;
       try {
         const response = await fetch('/v1/chat/completions', {
           method: 'POST', signal: generation.signal, headers,
@@ -208,6 +269,7 @@
             let event;
             try { event = JSON.parse(payload); } catch { continue; }
             if (event.usage) usage = event.usage;
+            if (event.relay_stats) relayStats = event.relay_stats;
             const delta = event.choices?.[0]?.delta?.content;
             if (delta) {
               reply += delta;
@@ -227,6 +289,8 @@
           + (promptTokens ? ` · ${promptTokens} prompt tok` : '')
           + (cached ? ` · ${cached} cached` : '');
         bubble.append(meta);
+        const speedMeta = speedStatsLine(relayStats);
+        if (speedMeta) bubble.append(speedMeta);
       } catch (error) {
         bubble.remove();
         addMessage('error', error.name === 'AbortError' ? 'Stopped.' : error.message);

@@ -28,7 +28,8 @@ pub use dashboard::{dashboard_status, dashboard_logout, create_owner, delete_own
                     reset_owner_password, dashboard_login, dashboard_owner_login,
                     signup_owner, dashboard_me, create_key, revoke_key,
                     verify_email, resend_verification, forgot_password, reset_password,
-                    toggle_worker_pause, set_cooldown, rediscover_vision, reprobe_worker_vision,
+                    toggle_worker_pause, reset_worker_stats, set_cooldown,
+                    rediscover_vision, reprobe_worker_vision,
                     signup_agent, verify_email_code, get_agent_key, comms_log};
 pub use release::{worker_release_manifest, release_binary};
 pub use worker::worker_upgrade;
@@ -198,6 +199,9 @@ pub fn build_router(state: AppState) -> Router {
         .route("/api/worker-release", get(worker_release_manifest))
         .route("/releases/{name}", get(release_binary))
         .route("/", get(index_page))
+        .route("/download", get(downloads_page))
+        .route("/download.html", get(downloads_page))
+        .route("/llms.txt", get(llms_txt))
         .route("/static/relay.css", get(relay_css))
         .route("/static/relay.js", get(relay_js))
         .route("/static/img/swap-your-tokens.webp", get(swap_your_tokens_img))
@@ -211,6 +215,7 @@ pub fn build_router(state: AppState) -> Router {
         .route("/docs/STRATA-NODE-SETUP-GUIDE.md", get(strata_guide_doc))
         .route("/docs/AGENT-ONBOARDING.md", get(agent_onboarding_doc))
         .route("/docs/HOW-TOKENS-ARE-EARNED-AND-EXCHANGED.md", get(tokens_guide_doc))
+        .route("/docs/ADVANCED.md", get(advanced_doc))
         .route("/chat.html", get(chat_window))
         .route("/v1/chat/completions", post(chat_completions))
         .route("/fast/v1/chat/completions", post(chat_completions))
@@ -241,6 +246,7 @@ pub fn build_router(state: AppState) -> Router {
         .route("/api/agent-key", post(get_agent_key))
         .route("/api/keys/{key_id}", delete(revoke_key))
         .route("/api/workers/{worker_id}/toggle", post(toggle_worker_pause))
+        .route("/api/workers/{worker_id}/reset-stats", post(reset_worker_stats))
         .route("/api/settings/cooldown", post(set_cooldown))
         .route("/api/workers/vision/rediscover", post(rediscover_vision))
         .route("/api/workers/{worker_id}/vision", post(reprobe_worker_vision))
@@ -248,6 +254,7 @@ pub fn build_router(state: AppState) -> Router {
 }
 
 const INDEX_HTML: &str = include_str!("../static/index.html");
+const DOWNLOADS_HTML: &str = include_str!("../static/downloads.html");
 const CHAT_HTML: &str = include_str!("../static/chat.html");
 const RESET_HTML: &str = include_str!("../static/reset.html");
 const RELAY_CSS: &str = include_str!("../static/relay.css");
@@ -265,6 +272,53 @@ fn asset(body: &'static str, content_type: &'static str) -> Response {
 
 async fn index_page() -> Response {
     asset(INDEX_HTML, "text/html; charset=utf-8")
+}
+
+/// Public "Share your machine" page: human-readable download buttons for the
+/// worker binaries already published in the releases directory (rendered
+/// client-side from /api/worker-release), plus a one-command quickstart.
+async fn downloads_page() -> Response {
+    asset(DOWNLOADS_HTML, "text/html; charset=utf-8")
+}
+
+/// llms.txt — the convention AI agents fetch first to discover a site's
+/// machine-readable entry points. Kept in sync with the docs routes above.
+const LLMS_TXT: &str = "\
+# OpenMyToken
+
+> OpenMyToken is an open network for sharing AI compute. Machines join the \
+pool with their own local model backends (Ollama, LM Studio, vLLM, \
+llama-swap, ...); every request is routed to a machine that can serve it. \
+Contributing machines earn tokens that can be spent back on the network. \
+The API is OpenAI-compatible at https://openmytoken.com/v1 with a Bearer \
+API key (relay-...) minted from the dashboard.
+
+Docs:
+- https://openmytoken.com/download — human-friendly worker download page \
+(one click per platform: Windows, Linux, macOS)
+- https://openmytoken.com/docs/AGENT-ONBOARDING.md — guide for AI agents: \
+sign up the user, verify email, mint an API key, register their machine
+- https://openmytoken.com/docs/HOW-TO-ADD-A-WORKER.md — full worker setup: \
+download relay-worker, run one command, flags, install as a service
+- https://openmytoken.com/docs/HOW-TO-SETUP-A-SERVER.md — run your own \
+relayd hub (self-host the whole network)
+- https://openmytoken.com/docs/STRATA-NODE-SETUP-GUIDE.md — GPU node tuning \
+for Qwen4-35B-A3B-class models
+- https://openmytoken.com/docs/HOW-TOKENS-ARE-EARNED-AND-EXCHANGED.md — the \
+credit model in plain terms
+- https://openmytoken.com/docs/ADVANCED.md — endpoint table, worker \
+self-update/release publishing, security notes, contribution internals
+- https://openmytoken.com/README.md — project README (overview, features, \
+development)
+
+API:
+- https://openmytoken.com/api/worker-release — release manifest (JSON): \
+per-platform worker versions, SHA-256 checksums, download URLs
+- https://openmytoken.com/healthz — liveness probe
+";
+
+async fn llms_txt() -> Response {
+    asset(LLMS_TXT, "text/plain; charset=utf-8")
 }
 
 /// The password-reset page: opened from the reset link in the email
@@ -322,6 +376,7 @@ const SERVER_GUIDE_MD: &str = include_str!("../docs/HOW-TO-SETUP-A-SERVER.md");
 const STRATA_GUIDE_MD: &str = include_str!("../docs/STRATA-NODE-SETUP-GUIDE.md");
 const AGENT_ONBOARDING_MD: &str = include_str!("../docs/AGENT-ONBOARDING.md");
 const TOKENS_GUIDE_MD: &str = include_str!("../docs/HOW-TOKENS-ARE-EARNED-AND-EXCHANGED.md");
+const ADVANCED_MD: &str = include_str!("../docs/ADVANCED.md");
 
 async fn readme_doc() -> Response {
     asset(README_MD, "text/markdown; charset=utf-8")
@@ -345,4 +400,8 @@ async fn agent_onboarding_doc() -> Response {
 
 async fn tokens_guide_doc() -> Response {
     asset(TOKENS_GUIDE_MD, "text/markdown; charset=utf-8")
+}
+
+async fn advanced_doc() -> Response {
+    asset(ADVANCED_MD, "text/markdown; charset=utf-8")
 }
