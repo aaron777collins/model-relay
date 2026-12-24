@@ -46,6 +46,10 @@ pub const LEASE_REAP: Duration = Duration::from_secs(315);
 /// backend that never stops generating must not hold a slot forever.
 pub const LEASE_MAX: Duration = Duration::from_secs(3600);
 pub const BENCHMARK: Duration = Duration::from_secs(90);
+/// How many of a worker's models the registration benchmark tries.
+pub const BENCHMARK_MODELS: usize = 3;
+/// A benchmark job in flight: its lease and the channel its answer comes on.
+type BenchmarkJob = (Arc<Lease>, mpsc::Receiver<Downstream>);
 /// Vision probes are tiny; a backend that cannot take them answers fast.
 pub const PROBE: Duration = Duration::from_secs(60);
 /// How often models with no vision answer yet are probed again.
@@ -3743,11 +3747,36 @@ impl RelayCore {
         }
     }
 
+    /// Measure a worker that just registered, on its first model. A model
+    /// that refuses the chat request (a 4xx, as an embedding model gives)
+    /// says nothing about the machine's speed, so the next model is tried,
+    /// up to BENCHMARK_MODELS of them. The first job is sent before this
+    /// returns; the rest run in the background.
     pub async fn start_benchmark(self: &Arc<Self>, worker: &Arc<WorkerState>) {
+        let models: Vec<String> = worker.models.iter().take(BENCHMARK_MODELS).cloned().collect();
+        let mut models = models.into_iter();
+        let Some(model) = models.next() else { return };
+        let Some(mut attempt) = self.send_benchmark(worker, model).await else { return };
+        let core = self.clone();
+        let worker = worker.clone();
+        tokio::spawn(async move {
+            while core.benchmark_refused(attempt).await {
+                let Some(model) = models.next() else { break };
+                match core.send_benchmark(&worker, model).await {
+                    Some(next) => attempt = next,
+                    None => break,
+                }
+            }
+        });
+    }
+
+    /// Send one benchmark job for `model`, pinned to `worker`. None when the
+    /// worker is suspended, gone, or stays busy for the short wait.
+    async fn send_benchmark(self: &Arc<Self>, worker: &Arc<WorkerState>, model: String)
+        -> Option<BenchmarkJob> {
         if Self::suspended_now(worker) {
-            return; // suspended: no synthetic benchmark traffic either
+            return None; // suspended: no synthetic benchmark traffic either
         }
-        let Some(model) = worker.models.first().cloned() else { return };
         let body = serde_json::json!({
             "model": model,
             "messages": [{"role": "user", "content": "Reply with exactly one word: ok."}],
@@ -3758,34 +3787,39 @@ impl RelayCore {
         // Pinned: the benchmark measures this worker, never whichever peer
         // serving the same model happens to rank first. If it stays busy
         // for the short wait, the benchmark is skipped.
-        let (session, mut rx) = Session::with_pin(
+        let (session, rx) = Session::with_pin(
             Some(worker.id.clone()), None, None, 0, SPEED_FASTEST.to_string(), None, false,
             model, body, JobKind::Benchmark, false);
-        let lease = match self.reserve(session, false, Duration::from_secs(2), None).await {
-            Ok(lease) => lease,
-            Err(_) => return,
-        };
+        let lease = self.reserve(session, false, Duration::from_secs(2), None).await.ok()?;
         let command = {
             let core = self.lock();
             core.workers.get(&lease.worker).map(|worker| worker.cmd.clone())
         };
         let Some(command) = command else {
             self.abandon(&lease);
-            return;
+            return None;
         };
         let body = lease.session.body.clone();
         let _ = command.send(ServerFrame::Job { id: lease.id.clone(), body });
-        let core = self.clone();
-        tokio::spawn(async move {
-            let deadline = tokio::time::Instant::now() + BENCHMARK;
-            loop {
-                match tokio::time::timeout_at(deadline, rx.recv()).await {
-                    Ok(Some(Downstream::End)) | Ok(Some(Downstream::Failed(_))) | Err(_) | Ok(None) => break,
-                    Ok(Some(_)) => {}
-                }
+        Some((lease, rx))
+    }
+
+    /// Wait for a benchmark job to end, then free its lease. True when the
+    /// model refused the request with a 4xx, so another model may be tried;
+    /// a worker fault, a timeout or a success ends the benchmark.
+    async fn benchmark_refused(self: &Arc<Self>, (lease, mut rx): BenchmarkJob) -> bool {
+        let deadline = tokio::time::Instant::now() + BENCHMARK;
+        let mut status = 0;
+        let refused = loop {
+            match tokio::time::timeout_at(deadline, rx.recv()).await {
+                Ok(Some(Downstream::Headers { status: answered, .. })) => status = answered,
+                Ok(Some(Downstream::End)) => break (400..500).contains(&status),
+                Ok(Some(Downstream::Failed(_))) | Err(_) | Ok(None) => break false,
+                Ok(Some(_)) => {}
             }
-            core.abandon(&lease);
-        });
+        };
+        self.abandon(&lease);
+        refused
     }
 
     /// True while a worker is suspended (bad): synthetic traffic (vision
@@ -7591,11 +7625,32 @@ mod benchmark_tests {
     /// so a test can see which Job frames the hub sends it.
     fn worker_with_rx(core: &Arc<RelayCore>, name: &str)
         -> (Arc<WorkerState>, mpsc::UnboundedReceiver<ServerFrame>) {
+        worker_serving(core, name, &["m"])
+    }
+
+    /// Attach a one-slot worker serving `models`, in that order.
+    fn worker_serving(core: &Arc<RelayCore>, name: &str, models: &[&str])
+        -> (Arc<WorkerState>, mpsc::UnboundedReceiver<ServerFrame>) {
         let (tx, rx) = mpsc::unbounded_channel();
         let worker = core.attach(WorkerState::new(
             name.to_string(), "alice".to_string(), 1,
-            vec!["m".to_string()], HashMap::new(), HashMap::new(), tx)).unwrap();
+            models.iter().map(|model| model.to_string()).collect(),
+            HashMap::new(), HashMap::new(), tx)).unwrap();
         (worker, rx)
+    }
+
+    /// The id and model of the next Job frame the hub sends, if one comes.
+    async fn next_job(rx: &mut mpsc::UnboundedReceiver<ServerFrame>) -> Option<(String, String)> {
+        loop {
+            match tokio::time::timeout(Duration::from_secs(1), rx.recv()).await {
+                Ok(Some(ServerFrame::Job { id, body })) => {
+                    let model = body["model"].as_str().unwrap_or_default().to_string();
+                    return Some((id, model));
+                }
+                Ok(Some(_)) => {}
+                _ => return None,
+            }
+        }
     }
 
     /// The id of the one Job frame waiting on `rx`, if there is one.
@@ -7647,6 +7702,50 @@ mod benchmark_tests {
         assert_eq!(job_id(&mut a_cmd), None, "a-first was not benchmarked");
         assert_eq!(job_id(&mut b_cmd), None, "busy b-second was not sent a job");
         assert_eq!(core.lock().jobs.len(), 1, "no benchmark lease is left behind");
+    }
+
+    /// W8: the benchmark went to the first advertised model only. When
+    /// that model refuses a chat request (an embedding model an old worker
+    /// still advertises), the machine's speed was never measured. The next
+    /// model is tried instead.
+    #[tokio::test]
+    async fn a_model_that_refuses_the_benchmark_hands_it_to_the_next_one() {
+        use base64::{engine::general_purpose::STANDARD, Engine as _};
+        let core = fixture("bench-next-model");
+        let (worker, mut cmd) = worker_serving(&core, "w", &["all-minilm", "qwen3"]);
+        core.start_benchmark(&worker).await;
+        let (id, model) = next_job(&mut cmd).await.expect("the first model is benchmarked");
+        assert_eq!(model, "all-minilm");
+        core.route(&worker.id, WorkerFrame::Headers {
+            id: id.clone(), status: 400, content_type: "application/json".to_string() }).await;
+        core.route(&worker.id, WorkerFrame::Chunk { id: id.clone(),
+            data: STANDARD.encode(r#"{"error":"\"all-minilm\" does not support chat"}"#) }).await;
+        core.route(&worker.id, WorkerFrame::End { id }).await;
+
+        let (id, model) = next_job(&mut cmd).await.expect("the next model is benchmarked");
+        assert_eq!(model, "qwen3");
+        core.route(&worker.id, WorkerFrame::Headers {
+            id: id.clone(), status: 200, content_type: "text/event-stream".to_string() }).await;
+        core.route(&worker.id, WorkerFrame::Stats {
+            id: id.clone(), tokens: 40, seconds: 1.0,
+            prompt_tokens: None, cached_tokens: None, ttft_secs: None }).await;
+        core.route(&worker.id, WorkerFrame::End { id }).await;
+        assert!(worker.benchmark_tok_s() > 0.0, "the speed is measured on qwen3");
+        assert!(next_job(&mut cmd).await.is_none(), "one good benchmark is enough");
+    }
+
+    /// A worker fault (out of memory) is not the model's fault: the
+    /// benchmark stops rather than strike the machine once per model.
+    #[tokio::test]
+    async fn a_worker_fault_ends_the_benchmark() {
+        let core = fixture("bench-fault");
+        let (worker, mut cmd) = worker_serving(&core, "w", &["a", "b", "c"]);
+        core.start_benchmark(&worker).await;
+        let (id, _) = next_job(&mut cmd).await.expect("benchmarked");
+        core.route(&worker.id, WorkerFrame::Error {
+            id, reason: Some("backend_oom".to_string()) }).await;
+        assert!(next_job(&mut cmd).await.is_none(), "no other model is tried");
+        assert!(core.lock().jobs.is_empty(), "no benchmark lease is left behind");
     }
 }
 
