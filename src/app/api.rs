@@ -317,9 +317,23 @@ pub async fn chat_completions(State(state): State<AppState>, request: Request) -
     };
     // Oversized inline images are downscaled (JPEG, long side capped) before
     // routing so the prompt fits the body budget and the worker frame cheaply.
-    let downscaled = crate::images::downscale_images(&mut parsed);
-    if downscaled > 0 {
-        tracing::debug!(images = downscaled, "downscaled inline images in chat request");
+    // Decoding and resizing a photo is long CPU work, so it runs on the
+    // blocking pool: inline, it would stall this runtime thread and every
+    // stream, ping and frame routed through it.
+    if request_needs_vision(&parsed) {
+        let job = tokio::task::spawn_blocking(move || {
+            let downscaled = crate::images::downscale_images(&mut parsed);
+            (parsed, downscaled)
+        });
+        let downscaled;
+        (parsed, downscaled) = match job.await {
+            Ok(done) => done,
+            Err(_) => return error_response(
+                RelayError::new(500, "image_processing", "Failed to process the request's images.")),
+        };
+        if downscaled > 0 {
+            tracing::debug!(images = downscaled, "downscaled inline images in chat request");
+        }
     }
     let model = match parsed.get("model").and_then(Value::as_str) {
         Some(model) => model.to_string(),

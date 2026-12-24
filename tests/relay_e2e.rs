@@ -4201,3 +4201,65 @@ async fn owner_recall_mid_stream_tells_the_borrower() {
     alice_worker.abort();
     let _ = std::fs::remove_file(&server.path);
 }
+
+/// Decoding, resizing and re-encoding a big inline image is seconds of CPU in
+/// a debug build. It must run off the async runtime: on the single-threaded
+/// test runtime, inline work would freeze every other task (WebSocket
+/// routing, pings, other streams) until the image was done.
+#[tokio::test]
+async fn image_downscale_does_not_block_the_async_runtime() {
+    use std::sync::atomic::{AtomicU64, Ordering};
+    use std::time::{Duration, Instant};
+
+    let server = start_server("downscale-offload", &[("alice", "alice-password-123")]).await;
+    let key = owner_api_key(server.port, "alice", "alice-password-123").await;
+
+    // A smooth gradient: cheap to PNG-encode here, but the hub still has to
+    // decode all 12 megapixels and Lanczos-resize them.
+    let image = image::RgbImage::from_fn(4000, 3000, |x, y| {
+        image::Rgb([(x % 256) as u8, (y % 256) as u8, ((x + y) % 256) as u8])
+    });
+    let mut png = Vec::new();
+    image.write_to(&mut std::io::Cursor::new(&mut png), image::ImageFormat::Png).unwrap();
+    let url = format!("data:image/png;base64,{}", STANDARD.encode(&png));
+    let body = serde_json::json!({
+        "model": "no-such-model",
+        "messages": [{ "role": "user", "content": [
+            { "type": "text", "text": "what is this?" },
+            { "type": "image_url", "image_url": { "url": url } },
+        ]}],
+    });
+
+    // A 10 ms ticker records how late it wakes up. If the handler blocks the
+    // runtime thread, the tick that spans the downscale is late by all of it.
+    let worst_lateness_ms = Arc::new(AtomicU64::new(0));
+    let ticker = {
+        let worst = worst_lateness_ms.clone();
+        tokio::spawn(async move {
+            loop {
+                let started = Instant::now();
+                tokio::time::sleep(Duration::from_millis(10)).await;
+                let late = started.elapsed().saturating_sub(Duration::from_millis(10));
+                worst.fetch_max(late.as_millis() as u64, Ordering::Relaxed);
+            }
+        })
+    };
+
+    let started = Instant::now();
+    let response = reqwest::Client::new()
+        .post(format!("http://127.0.0.1:{}/v1/chat/completions", server.port))
+        .bearer_auth(&key)
+        .json(&body)
+        .send().await.unwrap();
+    let took = started.elapsed();
+    ticker.abort();
+    // Alice has no node and no credits, so the contribution gate refuses her.
+    // That check runs after the downscale, so this answer means it finished.
+    assert_eq!(response.status(), 403);
+
+    let worst = worst_lateness_ms.load(Ordering::Relaxed);
+    assert!(worst < 250,
+            "the runtime stalled for {worst} ms while the hub downscaled an image \
+             (request took {} ms)", took.as_millis());
+    let _ = std::fs::remove_file(&server.path);
+}
