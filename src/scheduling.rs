@@ -2223,7 +2223,8 @@ impl RelayCore {
                 let mut core = self.lock();
                 let now = epoch() as u64;
                 let now_ms = (epoch() * 1000.0) as u64;
-                let eligible: Vec<Arc<WorkerState>> = core.workers.values()
+                // Workers that could serve this request, suspended or not.
+                let matching: Vec<&Arc<WorkerState>> = core.workers.values()
                     .filter(|w| !w.closing.load(Ordering::Relaxed)
                         && !w.paused.load(Ordering::Relaxed)
                         && w.models.iter().any(|m| m == &session.model)
@@ -2235,16 +2236,24 @@ impl RelayCore {
                             || w.contexts.get(&session.model).copied().unwrap_or(0)
                                 >= session.min_context)
                         && exclude.as_deref().map(|e| e != w.id.as_str()).unwrap_or(true))
-                    .filter(|w| {
-                        // Bad workers are out of circulation while suspended.
-                        // Once the suspension decays they stay eligible, but
-                        // rank last while they hold strikes, and the next
-                        // failure re-suspends instantly (failures>0).
-                        let until = w.suspended_until.load(Ordering::Relaxed);
-                        until <= now
-                    })
-                    .cloned()
                     .collect();
+                // Bad workers are out of circulation while suspended. Once
+                // the suspension decays they stay eligible, but rank last
+                // while they hold strikes, and the next failure re-suspends
+                // instantly (failures>0).
+                let eligible: Vec<Arc<WorkerState>> = matching.iter()
+                    .filter(|w| w.suspended_until.load(Ordering::Relaxed) <= now)
+                    .map(|w| Arc::clone(w))
+                    .collect();
+                // Seconds until the first suspended match is back, if every
+                // match is suspended.
+                let all_suspended_for = if eligible.is_empty() {
+                    matching.iter()
+                        .map(|w| w.suspended_until.load(Ordering::Relaxed).saturating_sub(now))
+                        .min()
+                } else {
+                    None
+                };
                 // Pinned sessions (dashboard chat popup) bypass ranking
                 // entirely: only the pinned worker is eligible. If it is
                 // gone, paused, or does not serve the model, fail fast with
@@ -2280,6 +2289,12 @@ impl RelayCore {
                                 "The pinned worker is offline, paused, or does not serve this model."));
                         }
                     }
+                }
+                if let Some(secs) = all_suspended_for {
+                    return Err(RelayError::new(503, "workers_unhealthy",
+                        format!("Every worker that serves {} is suspended after repeated \
+                                 failures. The first is back in {}s.", session.model, secs))
+                        .with_retry_after(secs.max(1)));
                 }
                 if eligible.is_empty() {
                     return Err(if session.vision {
@@ -6170,6 +6185,44 @@ mod strike_tests {
         }
         assert_eq!(strikes(&worker), 0);
         assert!(!suspended(&worker));
+    }
+
+    /// Every worker for the model is connected but suspended. The caller
+    /// must hear that, with when to retry, not "No connected worker serves
+    /// the model", which sent operators looking for a missing machine.
+    #[tokio::test]
+    async fn all_suspended_workers_report_workers_unhealthy() {
+        let core = fixture("strike-all-suspended");
+        let a = attach_worker(&core, "alice", "a");
+        let b = attach_worker(&core, "alice", "b");
+        let now = epoch() as u64;
+        a.suspended_until.store(now + 300, Ordering::Relaxed);
+        b.suspended_until.store(now + 120, Ordering::Relaxed);
+
+        let (session, _rx) = chat_session(false);
+        let err = core.reserve(session, false, Duration::from_millis(50), None).await.unwrap_err();
+        assert_eq!((err.status, err.code), (503, "workers_unhealthy"));
+        let retry = err.retry_after.expect("tells the caller when to retry");
+        assert!((119..=120).contains(&retry), "the earliest suspension ends first: {retry}");
+        assert!(err.message.contains("suspended"), "{}", err.message);
+    }
+
+    /// Control: a model nobody serves is still "no worker", and so is a model
+    /// only a paused worker serves (paused is the owner's choice, not a fault).
+    #[tokio::test]
+    async fn no_worker_still_reported_for_missing_or_paused_only() {
+        let core = fixture("strike-none");
+        let paused = attach_worker(&core, "alice", "p");
+        paused.paused.store(true, Ordering::Relaxed);
+        let (session, _rx) = chat_session(false);
+        let err = core.reserve(session, false, Duration::from_millis(50), None).await.unwrap_err();
+        assert_eq!(err.code, "no_worker", "only a paused worker matches");
+        assert_eq!(err.retry_after, None);
+
+        let empty = fixture("strike-none-empty");
+        let (session, _rx) = chat_session(false);
+        let err = empty.reserve(session, false, Duration::from_millis(50), None).await.unwrap_err();
+        assert_eq!(err.code, "no_worker");
     }
 
     /// Control: a real response (Headers, then End) clears strikes and the

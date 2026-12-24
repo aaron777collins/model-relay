@@ -173,7 +173,11 @@ pub fn authenticate(state: &AppState, headers: &HeaderMap) -> Result<Auth, Relay
 
 pub fn error_response(err: RelayError) -> Response {
     let status = StatusCode::from_u16(err.status).unwrap_or(StatusCode::INTERNAL_SERVER_ERROR);
-    (status, Json(err.payload())).into_response()
+    let mut resp = (status, Json(err.payload())).into_response();
+    if let Some(secs) = err.retry_after {
+        resp.headers_mut().insert(axum::http::header::RETRY_AFTER, secs.into());
+    }
+    resp
 }
 
 pub fn registry_response(err: RegistryError) -> Response {
@@ -404,4 +408,18 @@ async fn tokens_guide_doc() -> Response {
 
 async fn advanced_doc() -> Response {
     asset(ADVANCED_MD, "text/markdown; charset=utf-8")
+}
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn error_response_sends_retry_after_when_set() {
+        let resp = error_response(RelayError::new(503, "workers_unhealthy", "x").with_retry_after(42));
+        assert_eq!(resp.status(), StatusCode::SERVICE_UNAVAILABLE);
+        assert_eq!(resp.headers().get(axum::http::header::RETRY_AFTER).unwrap(), "42");
+
+        let resp = error_response(RelayError::new(503, "no_worker", "x"));
+        assert!(resp.headers().get(axum::http::header::RETRY_AFTER).is_none());
+    }
 }

@@ -93,11 +93,18 @@ pub struct RelayError {
     pub status: u16,
     pub code: &'static str,
     pub message: String,
+    /// Seconds the caller should wait before retrying, sent as Retry-After.
+    pub retry_after: Option<u64>,
 }
 
 impl RelayError {
     pub fn new(status: u16, code: &'static str, message: impl Into<String>) -> Self {
-        Self { status, code, message: message.into() }
+        Self { status, code, message: message.into(), retry_after: None }
+    }
+
+    pub fn with_retry_after(mut self, secs: u64) -> Self {
+        self.retry_after = Some(secs);
+        self
     }
 
     pub fn payload(&self) -> serde_json::Value {
