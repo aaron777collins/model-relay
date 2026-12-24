@@ -2915,3 +2915,316 @@ async fn owner_preemption_gives_freed_slot_to_owner_not_waiters() {
     }
     let _ = std::fs::remove_file(&server.path);
 }
+
+/// Fake worker whose backend answers every real chat job with a fixed HTTP
+/// error: Headers `status`, the `payload` body (split into CHUNK_SIZE
+/// chunks, like relay-worker), then End. This is how relay-worker forwards
+/// a backend error such as llama.cpp's "cudaMemGetInfo: out of memory" 400:
+/// the status is passed through verbatim and the job ends with End, not
+/// Error. Vision probes and the benchmark are answered normally so
+/// registration settles. `jobs` counts the real chat jobs received.
+#[allow(clippy::too_many_arguments)]
+async fn http_error_worker(url: String, bearer: String, owner: String, name: String,
+                           model: String, status: u16, payload: String,
+                           jobs: Arc<std::sync::atomic::AtomicUsize>,
+                           ready: mpsc::Sender<()>) {
+    let mut request = url.into_client_request().unwrap();
+    request.headers_mut().insert("Authorization",
+        HeaderValue::from_str(&format!("Bearer {bearer}")).unwrap());
+    let Ok((mut ws, _response)) = connect_async(request).await else { return };
+    let register = WorkerFrame::Register {
+        protocol: PROTOCOL, owner, name, slots: 2, models: vec![model],
+        contexts: HashMap::new(), vision: HashMap::new(),
+        version: Some("0.8.3-test".to_string()),
+    };
+    if ws.send(Message::text(serde_json::to_string(&register).unwrap())).await.is_err() {
+        return;
+    }
+    loop {
+        match ws.next().await {
+            Some(Ok(Message::Text(text))) => {
+                if let Ok(ServerFrame::Registered { .. }) = serde_json::from_str::<ServerFrame>(&text) {
+                    break;
+                }
+            }
+            Some(Ok(Message::Close(_))) | None => return,
+            _ => {}
+        }
+    }
+    let _ = ready.send(()).await;
+    loop {
+        match ws.next().await {
+            Some(Ok(Message::Text(text))) => {
+                let Ok(frame) = serde_json::from_str::<ServerFrame>(&text) else { continue };
+                let ServerFrame::Job { id, body } = frame else { continue };
+                let max_tokens = body.get("max_tokens").and_then(Value::as_u64);
+                let frames: Vec<WorkerFrame> = if max_tokens == Some(8) {
+                    // Vision probe: text-only answer.
+                    let probe = serde_json::json!({ "error": {
+                        "message": "model does not support image inputs",
+                        "type": "invalid_request_error" } });
+                    vec![
+                        WorkerFrame::Headers { id: id.clone(), status: 400,
+                            content_type: "application/json".to_string() },
+                        WorkerFrame::Chunk { id: id.clone(),
+                            data: STANDARD.encode(probe.to_string().as_bytes()) },
+                        WorkerFrame::End { id },
+                    ]
+                } else if max_tokens == Some(BENCHMARK_TOKENS as u64) {
+                    completion_frames(&id, "ok")
+                } else {
+                    jobs.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                    let mut frames = vec![WorkerFrame::Headers { id: id.clone(), status,
+                        content_type: "application/json".to_string() }];
+                    for piece in payload.as_bytes().chunks(relay::protocol::CHUNK_SIZE) {
+                        frames.push(WorkerFrame::Chunk { id: id.clone(),
+                            data: STANDARD.encode(piece) });
+                    }
+                    frames.push(WorkerFrame::End { id });
+                    frames
+                };
+                for frame in frames {
+                    if ws.send(Message::text(serde_json::to_string(&frame).unwrap()))
+                        .await.is_err() { return; }
+                }
+            }
+            Some(Ok(Message::Ping(payload))) => {
+                if ws.send(Message::Pong(payload)).await.is_err() { return; }
+            }
+            Some(Ok(Message::Close(_))) | None | Some(Err(_)) => return,
+            Some(Ok(_)) => {}
+        }
+    }
+}
+
+/// The body llama.cpp sends when the GPU runs out of memory (live bug, Dec
+/// 24 2026): a 400 that looks like a client error but is a broken worker.
+const OOM_BODY: &str =
+    r#"{"error":{"type":"invalid_request_error","message":"cudaMemGetInfo: out of memory"}}"#;
+
+fn worker_status(server: &Server, name: &str) -> Value {
+    server.core.status()["workers"].as_array().unwrap().iter()
+        .find(|w| w["name"] == name).cloned()
+        .unwrap_or_else(|| panic!("worker {name} not listed"))
+}
+
+async fn comms_outcomes(server: &Server, expected: usize) -> Vec<(String, String)> {
+    let mut entries = Vec::new();
+    for _ in 0..100 {
+        entries = server.comms.snapshot(None);
+        if entries.len() >= expected { break; }
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+    }
+    entries.into_iter().map(|entry| (entry.worker, entry.outcome)).collect()
+}
+
+/// HF-1: a worker whose backend answers every job with the CUDA
+/// out-of-memory 400 must not keep the traffic. Each request fails over to
+/// the healthy worker (the caller sees a 200), the OOM worker takes a strike
+/// per attempt and is suspended after BAD_STRIKES.
+#[tokio::test]
+async fn oom_worker_fails_over_and_is_suspended() {
+    let server = start_server("http-fault-oom", &[("alice", "alice-password-1")]).await;
+    server.ledger.credit_owner_for_test("alice", 100_000.0);
+    let key = owner_api_key(server.port, "alice", "alice-password-1").await;
+    let jobs = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let (o_tx, mut o_rx) = mpsc::channel::<()>(1);
+    let (h_tx, mut h_rx) = mpsc::channel::<()>(1);
+    // "w1-oom" sorts before "w2-well": cold requests land on the OOM worker.
+    let w1 = tokio::spawn(http_error_worker(
+        format!("ws://127.0.0.1:{}/worker", server.port), key.clone(),
+        "alice".to_string(), "w1-oom".to_string(), "oom-model".to_string(),
+        400, OOM_BODY.to_string(), jobs.clone(), o_tx));
+    let w2 = tokio::spawn(fake_worker(
+        format!("ws://127.0.0.1:{}/worker", server.port), key.clone(),
+        "alice".to_string(), "w2-well".to_string(),
+        vec!["oom-model".to_string()], HashMap::new(),
+        "healthy reply from w2".to_string(), h_tx));
+    o_rx.recv().await.unwrap();
+    h_rx.recv().await.unwrap();
+    wait_for_free_workers(&server, 2).await;
+
+    let now = || std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH).unwrap().as_secs();
+    for round in 0..12 {
+        // Distinct content per request: no prefix warmth pulls it to w2.
+        let (status, body) = chat_status_with_content(
+            server.port, &key, "oom-model", &format!("question {round}")).await;
+        assert_eq!(status, 200, "round {round}: the caller is served elsewhere: {body}");
+        assert_eq!(body["choices"][0]["message"]["content"], "healthy reply from w2");
+        if worker_status(&server, "w1-oom")["suspended_until"].as_u64().unwrap_or(0) > now() {
+            break;
+        }
+    }
+    let oom = worker_status(&server, "w1-oom");
+    assert!(oom["suspended_until"].as_u64().unwrap_or(0) > now(),
+        "the OOM worker is suspended: {oom}");
+    let served = jobs.load(std::sync::atomic::Ordering::SeqCst);
+    assert!(served >= 3, "suspension took BAD_STRIKES attempts, got {served}");
+    assert_eq!(oom["hang_failures"].as_u64(), Some(served as u64),
+        "every OOM attempt is a hang failure: {oom}");
+
+    // Once suspended, the OOM worker gets nothing more.
+    let (status, _) = chat_status_with_content(server.port, &key, "oom-model", "after").await;
+    assert_eq!(status, 200);
+    assert_eq!(jobs.load(std::sync::atomic::Ordering::SeqCst), served,
+        "a suspended worker receives no jobs");
+    let outcomes = comms_outcomes(&server, served).await;
+    assert!(outcomes.iter().any(|(worker, outcome)| worker == "w1-oom" && outcome == "http_400"),
+        "the comms log names the worker and the HTTP status: {outcomes:?}");
+
+    w1.abort();
+    w2.abort();
+    let _ = std::fs::remove_file(&server.path);
+}
+
+/// HF-1: a genuine client error (a plain 400 invalid request) is the
+/// caller's fault, not the worker's: it passes through unchanged, with no
+/// failover and no strike.
+#[tokio::test]
+async fn client_error_400_passes_through_without_strike() {
+    let server = start_server("http-fault-client", &[("alice", "alice-password-1")]).await;
+    server.ledger.credit_owner_for_test("alice", 100_000.0);
+    let key = owner_api_key(server.port, "alice", "alice-password-1").await;
+    let jobs = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let payload = r#"{"error":{"type":"invalid_request_error","message":"'temperature' must be between 0 and 2"}}"#;
+    let (b_tx, mut b_rx) = mpsc::channel::<()>(1);
+    let (h_tx, mut h_rx) = mpsc::channel::<()>(1);
+    let w1 = tokio::spawn(http_error_worker(
+        format!("ws://127.0.0.1:{}/worker", server.port), key.clone(),
+        "alice".to_string(), "w1-strict".to_string(), "strict-model".to_string(),
+        400, payload.to_string(), jobs.clone(), b_tx));
+    let w2 = tokio::spawn(fake_worker(
+        format!("ws://127.0.0.1:{}/worker", server.port), key.clone(),
+        "alice".to_string(), "w2-well".to_string(),
+        vec!["strict-model".to_string()], HashMap::new(),
+        "healthy reply from w2".to_string(), h_tx));
+    b_rx.recv().await.unwrap();
+    h_rx.recv().await.unwrap();
+    wait_for_free_workers(&server, 2).await;
+
+    let (status, body) = chat_status(server.port, &key, "strict-model").await;
+    assert_eq!(status, 400, "the client error is delivered as is: {body}");
+    assert_eq!(body, serde_json::from_str::<Value>(payload).unwrap());
+    assert_eq!(jobs.load(std::sync::atomic::Ordering::SeqCst), 1, "no failover");
+    let strict = worker_status(&server, "w1-strict");
+    assert_eq!(strict["failures"].as_u64(), Some(0), "no strike: {strict}");
+    assert_eq!(strict["hang_failures"].as_u64(), Some(0), "no hang failure: {strict}");
+    assert_eq!(strict["suspended_until"].as_u64(), Some(0), "not suspended: {strict}");
+    let outcomes = comms_outcomes(&server, 1).await;
+    assert_eq!(outcomes, vec![("w1-strict".to_string(), "http_400".to_string())]);
+
+    w1.abort();
+    w2.abort();
+    let _ = std::fs::remove_file(&server.path);
+}
+
+/// HF-1: a request pinned to an OOM worker cannot fail over, so the
+/// worker's own 400 is delivered in place (body intact). It still counts as
+/// a strike against that worker.
+#[tokio::test]
+async fn pinned_request_to_oom_worker_returns_its_400_in_place() {
+    let server = start_server("http-fault-pinned", &[("alice", "alice-password-1")]).await;
+    server.ledger.credit_owner_for_test("alice", 100_000.0);
+    let key = owner_api_key(server.port, "alice", "alice-password-1").await;
+    let jobs = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let (o_tx, mut o_rx) = mpsc::channel::<()>(1);
+    let (h_tx, mut h_rx) = mpsc::channel::<()>(1);
+    let w1 = tokio::spawn(http_error_worker(
+        format!("ws://127.0.0.1:{}/worker", server.port), key.clone(),
+        "alice".to_string(), "w1-oom".to_string(), "oom-model".to_string(),
+        400, OOM_BODY.to_string(), jobs.clone(), o_tx));
+    let w2 = tokio::spawn(fake_worker(
+        format!("ws://127.0.0.1:{}/worker", server.port), key.clone(),
+        "alice".to_string(), "w2-well".to_string(),
+        vec!["oom-model".to_string()], HashMap::new(),
+        "healthy reply from w2".to_string(), h_tx));
+    o_rx.recv().await.unwrap();
+    h_rx.recv().await.unwrap();
+    wait_for_free_workers(&server, 2).await;
+    let worker_id = worker_status(&server, "w1-oom")["id"].as_str().unwrap().to_string();
+
+    let response = reqwest::Client::new()
+        .post(format!("http://127.0.0.1:{}/v1/chat/completions", server.port))
+        .bearer_auth(&key)
+        .header("X-Relay-Worker", &worker_id)
+        .json(&serde_json::json!({
+            "model": "oom-model",
+            "messages": [{ "role": "user", "content": "hi" }],
+            "stream": false,
+        }))
+        .send().await.unwrap();
+    assert_eq!(response.status(), 400, "pinned: the worker's own answer stands");
+    assert_eq!(response.text().await.unwrap(), OOM_BODY);
+    assert_eq!(jobs.load(std::sync::atomic::Ordering::SeqCst), 1, "no failover");
+    let oom = worker_status(&server, "w1-oom");
+    assert_eq!(oom["failures"].as_u64(), Some(1), "the OOM answer is a strike: {oom}");
+
+    w1.abort();
+    w2.abort();
+    let _ = std::fs::remove_file(&server.path);
+}
+
+/// HF-1: a 4xx body larger than the error hold cap is released to the
+/// client intact once it outgrows the cap (nothing is lost or reordered).
+#[tokio::test]
+async fn oversized_error_body_is_delivered_intact() {
+    let server = start_server("http-fault-big", &[("alice", "alice-password-1")]).await;
+    server.ledger.credit_owner_for_test("alice", 100_000.0);
+    let key = owner_api_key(server.port, "alice", "alice-password-1").await;
+    let jobs = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let detail = "x".repeat(150 * 1024);
+    let payload = serde_json::json!({ "error": {
+        "type": "invalid_request_error", "message": detail } }).to_string();
+    let (b_tx, mut b_rx) = mpsc::channel::<()>(1);
+    let w1 = tokio::spawn(http_error_worker(
+        format!("ws://127.0.0.1:{}/worker", server.port), key.clone(),
+        "alice".to_string(), "w1-big".to_string(), "big-model".to_string(),
+        422, payload.clone(), jobs.clone(), b_tx));
+    b_rx.recv().await.unwrap();
+    wait_for_free_workers(&server, 1).await;
+
+    let (status, body) = chat_status(server.port, &key, "big-model").await;
+    assert_eq!(status, 422);
+    assert_eq!(body, serde_json::from_str::<Value>(&payload).unwrap());
+    assert_eq!(worker_status(&server, "w1-big")["failures"].as_u64(), Some(0));
+
+    w1.abort();
+    let _ = std::fs::remove_file(&server.path);
+}
+
+/// HF-1: an OOM worker with nobody to fail over to: the caller still gets
+/// the worker's own answer (status and body), not a generic 502, and the
+/// worker still takes the strike.
+#[tokio::test]
+async fn lone_oom_worker_returns_its_own_error_when_failover_finds_nobody() {
+    let server = start_server("http-fault-lone", &[("alice", "alice-password-1")]).await;
+    server.ledger.credit_owner_for_test("alice", 100_000.0);
+    let key = owner_api_key(server.port, "alice", "alice-password-1").await;
+    let jobs = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let (o_tx, mut o_rx) = mpsc::channel::<()>(1);
+    let w1 = tokio::spawn(http_error_worker(
+        format!("ws://127.0.0.1:{}/worker", server.port), key.clone(),
+        "alice".to_string(), "w1-oom".to_string(), "oom-model".to_string(),
+        400, OOM_BODY.to_string(), jobs.clone(), o_tx));
+    o_rx.recv().await.unwrap();
+    wait_for_free_workers(&server, 1).await;
+
+    let response = reqwest::Client::new()
+        .post(format!("http://127.0.0.1:{}/v1/chat/completions", server.port))
+        .bearer_auth(&key)
+        .json(&serde_json::json!({
+            "model": "oom-model",
+            "messages": [{ "role": "user", "content": "hi" }],
+            "stream": false,
+        }))
+        .send().await.unwrap();
+    assert_eq!(response.status(), 400, "the worker's own answer, not a generic 502");
+    assert_eq!(response.text().await.unwrap(), OOM_BODY);
+    assert_eq!(jobs.load(std::sync::atomic::Ordering::SeqCst), 1);
+    let oom = worker_status(&server, "w1-oom");
+    assert_eq!(oom["failures"].as_u64(), Some(1), "still a strike: {oom}");
+
+    w1.abort();
+    let _ = std::fs::remove_file(&server.path);
+}
