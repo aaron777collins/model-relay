@@ -54,6 +54,9 @@ type BenchmarkJob = (Arc<Lease>, mpsc::Receiver<Downstream>);
 pub const PROBE: Duration = Duration::from_secs(60);
 /// How often models with no vision answer yet are probed again.
 pub const VISION_RETRY: Duration = Duration::from_secs(60);
+/// Vision probes in flight at once per worker: each is an image chat that
+/// can make the backend load another model.
+pub const VISION_PROBES_AT_ONCE: usize = 2;
 pub const MAX_WAITING: usize = 128;
 pub const MAX_WORKERS: usize = 128;
 /// Most cache keys the hub remembers a dashboard client number for. Every
@@ -3834,7 +3837,8 @@ impl RelayCore {
     /// compatible backend. A 2xx means vision, a clean 400, 404, 415 or 422
     /// means none, and anything else (out of memory, still loading, no
     /// answer) records nothing so the vision retry asks again. The probe job never reaches
-    /// a client, so its session channel is drained here.
+    /// a client, so its session channel is drained here. Returns once the
+    /// probe is answered or has timed out.
     async fn send_probe(self: &Arc<Self>, worker: &Arc<WorkerState>, model: &str) {
         // Smallest valid PNG (1x1 transparent pixel), base64.
         const TINY_PNG: &str =
@@ -3875,17 +3879,14 @@ impl RelayCore {
             self.finish_probe(&lease_id, None);
             return;
         }
-        let core = self.clone();
-        tokio::spawn(async move {
-            // route() finishes the probe when it answers, which drops the
-            // session's sender and closes this channel. Hold only the id,
-            // never the lease, or the channel could not close.
-            let deadline = tokio::time::Instant::now() + PROBE;
-            while let Ok(Some(_)) = tokio::time::timeout_at(deadline, rx.recv()).await {}
-            // A no-op when route() already finished it; otherwise the
-            // probe timed out or was dropped without an answer.
-            core.finish_probe(&lease_id, None);
-        });
+        // route() finishes the probe when it answers, which drops the
+        // session's sender and closes this channel. Hold only the id,
+        // never the lease, or the channel could not close.
+        let deadline = tokio::time::Instant::now() + PROBE;
+        while let Ok(Some(_)) = tokio::time::timeout_at(deadline, rx.recv()).await {}
+        // A no-op when route() already finished it; otherwise the probe
+        // timed out or was dropped without an answer.
+        self.finish_probe(&lease_id, None);
     }
 
     /// End a probe exactly once: free its slot and its probing bookkeeping,
@@ -3950,13 +3951,23 @@ impl RelayCore {
             }
             candidates
         };
-        for model in candidates {
-            let core = self.clone();
-            let worker = worker.clone();
-            tokio::spawn(async move {
-                core.send_probe(&worker, &model).await;
-            });
+        if candidates.is_empty() {
+            return;
         }
+        // A few at a time: each probe is an image chat that can make the
+        // backend load another model, and real requests wait meanwhile.
+        let core = self.clone();
+        let worker = worker.clone();
+        tokio::spawn(async move {
+            use futures::StreamExt as _;
+            futures::stream::iter(candidates)
+                .for_each_concurrent(VISION_PROBES_AT_ONCE, |model| {
+                    let core = &core;
+                    let worker = &worker;
+                    async move { core.send_probe(worker, &model).await }
+                })
+                .await;
+        });
     }
 
     /// Re-probe one model on one worker (badge click), forcing a fresh answer.
@@ -7380,6 +7391,38 @@ mod probe_tests {
         assert_eq!(vision(&worker), None);
         core.discover_vision(&worker, false);
         assert!(next_probe(&mut cmd).await.is_some(), "probed again after the timeout");
+    }
+
+    /// W8: every advertised model got its own probe at once, so a worker
+    /// with 20 pulled models drew 20 image chats on each reconnect, and
+    /// the backend swapped models in and out of VRAM while real requests
+    /// waited. Probes now run a few at a time.
+    #[tokio::test]
+    async fn vision_probes_run_a_few_at_a_time() {
+        let core = fixture("probe-few");
+        let models: Vec<String> = (0..6).map(|n| format!("m{n}")).collect();
+        let (tx, mut cmd) = mpsc::unbounded_channel();
+        let worker = core.attach(WorkerState::new(
+            "w1".to_string(), "alice".to_string(), 1,
+            models.clone(), HashMap::new(), HashMap::new(), tx)).unwrap();
+        core.discover_vision(&worker, false);
+        let mut sent = Vec::new();
+        while let Some(id) = next_probe(&mut cmd).await {
+            sent.push(id);
+        }
+        assert_eq!(sent.len(), VISION_PROBES_AT_ONCE, "only a few probes are in flight");
+
+        let mut answered = 0;
+        while let Some(id) = sent.pop() {
+            answer(&core, &worker, &id, 200, r#"{"choices":[]}"#).await;
+            answered += 1;
+            if let Some(next) = next_probe(&mut cmd).await {
+                sent.push(next);
+            }
+        }
+        assert_eq!(answered, models.len(), "every model is probed in the end");
+        let known = worker.vision.lock().unwrap().len();
+        assert_eq!(known, models.len());
     }
 
     #[tokio::test]
