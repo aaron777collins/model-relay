@@ -1908,13 +1908,9 @@ impl RelayCore {
     /// the current 502 worker_disconnected.
     pub fn close_worker(self: &Arc<Self>, worker: &Arc<WorkerState>) {
         for lease in self.close_worker_sync(worker) {
-            // close_worker is sync: the async failover runs detached. The
-            // lease is already dropped, so its wait_release returns
+            // The lease is already dropped, so its wait_release returns
             // immediately and the reissue proceeds on a fresh worker.
-            let core = self.clone();
-            tokio::spawn(async move {
-                core.failover(&lease, "worker_disconnected", "The worker disconnected.").await;
-            });
+            self.spawn_failover(lease, "worker_disconnected", "The worker disconnected.", None);
         }
         self.changed.notify_waiters();
     }
@@ -2674,6 +2670,20 @@ impl RelayCore {
         self.failover_with(lease, code, message, None).await
     }
 
+    /// Run a failover on its own task. A worker's frame loop must never
+    /// await one: the reissue can wait REISSUE_WAIT for a slot, and the
+    /// loop has to keep reading that worker's other frames meanwhile (its
+    /// Cancel acks above all, or their wait_release gives up and closes a
+    /// healthy worker). A plain fn, so the spawned future does not sit
+    /// inside its caller's future type.
+    fn spawn_failover(self: &Arc<Self>, lease: Arc<Lease>, code: &'static str,
+                      message: &'static str, held: Option<HeldResponse>) {
+        let core = self.clone();
+        tokio::spawn(async move {
+            core.failover_with(&lease, code, message, held).await;
+        });
+    }
+
     /// [`RelayCore::failover`] for an attempt that ended in a worker's own
     /// HTTP error response (error-hold): when no replacement can serve the
     /// request, `held` is delivered instead of the generic error.
@@ -3361,8 +3371,9 @@ impl RelayCore {
         // reissues the SAME session on another worker instead of failing
         // the caller. A worker-fault HTTP error hands its own response to
         // failover, so the caller gets it if no other worker can serve.
-        // The lease must be dropped BEFORE awaiting failover — its
-        // wait_release polls for the lease leaving the jobs table.
+        // The lease must be dropped BEFORE the failover starts: its
+        // wait_release polls for the lease leaving the jobs table. The
+        // failover runs detached, so this worker's frame loop goes on.
         if !abandoned && failure_reason.is_some() && self.failover_eligible(&lease) {
             let (code, message) = match &kind {
                 TerminalKind::Error { budget: true, .. } =>
@@ -3377,7 +3388,7 @@ impl RelayCore {
                 let mut core = self.lock();
                 self.drop_lease(&lease, &mut core);
             }
-            self.failover_with(&lease, code, message, held).await;
+            self.spawn_failover(lease, code, message, held);
             return;
         }
         if !abandoned {
@@ -3554,7 +3565,8 @@ impl RelayCore {
                                 let mut core = self.lock();
                                 self.drop_lease(&lease, &mut core);
                             }
-                            self.failover(&lease, "bad_chunk", "The worker sent an invalid chunk.").await;
+                            self.spawn_failover(lease, "bad_chunk",
+                                "The worker sent an invalid chunk.", None);
                         } else {
                             self.fail_session(&lease.session,
                                 RelayError::new(502, "bad_chunk", "The worker sent an invalid chunk."));
@@ -7090,5 +7102,94 @@ mod benchmark_tests {
         assert_eq!(job_id(&mut a_cmd), None, "a-first was not benchmarked");
         assert_eq!(job_id(&mut b_cmd), None, "busy b-second was not sent a job");
         assert_eq!(core.lock().jobs.len(), 1, "no benchmark lease is left behind");
+    }
+}
+
+#[cfg(test)]
+mod worker_loop_tests {
+    use super::*;
+    use super::stats_features_tests::{chat_session, fixture};
+
+    fn worker_with_rx(core: &Arc<RelayCore>, name: &str, slots: u32)
+        -> (Arc<WorkerState>, mpsc::UnboundedReceiver<ServerFrame>) {
+        let (tx, rx) = mpsc::unbounded_channel();
+        let worker = core.attach(WorkerState::new(
+            name.to_string(), "alice".to_string(), slots,
+            vec!["m".to_string()], HashMap::new(), HashMap::new(), tx)).unwrap();
+        (worker, rx)
+    }
+
+    fn lease_on(core: &Arc<RelayCore>, worker: &Arc<WorkerState>, session: Arc<Session>)
+        -> Arc<Lease> {
+        let mut c = core.lock();
+        core.lease_locked(session, worker, Allocation::None, None, &mut c, None)
+    }
+
+    /// A failover must not block the worker's frame loop. handle_worker
+    /// routes one frame at a time, so before, an Error frame whose failover
+    /// waited REISSUE_WAIT (8s) for a slot on a full network held up every
+    /// other frame from that worker. A Cancel ack for its second lease then
+    /// went unread, wait_release gave up after 5s, and a healthy worker was
+    /// torn down with all its leases.
+    #[tokio::test]
+    async fn a_failover_does_not_block_the_worker_frame_loop() {
+        let core = fixture("loop-failover");
+        let (w1, mut w1_cmd) = worker_with_rx(&core, "w1", 2);
+        let (w2, _w2_cmd) = worker_with_rx(&core, "w2", 1);
+        // The rest of the network is full, so a reissue has to wait.
+        let (s_full, _r_full) = chat_session(false);
+        let full = lease_on(&core, &w2, s_full);
+        let (s_a, mut rx_a) = chat_session(false);
+        let a = lease_on(&core, &w1, s_a);
+        let (s_b, _rx_b) = chat_session(false);
+        let b = lease_on(&core, &w1, s_b);
+        // w1's socket: one loop routes its frames in order, as
+        // handle_worker does, and w1 acknowledges every Cancel on it.
+        let (frames, mut frames_rx) = mpsc::unbounded_channel::<WorkerFrame>();
+        let frame_loop = {
+            let core = core.clone();
+            let w1_id = w1.id.clone();
+            tokio::spawn(async move {
+                while let Some(frame) = frames_rx.recv().await {
+                    core.route(&w1_id, frame).await;
+                }
+            })
+        };
+        let acker = {
+            let frames = frames.clone();
+            tokio::spawn(async move {
+                while let Some(frame) = w1_cmd.recv().await {
+                    if let ServerFrame::Cancel { id } = frame {
+                        let _ = frames.send(WorkerFrame::Cancelled { id });
+                    }
+                }
+            })
+        };
+        frames.send(WorkerFrame::Error { id: a.id.clone(), reason: None }).unwrap();
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        let started = Instant::now();
+        let released = core.cancel_for_preempt(&b).await;
+        let elapsed = started.elapsed();
+        assert!(released, "w1 acknowledged the cancel for its other lease");
+        assert!(elapsed < Duration::from_secs(1), "the ack waited {elapsed:?} behind a failover");
+        assert!(core.lock().workers.contains_key(&w1.id), "the healthy worker stays registered");
+        // The failover still runs: once a slot frees, A moves onto it.
+        {
+            let mut c = core.lock();
+            core.drop_lease(&full, &mut c);
+        }
+        core.changed.notify_waiters();
+        let moved = tokio::time::timeout(Duration::from_secs(5), async {
+            loop {
+                match rx_a.recv().await {
+                    Some(Downstream::Moved(next)) => return next,
+                    Some(_) => continue,
+                    None => panic!("A's channel closed without a replacement"),
+                }
+            }
+        }).await.expect("A is reissued");
+        assert_eq!(moved.worker, w2.id);
+        frame_loop.abort();
+        acker.abort();
     }
 }
