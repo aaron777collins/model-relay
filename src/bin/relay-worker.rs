@@ -209,6 +209,14 @@ async fn detect_models(client: &reqwest::Client, backend: &str) -> Result<Vec<St
     Ok(keep.into_iter().map(|(model, _)| model).collect())
 }
 
+/// Whether the backend answers GET /models within `limit`. Any HTTP
+/// status counts: it only has to show the server is still there, and a
+/// backend started with --models may not list models at all.
+async fn backend_answers(client: &reqwest::Client, backend: &str, limit: Duration) -> bool {
+    let url = format!("{}/models", backend.trim_end_matches('/'));
+    client.get(&url).timeout(limit).send().await.is_ok()
+}
+
 /// The backend's root URL: `backend` without a trailing /v1.
 fn backend_root(backend: &str) -> &str {
     let root = backend.trim_end_matches('/');
@@ -891,13 +899,13 @@ async fn proxy_job(id: String, body: Value, backend: String, client: reqwest::Cl
         usage_tail = Some(UsageTailFilter::default());
     }
     let model = body.get("model").and_then(Value::as_str).unwrap_or("?").to_string();
-    let job = JobLog { id: &id, model: &model, url: &url };
+    let job = JobLog { id: &id, model: &model, url: &url, backend: &backend, client: &client };
     tracing::debug!("job {id} started: model {model}, stream {streaming}, backend {url}");
     let started = Instant::now();
     let response = match client.post(&url).json(&body).send().await {
         Ok(response) => response,
         Err(e) => {
-            let reason = if e.is_timeout() { "timeout" } else { "connect" };
+            let reason = if e.is_timeout() { job.silence_reason().await } else { "connect" };
             job.fail(&tx, reason, error_chain(&e));
             return;
         }
@@ -955,7 +963,7 @@ async fn proxy_job(id: String, body: Value, backend: String, client: reqwest::Cl
             let chunk = match chunk {
                 Ok(chunk) => chunk,
                 Err(e) => {
-                    job.fail(&tx, read_failure(&e), error_chain(&e));
+                    job.fail(&tx, job.read_failure(&e).await, error_chain(&e));
                     return;
                 }
             };
@@ -990,7 +998,7 @@ async fn proxy_job(id: String, body: Value, backend: String, client: reqwest::Cl
                 send_chunks(&id, text.as_bytes(), &tx);
             }
             Err(e) => {
-                job.fail(&tx, read_failure(&e), error_chain(&e));
+                job.fail(&tx, job.read_failure(&e).await, error_chain(&e));
                 return;
             }
         }
@@ -1023,6 +1031,9 @@ struct JobLog<'a> {
     id: &'a str,
     model: &'a str,
     url: &'a str,
+    /// The backend base URL and client, to check on it after a timeout.
+    backend: &'a str,
+    client: &'a reqwest::Client,
 }
 
 impl JobLog<'_> {
@@ -1030,11 +1041,33 @@ impl JobLog<'_> {
     /// frame the hub strikes this worker on.
     fn fail(&self, tx: &mpsc::UnboundedSender<WorkerFrame>, reason: &str,
             cause: impl std::fmt::Display) {
-        let JobLog { id, model, url } = self;
+        let JobLog { id, model, url, .. } = self;
         tracing::warn!("job {id} failed ({reason}): model {model}, backend {url}: {cause}");
         let _ = tx.send(WorkerFrame::Error { id: id.to_string(), reason: Some(reason.to_string()) });
     }
+
+    /// The Error reason for a backend reply that broke off while being read.
+    async fn read_failure(&self, error: &reqwest::Error) -> &'static str {
+        if error.is_timeout() { self.silence_reason().await } else { "stall" }
+    }
+
+    /// The Error reason for a backend that sent nothing until the read
+    /// timeout. The hub forgives a "timeout" as a long prefill, so that is
+    /// sent only while the backend still answers /models. A backend that
+    /// does not is wedged (a hung GPU or driver), and "stall" strikes it.
+    async fn silence_reason(&self) -> &'static str {
+        if backend_answers(self.client, self.backend, PROBE_LIMIT).await {
+            "timeout"
+        } else {
+            tracing::warn!("job {}: the backend at {} does not answer /models either", self.id,
+                           self.backend);
+            "stall"
+        }
+    }
 }
+
+/// How long a backend has to answer the /models health check.
+const PROBE_LIMIT: Duration = Duration::from_secs(5);
 
 /// An error and each of its causes, joined by ": ". A reqwest error on its
 /// own only says "error sending request"; the cause says the port refused
@@ -1048,11 +1081,6 @@ fn error_chain(error: &dyn std::error::Error) -> String {
         cause = next.source();
     }
     text
-}
-
-/// The Error reason for a backend reply that broke off while being read.
-fn read_failure(error: &reqwest::Error) -> &'static str {
-    if error.is_timeout() { "timeout" } else { "stall" }
 }
 
 /// How much of a backend error body the worker reads before it decides
@@ -1088,7 +1116,7 @@ async fn forward_error_reply(job: &JobLog<'_>, status: u16, content_type: String
         return;
     }
     if let Some(e) = read_error {
-        job.fail(tx, read_failure(&e), format!("HTTP {status}: {}", error_chain(&e)));
+        job.fail(tx, job.read_failure(&e).await, format!("HTTP {status}: {}", error_chain(&e)));
         return;
     }
     let JobLog { id, model, .. } = job;
@@ -1100,7 +1128,7 @@ async fn forward_error_reply(job: &JobLog<'_>, status: u16, content_type: String
         match chunk {
             Ok(chunk) => send_chunks(id, &chunk, tx),
             Err(e) => {
-                job.fail(tx, read_failure(&e), error_chain(&e));
+                job.fail(tx, job.read_failure(&e).await, error_chain(&e));
                 return;
             }
         }
@@ -1282,10 +1310,11 @@ fn tool_call_has_text(call: &Value) -> bool {
 
 #[cfg(test)]
 mod tests {
-    use super::{await_registration, clean_hostname, delta_tokens, detect_models, error_chain,
-                parse_decode_idle_secs, proxy_job, resolve_hostname, valid_server,
-                worker_endpoint, Advert, Detector, Rejected, StreamUsage, UsageTailFilter};
-    use std::time::Duration;
+    use super::{await_registration, backend_answers, clean_hostname, delta_tokens,
+                detect_models, error_chain, parse_decode_idle_secs, proxy_job,
+                resolve_hostname, valid_server, worker_endpoint, Advert, Detector, Rejected,
+                StreamUsage, UsageTailFilter};
+    use std::time::{Duration, Instant};
     use tokio_tungstenite::tungstenite::{self, Message};
     use std::collections::HashMap;
     use relay::protocol::WorkerFrame;
@@ -1886,6 +1915,78 @@ mod tests {
         assert_eq!(delta_tokens(blank, &mut usage), 0, "empty tool call ignored");
         let role = r#"data: {"choices":[{"index":0,"delta":{"role":"assistant"}}]}"#;
         assert_eq!(delta_tokens(role, &mut usage), 0, "role-only delta ignored");
+    }
+
+    /// Runs one job, with a 300ms read timeout standing in for the real
+    /// 300s, against a backend that accepts the request and never answers,
+    /// the way a hung GPU driver leaves llama-server. With `alive` the
+    /// backend still answers /models (a long prefill); without it the
+    /// backend is gone by the time the worker checks.
+    async fn frames_for_silent_backend(alive: bool) -> Vec<WorkerFrame> {
+        use axum::{routing::{get, post}, Router};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let backend = format!("http://{}/v1", listener.local_addr().unwrap());
+        if alive {
+            let app = Router::new()
+                .route("/v1/chat/completions", post(std::future::pending::<String>))
+                .route("/v1/models", get(|| async { "{\"data\":[]}" }));
+            tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        } else {
+            // Hold the one connection open without answering, then stop
+            // listening so nothing else gets through.
+            tokio::spawn(async move {
+                let (held, _) = listener.accept().await.unwrap();
+                drop(listener);
+                tokio::time::sleep(Duration::from_secs(30)).await;
+                drop(held);
+            });
+        }
+        let client = reqwest::Client::builder()
+            .read_timeout(Duration::from_millis(300)).build().unwrap();
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        let job = serde_json::json!({"model": "m", "messages": []});
+        proxy_job("j1".into(), job, backend, client, tx).await;
+        let mut frames = Vec::new();
+        while let Ok(frame) = rx.try_recv() {
+            frames.push(frame);
+        }
+        frames
+    }
+
+    /// W9: a backend that took the request and then went silent made the
+    /// worker report "timeout", which the hub forgives as a long prefill,
+    /// so a wedged machine stayed in rotation. The worker now checks the
+    /// backend first: still answering is a "timeout", gone is a "stall".
+    #[tokio::test]
+    async fn a_silent_backend_is_a_stall_unless_it_still_answers() {
+        assert_eq!(only_error(&frames_for_silent_backend(true).await), Some("timeout"));
+        assert_eq!(only_error(&frames_for_silent_backend(false).await), Some("stall"));
+    }
+
+    /// A backend that answers /models with any status is alive; one that
+    /// takes the connection and says nothing within the limit is not.
+    #[tokio::test]
+    async fn backend_answers_needs_a_reply_within_the_limit() {
+        use axum::{routing::get, Router};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let alive = format!("http://{}/v1", listener.local_addr().unwrap());
+        let app = Router::new().route("/v1/other", get(|| async { "" }));
+        tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        let client = reqwest::Client::new();
+        assert!(backend_answers(&client, &alive, Duration::from_secs(2)).await,
+                "a 404 is still an answer");
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let hung = format!("http://{}/v1", listener.local_addr().unwrap());
+        tokio::spawn(async move {
+            let mut held = Vec::new();
+            while let Ok((socket, _)) = listener.accept().await {
+                held.push(socket);
+            }
+        });
+        let started = Instant::now();
+        assert!(!backend_answers(&client, &hung, Duration::from_millis(200)).await);
+        assert!(started.elapsed() < Duration::from_secs(2), "the limit holds");
     }
 
     #[test]
