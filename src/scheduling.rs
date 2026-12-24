@@ -38,8 +38,13 @@ pub const SUSPEND_MAX_SECS: u64 = 3600;
 /// Successive suspensions multiply by this.
 pub const SUSPEND_FACTOR: u64 = 3;
 /// Reap leases whose worker has not reported anything for this long, so a
-/// wedged job cannot pin a worker's slot forever.
+/// wedged job cannot pin a worker's slot forever. Every Headers, Chunk and
+/// Stats frame restarts the clock, so a long answer that keeps streaming
+/// is never cut off by it.
 pub const LEASE_REAP: Duration = Duration::from_secs(315);
+/// Reap any lease older than this, even one that is still streaming: a
+/// backend that never stops generating must not hold a slot forever.
+pub const LEASE_MAX: Duration = Duration::from_secs(3600);
 pub const BENCHMARK: Duration = Duration::from_secs(90);
 /// Vision probes are tiny; a backend that cannot take them answers fast.
 pub const PROBE: Duration = Duration::from_secs(60);
@@ -488,6 +493,9 @@ pub struct Lease {
     pub session: Arc<Session>,
     pub kind: JobKind,
     pub started: Instant,
+    /// Milliseconds after `started` when the worker last sent a frame for
+    /// this lease. The reaper measures silence from here.
+    last_activity_ms: AtomicU64,
     pub abandoned: AtomicBool,
     pub preempted: AtomicBool,
     pub has_headers: AtomicBool,
@@ -575,6 +583,7 @@ impl Lease {
             kind: session.kind,
             session,
             started: Instant::now(),
+            last_activity_ms: AtomicU64::new(0),
             abandoned: AtomicBool::new(false),
             preempted: AtomicBool::new(false),
             has_headers: AtomicBool::new(false),
@@ -596,6 +605,18 @@ impl Lease {
             worker_name: String::new(),
             failovering: AtomicBool::new(false),
         }
+    }
+
+    /// The worker just reported on this lease: restart the reaper's clock.
+    fn touch(&self) {
+        let ms = self.started.elapsed().as_millis() as u64;
+        self.last_activity_ms.fetch_max(ms, Ordering::Relaxed);
+    }
+
+    /// How long the worker has been silent on this lease.
+    fn idle(&self) -> Duration {
+        self.started.elapsed()
+            .saturating_sub(Duration::from_millis(self.last_activity_ms.load(Ordering::Relaxed)))
     }
 }
 
@@ -1369,42 +1390,49 @@ impl RelayCore {
         }
     }
 
-    /// Drop leases whose worker has not reported anything for LEASE_REAP,
-    /// freeing the slot and failing the still-waiting client, so a wedged
-    /// job cannot pin a worker's slot forever. Dec 22 2026: a reaped CHAT
-    /// lease that is still failover-eligible (nothing delivered, budget
-    /// left) is seamlessly reissued on another worker instead.
+    /// Every 15 seconds, reap the leases whose worker has gone silent for
+    /// LEASE_REAP (or that are older than LEASE_MAX).
     async fn reap_task(self: Arc<Self>) {
         let mut tick = tokio::time::interval(Duration::from_secs(15));
         loop {
             tick.tick().await;
-            let doomed: Vec<Arc<Lease>> = {
-                let core = self.lock();
-                core.jobs.values()
-                    .filter(|lease| lease.started.elapsed() > LEASE_REAP)
-                    .cloned()
-                    .collect()
-            };
-            for lease in doomed {
-                if self.failover_eligible(&lease) {
-                    // Nothing has reached this client in 315s; the reaper
-                    // still strikes the worker (a wedged machine must not
-                    // keep serving) but the caller gets a fresh attempt.
-                    let worker = {
-                        let core = self.lock();
-                        core.workers.get(&lease.worker).cloned()
-                    };
-                    if let Some(worker) = &worker {
-                        self.note_hang_failure(&lease, worker, "timeout");
-                        self.note_failure(worker, "relay_reaped");
-                    }
-                    self.set_outcome(&lease, "reaped");
-                    self.failover(&lease, "timeout", "The worker did not respond in time.").await;
-                } else {
-                    self.abandon(&lease);
-                    let _ = lease.session.tx.try_send(Downstream::Failed(RelayError::new(
-                        504, "timeout", "The worker did not respond in time.")));
+            self.reap(LEASE_REAP, LEASE_MAX).await;
+        }
+    }
+
+    /// Drop leases whose worker has not reported anything for `idle_limit`,
+    /// or that have run longer than `age_limit`, freeing the slot and
+    /// failing the still-waiting client, so a wedged job cannot pin a
+    /// worker's slot forever. Dec 22 2026: a reaped CHAT lease that is
+    /// still failover-eligible (nothing delivered, budget left) is
+    /// seamlessly reissued on another worker instead.
+    async fn reap(self: &Arc<Self>, idle_limit: Duration, age_limit: Duration) {
+        let doomed: Vec<Arc<Lease>> = {
+            let core = self.lock();
+            core.jobs.values()
+                .filter(|lease| lease.idle() > idle_limit || lease.started.elapsed() > age_limit)
+                .cloned()
+                .collect()
+        };
+        for lease in doomed {
+            if self.failover_eligible(&lease) {
+                // The worker went silent and nothing has reached the
+                // client yet; the reaper still strikes the worker (a wedged machine must not
+                // keep serving) but the caller gets a fresh attempt.
+                let worker = {
+                    let core = self.lock();
+                    core.workers.get(&lease.worker).cloned()
+                };
+                if let Some(worker) = &worker {
+                    self.note_hang_failure(&lease, worker, "timeout");
+                    self.note_failure(worker, "relay_reaped");
                 }
+                self.set_outcome(&lease, "reaped");
+                self.failover(&lease, "timeout", "The worker did not respond in time.").await;
+            } else {
+                self.abandon(&lease);
+                let _ = lease.session.tx.try_send(Downstream::Failed(RelayError::new(
+                    504, "timeout", "The worker did not respond in time.")));
             }
         }
     }
@@ -3379,6 +3407,7 @@ impl RelayCore {
             WorkerFrame::Register { .. } => {}
             WorkerFrame::Stats { id, tokens, seconds, prompt_tokens, cached_tokens, ttft_secs } => {
                 if let Some(lease) = self.lookup(worker_id, &id) {
+                    lease.touch();
                     let selection = lease.selection;
                     let snapshot = RelayStatsSnapshot {
                         tokens,
@@ -3422,6 +3451,7 @@ impl RelayCore {
             }
             WorkerFrame::Headers { id, status, content_type } => {
                 let Some(lease) = self.lookup(worker_id, &id) else { return };
+                lease.touch();
                 if lease.session.kind == JobKind::Probe {
                     // Probe answered: record the capability, release the lease.
                     let model = lease.session.model.clone();
@@ -3462,6 +3492,7 @@ impl RelayCore {
             }
             WorkerFrame::Chunk { id, data } => {
                 let Some(lease) = self.lookup(worker_id, &id) else { return };
+                lease.touch();
                 match STANDARD.decode(data.as_bytes()) {
                     Ok(bytes) if !bytes.is_empty() && bytes.len() <= CHUNK_SIZE => {
                         if self.hold_error_chunk(&lease, &bytes) {
@@ -6279,5 +6310,101 @@ mod client_gone_tests {
             .collect();
         assert!(jobs.is_empty(), "the replacement is not sent the job: {jobs:?}");
         assert!(core.lock().jobs.is_empty(), "no slot is held for the departed client");
+    }
+}
+
+#[cfg(test)]
+mod reaper_tests {
+    use super::*;
+    use super::stats_features_tests::{chat_session, fixture};
+
+    const IDLE: Duration = Duration::from_millis(200);
+
+    fn worker_with_rx(core: &Arc<RelayCore>)
+        -> (Arc<WorkerState>, mpsc::UnboundedReceiver<ServerFrame>) {
+        let (tx, rx) = mpsc::unbounded_channel();
+        let worker = core.attach(WorkerState::new(
+            "w1".to_string(), "alice".to_string(), 1,
+            vec!["m".to_string()], HashMap::new(), HashMap::new(), tx)).unwrap();
+        (worker, rx)
+    }
+
+    /// A lease on `worker` that has sent its headers and one content chunk,
+    /// so the client has seen bytes and the lease can no longer fail over.
+    async fn streaming_lease(core: &Arc<RelayCore>, worker: &Arc<WorkerState>)
+        -> (Arc<Lease>, mpsc::Receiver<Downstream>) {
+        let (session, rx) = chat_session(false);
+        let lease = {
+            let mut c = core.lock();
+            core.lease_locked(session, worker, Allocation::None, None, &mut c, None)
+        };
+        core.route(&worker.id, WorkerFrame::Headers {
+            id: lease.id.clone(), status: 200, content_type: "text/event-stream".to_string() }).await;
+        chunk(core, worker, &lease).await;
+        (lease, rx)
+    }
+
+    async fn chunk(core: &Arc<RelayCore>, worker: &WorkerState, lease: &Lease) {
+        core.route(&worker.id, WorkerFrame::Chunk {
+            id: lease.id.clone(), data: STANDARD.encode(b"data: x\n\n") }).await;
+    }
+
+    fn failed(rx: &mut mpsc::Receiver<Downstream>) -> Option<RelayError> {
+        std::iter::from_fn(|| rx.try_recv().ok()).find_map(|item| match item {
+            Downstream::Failed(err) => Some(err),
+            _ => None,
+        })
+    }
+
+    /// A long answer that keeps streaming outlives the idle limit: the
+    /// reaper measures silence, not total age. Before, a healthy job was
+    /// cut off once it had run for LEASE_REAP, however busy it was.
+    #[tokio::test]
+    async fn a_lease_that_keeps_streaming_is_not_reaped() {
+        let core = fixture("reap-streaming");
+        let (worker, _cmd) = worker_with_rx(&core);
+        let (lease, mut rx) = streaming_lease(&core, &worker).await;
+        for _ in 0..12 {
+            tokio::time::sleep(Duration::from_millis(50)).await;
+            chunk(&core, &worker, &lease).await;
+            core.reap(IDLE, LEASE_MAX).await;
+        }
+        assert!(lease.started.elapsed() > IDLE * 2, "the job ran well past the idle limit");
+        assert!(core.lock().jobs.contains_key(&lease.id), "the streaming job is kept");
+        assert!(!lease.abandoned.load(Ordering::Relaxed));
+        assert!(failed(&mut rx).is_none(), "the client gets no error");
+    }
+
+    /// A worker that goes silent mid-answer is reaped once it has been
+    /// quiet for the idle limit: the client gets a 504, the worker a Cancel.
+    #[tokio::test]
+    async fn a_silent_lease_is_reaped() {
+        let core = fixture("reap-silent");
+        let (worker, mut cmd) = worker_with_rx(&core);
+        let (lease, mut rx) = streaming_lease(&core, &worker).await;
+        core.reap(IDLE, LEASE_MAX).await;
+        assert!(!lease.abandoned.load(Ordering::Relaxed), "not silent long enough yet");
+        tokio::time::sleep(IDLE + Duration::from_millis(100)).await;
+        core.reap(IDLE, LEASE_MAX).await;
+        assert!(lease.abandoned.load(Ordering::Relaxed), "the silent job is given up");
+        assert_eq!(failed(&mut rx).map(|err| err.status), Some(504));
+        let cancelled = std::iter::from_fn(|| cmd.try_recv().ok())
+            .any(|frame| matches!(frame, ServerFrame::Cancel { ref id } if *id == lease.id));
+        assert!(cancelled, "the worker is told to stop");
+        core.route(&worker.id, WorkerFrame::Cancelled { id: lease.id.clone() }).await;
+        assert!(!core.lock().jobs.contains_key(&lease.id), "the slot is free again");
+    }
+
+    /// A job that never stops streaming is still reaped at the age cap.
+    #[tokio::test]
+    async fn a_lease_past_the_age_cap_is_reaped_even_while_streaming() {
+        let core = fixture("reap-age");
+        let (worker, _cmd) = worker_with_rx(&core);
+        let (lease, mut rx) = streaming_lease(&core, &worker).await;
+        tokio::time::sleep(Duration::from_millis(60)).await;
+        chunk(&core, &worker, &lease).await;
+        core.reap(LEASE_REAP, Duration::from_millis(50)).await;
+        assert!(lease.abandoned.load(Ordering::Relaxed), "the endless job is given up");
+        assert_eq!(failed(&mut rx).map(|err| err.status), Some(504));
     }
 }
