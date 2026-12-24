@@ -3326,7 +3326,9 @@ impl RelayCore {
         }
         let bytes = lease.accumulated.lock().unwrap_or_else(|e| e.into_inner()).clone();
         let text = String::from_utf8_lossy(&bytes);
-        let reply = if text.contains("data:") {
+        // Go by the content type the worker reported, not the body text: a
+        // JSON answer can mention "data:" (as in "metadata:").
+        let reply = if lease.streaming.load(Ordering::Relaxed) {
             assemble_stream_reply(&text)
         } else {
             assemble_plain_reply(&text)
@@ -7630,8 +7632,7 @@ mod record_tests {
         core.route(&worker.id, WorkerFrame::Chunk {
             id: lease.id.clone(), data: STANDARD.encode(body) }).await;
         core.route(&worker.id, WorkerFrame::End { id: lease.id.clone() }).await;
-        let kept = worker.record.lock().unwrap().is_some();
-        kept
+        worker.record.lock().unwrap().is_some()
     }
 
     /// A streaming answer that ends with the usage-only chunk the worker
@@ -7646,5 +7647,16 @@ mod record_tests {
             "usage": {"prompt_tokens": 5, "completion_tokens": 1, "total_tokens": 6}})));
         body.push_str("data: [DONE]\n\n");
         assert!(record_kept_after("record-usage-tail", true, "text/event-stream", body.as_bytes()).await);
+    }
+
+    /// A plain JSON answer is parsed as JSON even when its text contains
+    /// "data:" (here inside "metadata:"). Before, that text made the hub
+    /// treat it as a stream, fail to assemble it, and clear the record.
+    #[tokio::test]
+    async fn a_json_answer_mentioning_data_keeps_the_record() {
+        let body = serde_json::json!({"choices": [{"finish_reason": "stop",
+            "message": {"role": "assistant", "content": "Read the metadata: it lists the size."}}]});
+        assert!(record_kept_after("record-json-data", false, "application/json",
+            body.to_string().as_bytes()).await);
     }
 }
