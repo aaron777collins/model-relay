@@ -56,12 +56,13 @@ function refresh() {
   starts.push(now);
   return new Promise((resolve) => (refreshMs ? setTimeout(resolve, refreshMs) : resolve()));
 }
-function reset({ hidden = false, signedIn = true, slowMs = 0 } = {}) {
+// `view` is the panel on show: the console, the sign-in card or the landing page.
+function reset({ hidden = false, view = 'console', slowMs = 0 } = {}) {
   now = 0;
   timers = [];
   starts = [];
   refreshMs = slowMs;
-  panels = { console: { hidden: !signedIn }, signin: { hidden: signedIn } };
+  panels = { console: { hidden: view !== 'console' }, signin: { hidden: view !== 'signin' } };
   const listeners = [];
   document = {
     hidden,
@@ -90,10 +91,15 @@ function reset({ hidden = false, signedIn = true, slowMs = 0 } = {}) {
   await advance(30000);
   console.log(`hidden_again calls=${starts.length}`);
 
-  reset({ signedIn: false });
+  reset({ view: 'signin' });
   startPolling();
   await advance(30000);
   console.log(`signin_panel calls=${starts.length}`);
+
+  reset({ view: 'landing' });
+  startPolling();
+  await advance(30000);
+  console.log(`landing calls=${starts.length}`);
 
   reset({ slowMs: 5000 });
   startPolling();
@@ -128,6 +134,8 @@ fn dashboard_polling_rests_while_the_tab_is_hidden() {
         "hidden_again calls=1",
         // The sign-in form is up: nothing to poll for (unchanged behaviour).
         "signin_panel calls=0",
+        // Signed out on the landing page: /api/status would only answer 401.
+        "landing calls=0",
         // A 5 second status build pushes the next poll 15 seconds out.
         "slow starts=3000,23000,43000",
     ]);

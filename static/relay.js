@@ -1354,8 +1354,11 @@ async function refresh() {
     setText('connection', 'Live');
   } catch (error) {
     if (epoch !== sessionEpoch) return;
-    if (error.status === 401) loggedOut();
-    else if (!byId('signin').hidden) {
+    if (error.status === 401) {
+      // The session ended under the console. Already signed out (landing
+      // page or sign-in card): leave the page alone, they may be typing.
+      if (!byId('console').hidden) loggedOut();
+    } else if (!byId('signin').hidden) {
       setText('login-error', 'Relay temporarily unavailable.');
     } else if (byId('console').hidden) {
       showLanding();
@@ -1782,7 +1785,7 @@ function startPolling() {
   const POLL_MAX_MS = 30000;
   let timer = null;
   let polling = false;
-  const wanted = () => !byId('console').hidden || byId('signin').hidden;
+  const wanted = () => !byId('console').hidden;
   const poll = async () => {
     clearTimeout(timer);
     timer = null;
@@ -1811,5 +1814,17 @@ function startPolling() {
   if (!document.hidden) timer = setTimeout(poll, POLL_MS);
 }
 
-refresh();
+// First load: ask who is signed in. /api/me answers 200 either way, so a
+// signed-out visitor stays on the landing page without a 401 from
+// /api/status. A signed-in one goes straight to the console.
+async function start() {
+  try {
+    const me = await (await fetch('/api/me', { signal: AbortSignal.timeout(5000) })).json();
+    if (!me.authenticated) return;
+    applyRole(me.role, me.owner);
+  } catch { /* hub unreachable: refresh() reports it */ }
+  await refresh();
+}
+
+start();
 startPolling();
