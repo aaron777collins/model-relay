@@ -732,6 +732,25 @@ function fmtMs(value) {
   return `${value.toFixed(1)} ms`;
 }
 
+// Worker cell: the name of the worker that served (or failed) the request.
+// The entry carries the name on current hubs; an older hub sends only the
+// id, so look it up among connected workers. A worker that has since gone
+// shows a short id, with the full id on hover.
+function activityWorkerCell(item, workers) {
+  const id = item.worker;
+  if (!id) return '—';
+  const cell = document.createElement('span');
+  cell.title = id;
+  const name = item.worker_name || workers.find(worker => worker.id === id)?.name;
+  if (name) {
+    cell.textContent = name;
+  } else {
+    cell.textContent = id.slice(0, 8);
+    cell.title = `${id} (no longer connected)`;
+  }
+  return cell;
+}
+
 // "Find" cell: worker-selection time (acceptance -> assignment, includes any
 // queue wait). Older relay payloads lack select_ms — render "—" instead of
 // breaking the row, per the graceful-degradation contract.
@@ -1146,7 +1165,7 @@ function render(data) {
     const activityRows = (data.activity || []).map(item => row([
       time.format(item.timestamp * 1000), activityModelCell(item), activitySpeedCell(item),
       item.caller || 'guest', clientChip(item.client, item.cache_key),
-      item.worker || '—',
+      activityWorkerCell(item, workers),
       tag(String(item.status), item.status >= 300 ? 'warning' : ''),
       `${(item.ms || 0).toLocaleString()} ms`,
       activityFindCell(item), activityCacheCell(item),
@@ -1181,7 +1200,7 @@ function render(data) {
   const activityRows = (data.activity || []).map(item => row([
     time.format(item.timestamp * 1000), activityModelCell(item), activitySpeedCell(item),
     item.caller || 'guest', clientChip(item.client, item.cache_key),
-    item.worker || '—',
+    activityWorkerCell(item, workers),
     tag(String(item.status), item.status >= 300 ? 'warning' : ''),
     `${(item.ms || 0).toLocaleString()} ms`,
     activityFindCell(item), activityCacheCell(item),
