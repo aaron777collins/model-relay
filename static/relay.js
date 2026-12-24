@@ -77,6 +77,7 @@ function setLoginMode(mode) {
   byId('password').autocomplete = mode === 'signup' ? 'new-password' : 'current-password';
   byId('login-submit').textContent = mode === 'signup' ? 'Create account' : 'Sign in';
   setText('login-error', '');
+  byId('signin-resend-verify').hidden = true;
 }
 byId('mode-owner').addEventListener('click', () => setLoginMode('owner'));
 byId('mode-signup').addEventListener('click', () => setLoginMode('signup'));
@@ -1409,6 +1410,7 @@ byId('login').addEventListener('submit', async event => {
   const button = event.submitter;
   button.disabled = true;
   setText('login-error', '');
+  byId('signin-resend-verify').hidden = true;
   try {
     if (loginMode === 'signup') {
       const email = byId('login-email').value.trim();
@@ -1462,6 +1464,8 @@ byId('login').addEventListener('submit', async event => {
     await refresh();
   } catch (error) {
     setText('login-error', error.message);
+    // Right password, email not verified yet: offer a fresh link here.
+    byId('signin-resend-verify').hidden = error.code !== 'email_not_verified';
   } finally {
     button.disabled = false;
   }
@@ -1483,10 +1487,13 @@ document.addEventListener('click', event => {
 });
 
 // Dynamic signin-card buttons ("Resend verification email", "Back to sign in")
-// are created after page load, so direct listeners never find them — the old
-// byId('resend-verify')?.addEventListener() silently no-opped because the
-// button didn't exist yet, and "Back to sign in" had no handler at all.
-// Both are now handled via delegation. Dec 18.
+// are created after page load, so direct listeners never find them. The old
+// byId('resend-verify')?.addEventListener() silently did nothing because the
+// button did not exist yet, and "Back to sign in" had no handler at all.
+// Both are handled by delegation (Dec 18). There are two resend buttons: one
+// on the after-sign-up panel and one on the sign-in form, shown when a
+// sign-in is refused because the email is not verified. Each reports into
+// the message next to it.
 document.addEventListener('click', async event => {
   const button = event.target.closest('button');
   if (!button) return;
@@ -1497,7 +1504,9 @@ document.addEventListener('click', async event => {
     setText('login-error', '');
     return;
   }
-  if (button.id !== 'resend-verify') return;
+  const feedback = { 'resend-verify': 'signup-done-msg',
+    'signin-resend-verify': 'login-error' }[button.id];
+  if (!feedback) return;
   // Resend verification: re-uses the email typed on the login form.
   button.disabled = true;
   try {
@@ -1506,9 +1515,9 @@ document.addEventListener('click', async event => {
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({ email }),
       signal: AbortSignal.timeout(30000) })).json();
-    setText('signup-done-msg', result.message || 'Verification email sent.');
+    setText(feedback, result.message || 'Verification email sent.');
   } catch (error) {
-    setText('signup-done-msg', error.message);
+    setText(feedback, error.message);
   } finally {
     button.disabled = false;
   }

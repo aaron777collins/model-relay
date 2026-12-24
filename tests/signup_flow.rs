@@ -29,6 +29,7 @@ fn page_source() -> String {
         lift("function refresh(", "\n}\n"),
         lift("async function loadStatus(", "\n}\n"),
         lift("byId('login').addEventListener('submit'", "\n});\n"),
+        lift("document.addEventListener('click', async event => {", "\n});\n"),
     ].join("\n")
 }
 
@@ -44,6 +45,7 @@ let elements;
 let calls;
 let routes;
 let submitHandler;
+let clickHandler;
 function element(id, props = {}) {
   return {
     id, hidden: false, textContent: '', value: '', disabled: false, innerHTML: '',
@@ -59,13 +61,18 @@ function element(id, props = {}) {
   };
 }
 const byId = (id) => elements[id];
-const document = { createElement: () => element('') };
+const document = {
+  createElement: () => element(''),
+  addEventListener(type, fn) { if (type === 'click') clickHandler = fn; },
+};
 function setText(id, value) { byId(id).textContent = value; }
 function applyRole(role, owner) { mySession = { role, owner }; }
 function render() {}
 function showLanding() {}
-globalThis.fetch = async (path) => {
+let bodies = {};
+globalThis.fetch = async (path, options) => {
   calls.push(path);
+  bodies[path] = options?.body;
   const [status, body] = routes[path] || [404, {}];
   return { ok: status < 400, status, json: async () => body };
 };
@@ -75,7 +82,8 @@ function reset(mode) {
   calls = [];
   elements = { login: elements?.login };
   for (const id of ['login', 'login-error', 'login-email', 'password', 'signup-confirm',
-    'landing', 'console', 'signin', 'connection']) elements[id] ??= element(id);
+    'landing', 'console', 'signin', 'connection', 'signin-resend-verify']) elements[id] ??= element(id);
+  elements['signin-resend-verify'].hidden = true;
   elements.login.hidden = false;
   elements.landing.hidden = true;
   elements.console.hidden = true;
@@ -85,6 +93,10 @@ function reset(mode) {
 }
 const flush = () => new Promise((resolve) => setTimeout(resolve, 0));
 reset('owner');
+async function click(button) {
+  await clickHandler({ target: { closest: () => button } });
+  await flush();
+}
 async function submit() {
   const button = { disabled: false };
   await submitHandler({ preventDefault() {}, submitter: button });
@@ -119,6 +131,28 @@ const CASES: &str = r#"
   button = await submit();
   console.log(`signin calls=${calls.join(',')} console_hidden=${byId('console').hidden}`
     + ` password=${JSON.stringify(byId('password').value)} button_disabled=${button.disabled}`);
+
+  // Sign-in before the email is verified: say so, and offer a fresh link.
+  reset('owner');
+  routes = {
+    '/api/login-owner': [403, { error: { message: 'Please verify your email first.',
+      code: 'email_not_verified' } }],
+    '/api/resend-verification': [200, { message: 'Verification email sent.' }],
+  };
+  await submit();
+  const resend = byId('signin-resend-verify');
+  console.log(`unverified error=${byId('login-error').textContent} resend_shown=${!resend.hidden}`
+    + ` console_hidden=${byId('console').hidden}`);
+  calls = [];
+  await click(resend);
+  console.log(`resend calls=${calls.join(',')} body=${bodies['/api/resend-verification']}`
+    + ` msg=${byId('login-error').textContent}`
+    + ` button_disabled=${resend.disabled}`);
+
+  // A wrong password does not offer the resend link.
+  routes = { '/api/login-owner': [401, { error: { message: 'The email or password is not correct.' } }] };
+  await submit();
+  console.log(`wrong error=${byId('login-error').textContent} resend_shown=${!resend.hidden}`);
 })();
 "#;
 
@@ -146,5 +180,10 @@ fn signup_stays_on_the_check_your_email_panel() {
         // Sign-in is unchanged: log in, resolve the role, load the console.
         "signin calls=/api/login-owner,/api/me,/api/status console_hidden=false \
          password=\"\" button_disabled=false",
+        // Unverified: the reason shows and a resend link appears on the form.
+        "unverified error=Please verify your email first. resend_shown=true console_hidden=true",
+        "resend calls=/api/resend-verification body={\"email\":\"new@example.com\"} \
+         msg=Verification email sent. button_disabled=false",
+        "wrong error=The email or password is not correct. resend_shown=false",
     ]);
 }
