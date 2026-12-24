@@ -284,7 +284,11 @@ pub enum Downstream {
     Headers { status: u16, content_type: String },
     Chunk(Vec<u8>),
     End,
-    Moved,
+    /// The request was reissued on another worker (failover or owner
+    /// recall). Carries the replacement lease, so the api layer attributes
+    /// the response, the activity entry and its stats to the worker that
+    /// actually serves it, and cancels the right job if the client leaves.
+    Moved(Arc<Lease>),
     Failed(RelayError),
 }
 
@@ -442,6 +446,23 @@ fn selection_timing(find_start: Instant, queue_ms: f64, cache_ms: Option<f64>) -
     }
 }
 
+/// Fill activity entry `id` (0 = none) with a job's Stats values and the
+/// lease's selection timing. Applying it twice is harmless.
+fn enrich_activity(core: &mut Core, id: u64, tokens: u64, seconds: f64, ttft: Option<f64>,
+                   sel: Option<SelectionTiming>) {
+    if id == 0 {
+        return;
+    }
+    if let Some(entry) = core.activity.iter_mut().find(|entry| entry.id == id) {
+        entry.tokens = Some(tokens);
+        entry.secs = Some(seconds);
+        entry.ttft = ttft;
+        entry.queue_ms = sel.map(|s| s.queue_ms);
+        entry.select_ms = sel.map(|s| s.select_ms);
+        entry.cache_ms = sel.and_then(|s| s.cache_ms);
+    }
+}
+
 /// Per-request stats snapshot stashed on the lease when the worker's Stats
 /// frame arrives (Feature A: opt-in relay_stats SSE event).
 #[derive(Debug, Clone, Copy, Default)]
@@ -529,6 +550,16 @@ pub struct Lease {
     /// One-shot guard: exactly one failover per lease, even when two
     /// terminal paths (reaper + worker frame) race on the same lease.
     failovering: AtomicBool,
+}
+
+impl std::fmt::Debug for Lease {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Lease")
+            .field("id", &self.id)
+            .field("worker", &self.worker)
+            .field("attempt", &self.attempt)
+            .finish_non_exhaustive()
+    }
 }
 
 impl Lease {
@@ -2489,10 +2520,11 @@ impl RelayCore {
     }
 
     /// Seamless failover for a chat request whose worker died before any
-    /// content byte reached the client. Cancels the failed attempt's slot,
-    /// tells the still-waiting caller nothing (`Downstream::Moved` — the
-    /// api layer keeps waiting transparently), and reissues the SAME
-    /// session on another worker, excluding the one that just failed.
+    /// content byte reached the client. Cancels the failed attempt's slot
+    /// and reissues the SAME session on another worker, excluding the one
+    /// that just failed. The still-waiting caller only gets
+    /// `Downstream::Moved` with the replacement lease: the api layer keeps
+    /// waiting transparently and attributes the response to that worker.
     ///
     /// When no replacement slot can be reserved (or the request is
     /// ineligible / out of budget), the caller receives the ORIGINAL error:
@@ -2560,7 +2592,6 @@ impl RelayCore {
         // Cancellation mid-flight: the worker's KV cache may hold a partial
         // conversation — clear its record before any reuse.
         self.clear_record(&lease.worker);
-        let _ = session.tx.try_send(Downstream::Moved);
         match Box::pin(self.reserve(session.clone(), false, REISSUE_WAIT,
                                     Some(lease.worker.clone()))).await {
             Ok(job) => {
@@ -2568,6 +2599,9 @@ impl RelayCore {
                     let mut core = self.lock();
                     core.counters.reissued += 1;
                 }
+                // Before the job is sent, so it reaches the caller ahead of
+                // anything the replacement worker produces.
+                let _ = session.tx.try_send(Downstream::Moved(job.clone()));
                 let command = {
                     let core = self.lock();
                     core.workers.get(&job.worker).map(|w| w.cmd.clone())
@@ -2877,7 +2911,6 @@ impl RelayCore {
         if !self.cancel_for_preempt(lease).await {
             return;
         }
-        let _ = session.tx.try_send(Downstream::Moved);
         if !clean {
             self.fail_session(&session, RelayError::new(503, "preempted",
                 "The machine owner recalled this machine and its response had already begun."));
@@ -2890,6 +2923,7 @@ impl RelayCore {
                     let mut core = self.lock();
                     core.counters.reissued += 1;
                 }
+                let _ = session.tx.try_send(Downstream::Moved(job.clone()));
                 let command = {
                     let core = self.lock();
                     core.workers.get(&job.worker).map(|w| w.cmd.clone())
@@ -3655,19 +3689,24 @@ impl RelayCore {
     /// without a Stats frame keep their nulls.
     fn correlate_activity(&self, lease: &Arc<Lease>, tokens: u64, seconds: f64,
                           ttft: Option<f64>) {
-        let id = lease.activity_id.load(Ordering::Relaxed);
-        if id == 0 {
-            return;
-        }
-        let sel = lease.selection;
+        // The id is read under the core lock, the same lock link_activity
+        // writes it under: one of the two always sees the other's data.
         let mut core = self.lock();
-        if let Some(entry) = core.activity.iter_mut().find(|entry| entry.id == id) {
-            entry.tokens = Some(tokens);
-            entry.secs = Some(seconds);
-            entry.ttft = ttft;
-            entry.queue_ms = sel.map(|s| s.queue_ms);
-            entry.select_ms = sel.map(|s| s.select_ms);
-            entry.cache_ms = sel.and_then(|s| s.cache_ms);
+        let id = lease.activity_id.load(Ordering::Relaxed);
+        enrich_activity(&mut core, id, tokens, seconds, ttft, lease.selection);
+    }
+
+    /// Feature B: tie activity entry `id` to the lease that served it. The
+    /// worker's Stats frame can arrive before the api task records the
+    /// entry; its values are already in the lease's stats snapshot then, so
+    /// they are applied here instead of being lost.
+    pub fn link_activity(&self, lease: &Arc<Lease>, id: u64) {
+        let mut core = self.lock();
+        lease.activity_id.store(id, Ordering::Relaxed);
+        let snapshot = *lease.stats_snapshot.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(stats) = snapshot {
+            enrich_activity(&mut core, id, stats.tokens, stats.seconds, stats.ttft_secs,
+                            lease.selection);
         }
     }
 
@@ -5727,6 +5766,36 @@ mod stats_features_tests {
         let err = &core.status()["activity"][0];
         assert!(err["tokens"].is_null() && err["secs"].is_null() && err["ttft"].is_null());
         assert!(err["queue_ms"].is_null() && err["select_ms"].is_null() && err["cache_ms"].is_null());
+    }
+
+    #[test]
+    fn activity_entry_is_enriched_when_stats_arrive_before_it_is_recorded() {
+        let core = fixture("activity-stats-first");
+        let worker = attach_worker(&core, "alice", "w1");
+        let (session, _rx) = chat_session(false);
+        let lease = {
+            let mut c = core.lock();
+            core.lease_locked(session, &worker, Allocation::None, None, &mut c, None)
+        };
+        // The worker's Stats frame wins the race with the api task: route()
+        // stashes the snapshot, then record_stats finds no entry to enrich.
+        *lease.stats_snapshot.lock().unwrap() = Some(RelayStatsSnapshot {
+            tokens: 42, seconds: 2.5, ttft_secs: Some(0.5), ..Default::default()
+        });
+        core.record_stats(&lease, 42, 2.5, Some(5), None, Some(0.5));
+        // Only now does the api record the entry and link it to the lease.
+        let id = core.record_completion(Activity {
+            timestamp: epoch(), model: "m".into(), preference: "fast".into(),
+            caller: Some("alice".into()), client: None, cache_key: None,
+            status: 200, worker: worker.id.clone(), ms: 12,
+            id: 0, tokens: None, secs: None, ttft: None,
+            queue_ms: None, select_ms: None, cache_ms: None,
+        }, 200);
+        core.link_activity(&lease, id);
+        let entry = &core.status()["activity"][0];
+        assert_eq!(entry["tokens"], 42, "late link still picks up the stats: {entry}");
+        assert!((entry["secs"].as_f64().unwrap() - 2.5).abs() < 1e-9);
+        assert!((entry["ttft"].as_f64().unwrap() - 0.5).abs() < 1e-9);
     }
 
     #[test]

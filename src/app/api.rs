@@ -1,11 +1,10 @@
 use std::convert::Infallible;
 use std::sync::Arc;
-use std::sync::atomic::Ordering;
 use std::time::Instant;
 
 use axum::body::{to_bytes, Body};
 use axum::extract::{Request, State};
-use axum::http::{HeaderMap, StatusCode};
+use axum::http::{HeaderMap, HeaderValue, StatusCode};
 use axum::response::{IntoResponse, Response};
 use axum::Json;
 use futures::Stream;
@@ -100,11 +99,31 @@ fn record(state: &AppState, session: &Session, worker: &str, started: Instant, s
         select_ms: None,
         cache_ms: None,
     }, status);
-    // Feature B: remember the activity entry's id on the lease so the
-    // Stats frame can enrich that entry when it arrives.
+    // Feature B: tie the activity entry to the lease so its Stats frame
+    // enriches it, whichever of the two arrives first.
     if let Some(lease) = lease {
-        lease.activity_id.store(id, Ordering::Relaxed);
+        state.core.link_activity(lease, id);
     }
+}
+
+/// Name the worker that served (or failed) this request, so a client or an
+/// operator can find a misbehaving machine from the response alone:
+/// `X-Relay-Worker` (id), `X-Relay-Worker-Name`, and `X-Relay-Attempts`
+/// when failover needed more than one try.
+fn with_worker(mut response: Response, lease: &Lease) -> Response {
+    let headers = response.headers_mut();
+    if let Ok(value) = HeaderValue::from_str(&lease.worker) {
+        headers.insert("x-relay-worker", value);
+    }
+    // from_bytes allows non-ASCII names (sent as raw UTF-8 bytes) and only
+    // rejects control characters, in which case the header is left out.
+    if let Ok(value) = HeaderValue::from_bytes(lease.worker_name.as_bytes()) {
+        headers.insert("x-relay-worker-name", value);
+    }
+    if lease.attempt > 1 {
+        headers.insert("x-relay-attempts", HeaderValue::from(lease.attempt));
+    }
+    response
 }
 
 fn downstream_stream(rx: mpsc::Receiver<Downstream>, guard: LeaseGuard)
@@ -123,7 +142,7 @@ fn downstream_stream(rx: mpsc::Receiver<Downstream>, guard: LeaseGuard)
                     return None;
                 }
                 Some(Downstream::Failed(_)) => return None,
-                Some(Downstream::Moved) | Some(Downstream::Headers { .. }) => continue,
+                Some(Downstream::Moved(_)) | Some(Downstream::Headers { .. }) => continue,
                 None => return None,
             }
         }
@@ -347,50 +366,48 @@ pub async fn chat_completions(State(state): State<AppState>, request: Request) -
     };
     if let Err(err) = state.core.dispatch(&lease) {
         record(&state, &session, &lease.worker, started, err.status, Some(&lease));
-        return error_response(err);
+        return with_worker(error_response(err), &lease);
     }
-    decision_response(&state, &session, &lease, rx, started).await
+    decision_response(&state, &session, lease, rx, started).await
 }
 
-async fn decision_response(state: &AppState, session: &Session, lease: &Arc<Lease>,
+/// Wait for the worker's answer and turn it into the HTTP response. `lease`
+/// is the current attempt: a failover hands over the replacement lease
+/// (`Downstream::Moved`), and everything after that (the activity entry,
+/// its stats, the worker headers, cancelling on client disconnect) belongs
+/// to the replacement.
+async fn decision_response(state: &AppState, session: &Session, mut lease: Arc<Lease>,
                            mut rx: mpsc::Receiver<Downstream>, started: Instant) -> Response {
-    let (status, content_type, stream) = loop {
-        match tokio::time::timeout(crate::scheduling::JOB, rx.recv()).await {
-            Ok(Some(Downstream::Headers { status, content_type })) => {
-                record(state, session, &lease.worker, started, status, Some(lease));
-                let guard = LeaseGuard::new(state.core.clone(), lease.clone());
-                break (status, content_type, downstream_stream(rx, guard));
+    let (status, content_type) = loop {
+        let err = match tokio::time::timeout(crate::scheduling::JOB, rx.recv()).await {
+            Ok(Some(Downstream::Headers { status, content_type })) => break (status, content_type),
+            Ok(Some(Downstream::Moved(next))) => {
+                lease = next;
+                continue;
             }
-            Ok(Some(Downstream::Failed(err))) => {
-                record(state, session, &lease.worker, started, err.status, Some(lease));
-                return error_response(err);
-            }
-            Ok(Some(Downstream::Moved)) => continue,
-            Ok(Some(Downstream::Chunk(_))) | Ok(Some(Downstream::End)) => {
-                let err = state.core.backend_failed();
-                record(state, session, &lease.worker, started, err.status, Some(lease));
-                return error_response(err);
-            }
-            Ok(None) | Err(_) => {
-                let err = RelayError::new(504, "timeout", "The worker did not respond in time.");
-                record(state, session, &lease.worker, started, err.status, Some(lease));
-                return error_response(err);
-            }
-        }
+            Ok(Some(Downstream::Failed(err))) => err,
+            Ok(Some(Downstream::Chunk(_))) | Ok(Some(Downstream::End)) => state.core.backend_failed(),
+            Ok(None) | Err(_) => RelayError::new(504, "timeout", "The worker did not respond in time."),
+        };
+        record(state, session, &lease.worker, started, err.status, Some(&lease));
+        return with_worker(error_response(err), &lease);
     };
+    record(state, session, &lease.worker, started, status, Some(&lease));
+    let stream = downstream_stream(rx, LeaseGuard::new(state.core.clone(), lease.clone()));
     let status = StatusCode::from_u16(status).unwrap_or(StatusCode::BAD_GATEWAY);
-    let content_type = axum::http::HeaderValue::from_str(&content_type)
-        .unwrap_or_else(|_| axum::http::HeaderValue::from_static("application/octet-stream"));
-    let mut builder = Response::builder().status(status);
-    if let Some(map) = builder.headers_mut() {
-        map.insert(axum::http::header::CONTENT_TYPE, content_type);
-    }
-    match builder.body(Body::from_stream(stream)) {
-        Ok(response) => response,
+    let content_type = HeaderValue::from_str(&content_type)
+        .unwrap_or_else(|_| HeaderValue::from_static("application/octet-stream"));
+    match Response::builder()
+        .status(status)
+        .header(axum::http::header::CONTENT_TYPE, content_type)
+        .body(Body::from_stream(stream))
+    {
+        Ok(response) => with_worker(response, &lease),
         Err(_) => error_response(
             RelayError::new(500, "response_build", "Failed to build the response.")),
     }
 }
+
 #[cfg(test)]
 mod tests {
     use super::*;

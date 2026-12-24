@@ -3228,3 +3228,155 @@ async fn lone_oom_worker_returns_its_own_error_when_failover_finds_nobody() {
     w1.abort();
     let _ = std::fs::remove_file(&server.path);
 }
+
+/// HF-2 helpers: the worker id the hub assigned to a worker name.
+fn worker_id(server: &Server, name: &str) -> String {
+    worker_status(server, name)["id"].as_str().unwrap().to_string()
+}
+
+fn header(response: &reqwest::Response, name: &str) -> Option<String> {
+    response.headers().get(name).and_then(|v| v.to_str().ok()).map(str::to_string)
+}
+
+async fn post_chat(port: u16, bearer: &str, model: &str, pin: Option<&str>) -> reqwest::Response {
+    let mut request = reqwest::Client::new()
+        .post(format!("http://127.0.0.1:{port}/v1/chat/completions"))
+        .bearer_auth(bearer);
+    if let Some(pin) = pin {
+        request = request.header("X-Relay-Worker", pin);
+    }
+    request.json(&serde_json::json!({
+        "model": model,
+        "messages": [{ "role": "user", "content": "hi" }],
+        "stream": false,
+    })).send().await.unwrap()
+}
+
+/// HF-2: a successful response says which worker served it, so a bad
+/// machine can be found from the response alone. One attempt: no
+/// X-Relay-Attempts header.
+#[tokio::test]
+async fn response_names_the_serving_worker() {
+    let server = start_server("visibility-ok", &[("alice", "alice-password-1")]).await;
+    server.ledger.credit_owner_for_test("alice", 100_000.0);
+    let key = owner_api_key(server.port, "alice", "alice-password-1").await;
+    let (h_tx, mut h_rx) = mpsc::channel::<()>(1);
+    let w1 = tokio::spawn(fake_worker(
+        format!("ws://127.0.0.1:{}/worker", server.port), key.clone(),
+        "alice".to_string(), "w1-named".to_string(),
+        vec!["named-model".to_string()], HashMap::new(),
+        "hello".to_string(), h_tx));
+    h_rx.recv().await.unwrap();
+    wait_for_free_workers(&server, 1).await;
+
+    let response = post_chat(server.port, &key, "named-model", None).await;
+    assert_eq!(response.status(), 200);
+    assert_eq!(header(&response, "x-relay-worker"), Some(worker_id(&server, "w1-named")));
+    assert_eq!(header(&response, "x-relay-worker-name").as_deref(), Some("w1-named"));
+    assert_eq!(header(&response, "x-relay-attempts"), None, "first attempt served it");
+
+    w1.abort();
+    let _ = std::fs::remove_file(&server.path);
+}
+
+/// HF-2: a worker's own 4xx passed through to the caller still names the
+/// worker that produced it.
+#[tokio::test]
+async fn proxied_400_names_the_worker() {
+    let server = start_server("visibility-400", &[("alice", "alice-password-1")]).await;
+    server.ledger.credit_owner_for_test("alice", 100_000.0);
+    let key = owner_api_key(server.port, "alice", "alice-password-1").await;
+    let jobs = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let payload = r#"{"error":{"type":"invalid_request_error","message":"'temperature' must be between 0 and 2"}}"#;
+    let (b_tx, mut b_rx) = mpsc::channel::<()>(1);
+    let w1 = tokio::spawn(http_error_worker(
+        format!("ws://127.0.0.1:{}/worker", server.port), key.clone(),
+        "alice".to_string(), "w1-strict".to_string(), "strict-model".to_string(),
+        400, payload.to_string(), jobs.clone(), b_tx));
+    b_rx.recv().await.unwrap();
+    wait_for_free_workers(&server, 1).await;
+
+    let response = post_chat(server.port, &key, "strict-model", None).await;
+    assert_eq!(response.status(), 400);
+    assert_eq!(header(&response, "x-relay-worker"), Some(worker_id(&server, "w1-strict")));
+    assert_eq!(header(&response, "x-relay-worker-name").as_deref(), Some("w1-strict"));
+    assert_eq!(response.text().await.unwrap(), payload, "the body is unchanged");
+
+    w1.abort();
+    let _ = std::fs::remove_file(&server.path);
+}
+
+/// HF-2: a hub error (the worker failed and could not be replaced) names
+/// the worker that failed.
+#[tokio::test]
+async fn hub_error_names_the_failed_worker() {
+    let server = start_server("visibility-502", &[("alice", "alice-password-1")]).await;
+    server.ledger.credit_owner_for_test("alice", 100_000.0);
+    let key = owner_api_key(server.port, "alice", "alice-password-1").await;
+    let (s_tx, mut s_rx) = mpsc::channel::<()>(1);
+    let w1 = tokio::spawn(stalling_worker(
+        format!("ws://127.0.0.1:{}/worker", server.port), key.clone(),
+        "alice".to_string(), "w1-stall".to_string(), "failover-model".to_string(),
+        false, s_tx));
+    s_rx.recv().await.unwrap();
+    wait_for_free_workers(&server, 1).await;
+
+    let id = worker_id(&server, "w1-stall");
+    let response = post_chat(server.port, &key, "failover-model", Some(&id)).await;
+    assert_eq!(response.status(), 502);
+    assert_eq!(header(&response, "x-relay-worker"), Some(id));
+    assert_eq!(header(&response, "x-relay-worker-name").as_deref(), Some("w1-stall"));
+    let body: Value = response.json().await.unwrap();
+    assert_eq!(body["error"]["code"], "backend_error", "the error body is unchanged");
+
+    w1.abort();
+    let _ = std::fs::remove_file(&server.path);
+}
+
+/// HF-2: after a failover the response and the dashboard activity entry
+/// name the REPLACEMENT worker (not the one that failed), the attempt count
+/// is reported, and the activity entry is enriched with the replacement's
+/// stats.
+#[tokio::test]
+async fn failover_attributes_the_replacement_worker() {
+    let server = start_server("visibility-failover", &[("alice", "alice-password-1")]).await;
+    server.ledger.credit_owner_for_test("alice", 100_000.0);
+    let key = owner_api_key(server.port, "alice", "alice-password-1").await;
+    let (s_tx, mut s_rx) = mpsc::channel::<()>(1);
+    let (h_tx, mut h_rx) = mpsc::channel::<()>(1);
+    // "w1-stall" sorts first, so the request lands there and fails over.
+    let w1 = tokio::spawn(stalling_worker(
+        format!("ws://127.0.0.1:{}/worker", server.port), key.clone(),
+        "alice".to_string(), "w1-stall".to_string(), "failover-model".to_string(),
+        true, s_tx));
+    let w2 = tokio::spawn(fake_worker(
+        format!("ws://127.0.0.1:{}/worker", server.port), key.clone(),
+        "alice".to_string(), "w2-well".to_string(),
+        vec!["failover-model".to_string()], HashMap::new(),
+        "healthy reply from w2".to_string(), h_tx));
+    s_rx.recv().await.unwrap();
+    h_rx.recv().await.unwrap();
+    wait_for_free_workers(&server, 2).await;
+
+    let response = post_chat(server.port, &key, "failover-model", None).await;
+    assert_eq!(response.status(), 200);
+    let healthy = worker_id(&server, "w2-well");
+    assert_eq!(header(&response, "x-relay-worker"), Some(healthy.clone()));
+    assert_eq!(header(&response, "x-relay-worker-name").as_deref(), Some("w2-well"));
+    assert_eq!(header(&response, "x-relay-attempts").as_deref(), Some("2"));
+    let body: Value = response.json().await.unwrap();
+    assert_eq!(body["choices"][0]["message"]["content"], "healthy reply from w2");
+
+    let mut entry = Value::Null;
+    for _ in 0..100 {
+        entry = server.core.status()["activity"][0].clone();
+        if !entry["tokens"].is_null() { break; }
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+    }
+    assert_eq!(entry["worker"], healthy, "activity names the worker that served: {entry}");
+    assert_eq!(entry["tokens"], 10, "the replacement's stats enrich the entry: {entry}");
+
+    w1.abort();
+    w2.abort();
+    let _ = std::fs::remove_file(&server.path);
+}
