@@ -443,6 +443,7 @@ async fn main() -> Result<()> {
 
     let mut backoff = Duration::from_secs(1);
     loop {
+        let started = Instant::now();
         let pause = match run_connection(&endpoint, &cli, &password, &name, slots, &advert,
                                          &detector, &busy).await {
             Ok(Ended::BackendChanged) => {
@@ -455,8 +456,9 @@ async fn main() -> Result<()> {
                 None
             }
             Ok(Ended::Dropped) => {
-                tracing::warn!("disconnected from the relay; reconnecting");
-                backoff = Duration::from_secs(1);
+                backoff = backoff_after_drop(backoff, started.elapsed());
+                tracing::warn!("disconnected from the relay; reconnecting in about {}s",
+                               backoff.as_secs());
                 Some(backoff)
             }
             Err(err) => match err.downcast_ref::<Rejected>() {
@@ -477,7 +479,7 @@ async fn main() -> Result<()> {
             },
         };
         if let Some(pause) = pause {
-            tokio::time::sleep(pause).await;
+            tokio::time::sleep(jittered(pause, random_roll())).await;
             backoff = (backoff * 2).min(MAX_BACKOFF);
         }
         // Every (re)connect registers what the backend serves now, so a
@@ -701,6 +703,35 @@ enum Ended {
 
 /// The longest pause between attempts to reach the relay.
 const MAX_BACKOFF: Duration = Duration::from_secs(30);
+
+/// A session at least this long counts as healthy, so the next drop
+/// starts the backoff again from one second.
+const STABLE_SESSION: Duration = Duration::from_secs(30);
+
+/// The pause before reconnecting after the relay dropped a session that
+/// lasted `session`. A short session keeps the current backoff, so a hub
+/// that closes sessions right after registering is not reconnected to
+/// every second.
+fn backoff_after_drop(backoff: Duration, session: Duration) -> Duration {
+    if session >= STABLE_SESSION {
+        Duration::from_secs(1)
+    } else {
+        backoff
+    }
+}
+
+/// `delay` plus 0 to 25% of it, picked by `roll` in [0, 1], so workers
+/// that lost the same hub do not all come back in the same second.
+fn jittered(delay: Duration, roll: f64) -> Duration {
+    delay.mul_f64(1.0 + 0.25 * roll.clamp(0.0, 1.0))
+}
+
+/// A random number in [0, 1), from the 53 random low bits of a v4 UUID.
+fn random_roll() -> f64 {
+    const BITS: u32 = 53;
+    let (_, low) = uuid::Uuid::new_v4().as_u64_pair();
+    (low & ((1 << BITS) - 1)) as f64 / (1u64 << BITS) as f64
+}
 
 /// How long the worker waits for the hub to answer its registration.
 const REGISTER_TIMEOUT: Duration = Duration::from_secs(20);
@@ -1377,8 +1408,9 @@ fn tool_call_has_text(call: &Value) -> bool {
 
 #[cfg(test)]
 mod tests {
-    use super::{await_registration, backend_answers, clean_hostname, delta_tokens,
-                detect_models, error_chain, parse_decode_idle_secs, proxy_job,
+    use super::{await_registration, backend_answers, backoff_after_drop, clean_hostname,
+                delta_tokens, detect_models, error_chain, jittered, parse_decode_idle_secs,
+                proxy_job, random_roll, MAX_BACKOFF,
                 resolve_hostname, valid_server, worker_endpoint, Advert, Detector, Rejected,
                 StreamUsage, UsageTailFilter, watch_health};
     use std::time::{Duration, Instant};
@@ -2115,5 +2147,49 @@ mod tests {
         assert!(valid_server("wss://relay.example.com/worker"));
         assert!(!valid_server("ws://relay.example.com/"));
         assert!(!valid_server("http://127.0.0.1:8395/"));
+    }
+
+    /// The pauses a worker takes when the relay keeps dropping sessions
+    /// that each last `session`, as the reconnect loop in main computes them.
+    fn drop_pauses(session: Duration, drops: usize) -> Vec<u64> {
+        let mut backoff = Duration::from_secs(1);
+        (0..drops).map(|_| {
+            backoff = backoff_after_drop(backoff, session);
+            let pause = backoff;
+            backoff = (backoff * 2).min(MAX_BACKOFF);
+            pause.as_secs()
+        }).collect()
+    }
+
+    #[test]
+    fn short_sessions_keep_doubling_the_reconnect_backoff() {
+        // A hub that registers the worker and closes at once must not get
+        // a reconnect, a benchmark and probes every second.
+        assert_eq!(drop_pauses(Duration::from_secs(2), 7), vec![1, 2, 4, 8, 16, 30, 30]);
+        assert_eq!(drop_pauses(Duration::from_millis(29_999), 3), vec![1, 2, 4]);
+    }
+
+    #[test]
+    fn a_session_of_30s_or_more_resets_the_reconnect_backoff() {
+        assert_eq!(drop_pauses(Duration::from_secs(30), 3), vec![1, 1, 1]);
+        assert_eq!(backoff_after_drop(MAX_BACKOFF, Duration::from_secs(3600)),
+                   Duration::from_secs(1));
+        assert_eq!(backoff_after_drop(Duration::from_secs(8), Duration::from_secs(5)),
+                   Duration::from_secs(8));
+    }
+
+    #[test]
+    fn reconnect_jitter_adds_up_to_a_quarter() {
+        let delay = Duration::from_secs(8);
+        assert_eq!(jittered(delay, 0.0), delay);
+        assert_eq!(jittered(delay, 0.5), Duration::from_secs(9));
+        assert!(jittered(delay, 0.999_999) < Duration::from_secs(10));
+        // Rolls out of range are clamped, never a longer or negative pause.
+        assert_eq!(jittered(delay, -1.0), delay);
+        assert_eq!(jittered(delay, 7.0), Duration::from_secs(10));
+        let rolls: Vec<f64> = (0..200).map(|_| random_roll()).collect();
+        assert!(rolls.iter().all(|roll| (0.0..1.0).contains(roll)));
+        // Workers that lost the same hub must not all pick the same pause.
+        assert!(rolls.iter().any(|roll| (roll - rolls[0]).abs() > 1e-9));
     }
 }
