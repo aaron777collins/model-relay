@@ -2171,7 +2171,8 @@ impl RelayCore {
                     .filter(|w| {
                         // Bad workers are out of circulation while suspended.
                         // Once the suspension decays they stay eligible, but
-                        // the next failure re-suspends instantly (failures>0).
+                        // rank last while they hold strikes, and the next
+                        // failure re-suspends instantly (failures>0).
                         let until = w.suspended_until.load(Ordering::Relaxed);
                         until <= now
                     })
@@ -2262,7 +2263,10 @@ impl RelayCore {
                 // Prefix-match routing: score each eligible worker by the
                 // longest conversation prefix its last successful request
                 // shares with this one (from index zero, scope-checked).
-                // Highest score wins; ties (including all-zero) break by
+                // Workers with fewer strikes come first, so one that just
+                // failed (its record is cleared, so it would otherwise look
+                // never-used) is a last resort, not the next pick. Then the
+                // highest score wins; ties (including all-zero) break by
                 // least recently dispatched, never-used workers first.
                 // Owner-first still applies as the primary partition.
                 let incoming: Option<&Vec<serde_json::Value>> =
@@ -2283,8 +2287,14 @@ impl RelayCore {
                     w.record.lock().unwrap_or_else(|e| e.into_inner())
                         .as_ref().map(|r| r.dispatched).unwrap_or(0.0)
                 };
-                let rank = |w: &WorkerState| -> (std::cmp::Reverse<usize>, f64, String) {
-                    (std::cmp::Reverse(score_of(w)), dispatch_of(w), w.name.clone())
+                let rank = |w: &WorkerState| -> (u32, std::cmp::Reverse<usize>, f64, String) {
+                    (w.failures.load(Ordering::Relaxed), std::cmp::Reverse(score_of(w)),
+                     dispatch_of(w), w.name.clone())
+                };
+                let by_rank = |a: &Arc<WorkerState>, b: &Arc<WorkerState>| {
+                    let (ka, kb) = (rank(a), rank(b));
+                    ka.0.cmp(&kb.0).then(ka.1.cmp(&kb.1))
+                        .then(ka.2.total_cmp(&kb.2)).then(ka.3.cmp(&kb.3))
                 };
                 let mut own: Vec<Arc<WorkerState>> = Vec::new();
                 let mut rest: Vec<Arc<WorkerState>> = Vec::new();
@@ -2299,14 +2309,8 @@ impl RelayCore {
                     }
                 }
                 let cache_started = Instant::now();
-                own.sort_by(|a, b| {
-                    let (ka, kb) = (rank(a), rank(b));
-                    ka.0.cmp(&kb.0).then(ka.1.total_cmp(&kb.1)).then(ka.2.cmp(&kb.2))
-                });
-                rest.sort_by(|a, b| {
-                    let (ka, kb) = (rank(a), rank(b));
-                    ka.0.cmp(&kb.0).then(ka.1.total_cmp(&kb.1)).then(ka.2.cmp(&kb.2))
-                });
+                own.sort_by(by_rank);
+                rest.sort_by(by_rank);
                 // Prefix/cache-match timing only when there were incoming
                 // messages to match against (null otherwise, e.g. pinned
                 // routing or a body without messages).
@@ -6017,6 +6021,32 @@ mod strike_tests {
         let lease = lease_for(&core, &worker);
         core.route(&worker.id, WorkerFrame::End { id: lease.id.clone() }).await;
         assert_eq!(strikes(&worker), 1);
+    }
+
+    /// A worker with strikes ranks after a clean one. Before, a failure
+    /// cleared the worker's record, its dispatch time read as 0.0 and it
+    /// sorted FIRST, so a worker that kept failing (the OOM worker) kept
+    /// getting picked over a healthy one that had served recently.
+    #[tokio::test]
+    async fn a_striked_worker_ranks_after_a_clean_one() {
+        let core = fixture("strike-rank");
+        let clean = attach_worker(&core, "alice", "clean");
+        let striked = attach_worker(&core, "alice", "striked");
+        *clean.record.lock().unwrap() = Some(crate::routing::WorkerRecord::new(
+            (Some("alice".to_string()), "m".to_string()), Vec::new(), None, epoch()));
+        core.note_failure(&striked, "test");
+        core.note_failure(&striked, "test");
+        assert!(!suspended(&striked), "two strikes do not suspend");
+
+        let (session, _rx) = chat_session(false);
+        let lease = core.reserve(session, false, Duration::from_millis(50), None).await.unwrap();
+        assert_eq!(lease.worker, clean.id, "the clean worker is preferred");
+
+        // Still eligible as a last resort.
+        let (session, _rx) = chat_session(false);
+        let lease = core.reserve(session, false, Duration::from_millis(50), Some(clean.id.clone()))
+            .await.unwrap();
+        assert_eq!(lease.worker, striked.id, "a striked worker still serves when it is the only one");
     }
 
     /// Control: a real response (Headers, then End) clears strikes and the
