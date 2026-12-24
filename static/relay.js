@@ -87,7 +87,10 @@ byId('mode-signup').addEventListener('click', () => setLoginMode('signup'));
 function applyRole(role, owner) {
   mySession = { role, owner };
   const admin = role === 'admin';
-  byId('nav-mystats').hidden = admin && !owner;
+  // My stats comes only with the scoped payload (my_stats), so an admin,
+  // even one listed in RELAY_ADMIN_OWNERS, sees neither the link nor the
+  // section.
+  byId('nav-mystats').hidden = admin;
   byId('mystats').hidden = admin;
   byId('nav-owners').hidden = !admin;
   byId('owners').hidden = !admin;
@@ -118,9 +121,11 @@ function applyRole(role, owner) {
   }
   // Key owner select: scoped users create keys for themselves only.
   byId('key-owner').hidden = !admin;
-  byId('identity-line').textContent = owner
-    ? `Signed in as ${owner} — your own stats and capacity`
-    : 'Owner-prioritized capacity and request activity';
+  byId('identity-line').textContent = !owner
+    ? 'Owner-prioritized capacity and request activity'
+    : admin
+      ? `Signed in as ${owner} (admin): every owner's capacity and request activity`
+      : `Signed in as ${owner}: your own stats and capacity`;
 }
 
 function tag(label, style = '') {
