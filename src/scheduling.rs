@@ -2455,46 +2455,34 @@ impl RelayCore {
                 // Owner-first still applies as the primary partition.
                 let incoming: Option<&Vec<serde_json::Value>> =
                     session.body.get("messages").and_then(serde_json::Value::as_array);
-                let score_of = |w: &WorkerState| -> usize {
+                // Each worker's rank key is computed once: the prefix match
+                // walks the whole stored conversation and runs under the
+                // core lock, so the comparator must not redo it.
+                let rank_key = |w: &WorkerState| -> (u32, std::cmp::Reverse<usize>, f64) {
                     let record = w.record.lock().unwrap_or_else(|e| e.into_inner());
                     let record = record.as_ref();
-                    if !same_scope(record, session.caller.as_deref(), &session.model) {
-                        return 0;
-                    }
-                    let record = record.filter(|r| epoch() - r.dispatched <= RECORD_TTL);
-                    match incoming {
-                        Some(messages) => matching_prefix(record, messages),
-                        None => 0,
-                    }
-                };
-                let dispatch_of = |w: &WorkerState| -> f64 {
-                    w.record.lock().unwrap_or_else(|e| e.into_inner())
-                        .as_ref().map(|r| r.dispatched).unwrap_or(0.0)
-                };
-                let rank = |w: &WorkerState| -> (u32, std::cmp::Reverse<usize>, f64, String) {
-                    (w.failures.load(Ordering::Relaxed), std::cmp::Reverse(score_of(w)),
-                     dispatch_of(w), w.name.clone())
-                };
-                let by_rank = |a: &Arc<WorkerState>, b: &Arc<WorkerState>| {
-                    let (ka, kb) = (rank(a), rank(b));
-                    ka.0.cmp(&kb.0).then(ka.1.cmp(&kb.1))
-                        .then(ka.2.total_cmp(&kb.2)).then(ka.3.cmp(&kb.3))
-                };
-                let mut own: Vec<Arc<WorkerState>> = Vec::new();
-                let mut rest: Vec<Arc<WorkerState>> = Vec::new();
-                for worker in &eligible {
-                    let mine = session.caller.as_deref()
-                        .map(|caller| caller == worker.owner.as_str())
-                        .unwrap_or(false);
-                    if mine {
-                        own.push(worker.clone());
+                    let dispatched = record.map(|r| r.dispatched).unwrap_or(0.0);
+                    let score = if same_scope(record, session.caller.as_deref(), &session.model) {
+                        let fresh = record.filter(|r| epoch() - r.dispatched <= RECORD_TTL);
+                        incoming.map(|messages| matching_prefix(fresh, messages)).unwrap_or(0)
                     } else {
-                        rest.push(worker.clone());
-                    }
-                }
+                        0
+                    };
+                    (w.failures.load(Ordering::Relaxed), std::cmp::Reverse(score), dispatched)
+                };
+                let ranked = |workers: Vec<Arc<WorkerState>>| -> Vec<Arc<WorkerState>> {
+                    let mut keyed: Vec<_> = workers.into_iter().map(|w| (rank_key(&w), w)).collect();
+                    keyed.sort_by(|(ka, a), (kb, b)| {
+                        ka.0.cmp(&kb.0).then(ka.1.cmp(&kb.1))
+                            .then(ka.2.total_cmp(&kb.2)).then_with(|| a.name.cmp(&b.name))
+                    });
+                    keyed.into_iter().map(|(_, w)| w).collect()
+                };
+                let (own, rest): (Vec<Arc<WorkerState>>, Vec<Arc<WorkerState>>) = eligible.into_iter()
+                    .partition(|worker| session.caller.as_deref() == Some(worker.owner.as_str()));
                 let cache_started = Instant::now();
-                own.sort_by(by_rank);
-                rest.sort_by(by_rank);
+                let own = ranked(own);
+                let rest = ranked(rest);
                 // Prefix/cache-match timing only when there were incoming
                 // messages to match against (null otherwise, e.g. a body
                 // without messages).
@@ -7721,5 +7709,64 @@ mod record_tests {
             "message": {"role": "assistant", "content": "Read the metadata: it lists the size."}}]});
         assert!(record_kept_after("record-json-data", false, "application/json",
             body.to_string().as_bytes()).await);
+    }
+}
+
+#[cfg(test)]
+mod rank_tests {
+    use super::*;
+    use super::stats_features_tests::{attach_worker, fixture};
+    use crate::routing::MATCH_CALLS;
+    use serde_json::json;
+
+    /// Give `worker` a record of the first `len` messages of `conversation`,
+    /// in `caller`'s scope, dispatched `age` seconds ago.
+    fn warm(worker: &WorkerState, caller: &str, conversation: &[serde_json::Value], len: usize, age: f64) {
+        *worker.record.lock().unwrap() = Some(WorkerRecord::new(
+            (Some(caller.to_string()), "m".to_string()),
+            conversation[..len].to_vec(), None, epoch() - age));
+    }
+
+    /// Ranking runs the prefix match once per worker, not once per
+    /// comparison, and still orders by score (highest first), then least
+    /// recently dispatched, then name. Before, the sort comparator re-ran
+    /// the full prefix match for both sides of every comparison, all under
+    /// the core lock.
+    #[tokio::test]
+    async fn reserve_matches_each_worker_once_and_keeps_the_order() {
+        let core = fixture("rank-once");
+        let conversation: Vec<serde_json::Value> = (0..4)
+            .map(|i| json!({"role": "user", "content": format!("message {i}")}))
+            .collect();
+        let names = ["w-a", "w-b", "w-c", "w-d", "w-e", "w-f", "w-h"];
+        let workers: HashMap<&str, Arc<WorkerState>> = names.iter()
+            .map(|name| (*name, attach_worker(&core, "alice", name)))
+            .collect();
+        warm(&workers["w-a"], "alice", &conversation, 3, 50.0);
+        warm(&workers["w-b"], "alice", &conversation, 3, 100.0);
+        warm(&workers["w-c"], "alice", &conversation, 1, 10.0);
+        warm(&workers["w-d"], "alice", &conversation, 1, 10.0);
+        warm(&workers["w-f"], "alice", &conversation, 4, 5.0);
+        // Another caller's record scores zero; w-e has no record at all.
+        warm(&workers["w-h"], "carol", &conversation, 4, 200.0);
+        let in_scope = 5;
+
+        let mut order = Vec::new();
+        let mut leases = Vec::new();
+        for attempt in 0..names.len() {
+            let (session, _rx) = Session::with_pin(
+                None, Some("alice".to_string()), None, 0, "fast".to_string(), None, false,
+                "m".to_string(), json!({"messages": conversation}), JobKind::Chat, false);
+            MATCH_CALLS.with(|calls| calls.set(0));
+            let lease = core.reserve(session, false, Duration::from_millis(100), None)
+                .await.expect("a free worker");
+            if attempt == 0 {
+                assert_eq!(MATCH_CALLS.with(|calls| calls.get()), in_scope,
+                    "one prefix match per in-scope worker");
+            }
+            order.push(core.lock().workers[&lease.worker].name.clone());
+            leases.push(lease);
+        }
+        assert_eq!(order, ["w-f", "w-b", "w-a", "w-c", "w-d", "w-e", "w-h"]);
     }
 }
