@@ -3389,10 +3389,24 @@ enum JobMode {
     /// Send streaming Headers and one content chunk, then nothing more:
     /// the backend is mid-generation.
     StreamThenHold,
+    /// Send Headers 200 (SSE, or JSON when `sse` is false) and one chunk,
+    /// then stop the way `ending` says.
+    Partial { sse: bool, ending: Ending },
 }
 
-/// Fake worker that never finishes a real chat job (see `JobMode`) and
-/// counts every Cancel it receives, acknowledging each with Cancelled.
+/// How a `JobMode::Partial` answer stops after its first chunk.
+#[derive(Clone, Copy)]
+enum Ending {
+    /// A normal End frame: the answer is complete.
+    End,
+    /// An Error frame: the backend broke mid-answer.
+    Error,
+    /// Close the websocket: the worker died mid-answer.
+    HangUp,
+}
+
+/// Fake worker that answers a real chat job as `JobMode` says and counts
+/// every Cancel it receives, acknowledging each with Cancelled.
 /// Benchmarks and vision probes are answered at once, so they settle.
 #[allow(clippy::too_many_arguments)]
 async fn cancel_counting_worker(url: String, bearer: String, owner: String, name: String,
@@ -3427,6 +3441,7 @@ async fn cancel_counting_worker(url: String, bearer: String, owner: String, name
         match ws.next().await {
             Some(Ok(Message::Text(text))) => {
                 let Ok(frame) = serde_json::from_str::<ServerFrame>(&text) else { continue };
+                let mut hang_up = false;
                 let frames: Vec<WorkerFrame> = match frame {
                     ServerFrame::Job { id, body } => {
                         let max_tokens = body.get("max_tokens").and_then(Value::as_u64);
@@ -3452,6 +3467,27 @@ async fn cancel_counting_worker(url: String, bearer: String, owner: String, name
                                     WorkerFrame::Chunk { id, data: STANDARD.encode(
                                         b"data: {\"choices\":[{\"delta\":{\"content\":\"hi\"}}]}\n\n") },
                                 ],
+                                JobMode::Partial { sse, ending } => {
+                                    let (content_type, chunk): (&str, &[u8]) = if sse {
+                                        ("text/event-stream",
+                                         b"data: {\"choices\":[{\"delta\":{\"content\":\"hi\"}}]}\n\n")
+                                    } else {
+                                        ("application/json", b"{\"choices\":[{\"message\":")
+                                    };
+                                    let mut frames = vec![
+                                        WorkerFrame::Headers { id: id.clone(), status: 200,
+                                            content_type: content_type.to_string() },
+                                        WorkerFrame::Chunk { id: id.clone(),
+                                            data: STANDARD.encode(chunk) },
+                                    ];
+                                    match ending {
+                                        Ending::End => frames.push(WorkerFrame::End { id }),
+                                        Ending::Error => frames.push(WorkerFrame::Error {
+                                            id, reason: Some("stall".to_string()) }),
+                                        Ending::HangUp => hang_up = true,
+                                    }
+                                    frames
+                                }
                             }
                         }
                     }
@@ -3464,6 +3500,10 @@ async fn cancel_counting_worker(url: String, bearer: String, owner: String, name
                 for frame in frames {
                     if ws.send(Message::text(serde_json::to_string(&frame).unwrap()))
                         .await.is_err() { return; }
+                }
+                if hang_up {
+                    let _ = ws.flush().await;
+                    return;
                 }
             }
             Some(Ok(Message::Ping(payload))) => {
@@ -3651,4 +3691,88 @@ async fn client_disconnect_during_prefill_after_failover_cancels_the_replacement
     w1.abort();
     w2.abort();
     let _ = std::fs::remove_file(&server.path);
+}
+
+/// Start a streaming chat request on a `JobMode::Partial` worker and read
+/// the whole body. Returns the bytes that arrived and whether the body
+/// ended with a transport error (an aborted response) instead of cleanly.
+async fn read_partial_answer(ending: Ending, sse: bool) -> (String, bool) {
+    let tag = format!("partial-{}-{}", if sse { "sse" } else { "json" }, match ending {
+        Ending::End => "end", Ending::Error => "error", Ending::HangUp => "hangup" });
+    let server = start_server(&tag, &[("alice", "alice-password-1")]).await;
+    server.ledger.credit_owner_for_test("alice", 100_000.0);
+    let key = owner_api_key(server.port, "alice", "alice-password-1").await;
+    let cancels = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let (h_tx, mut h_rx) = mpsc::channel::<()>(1);
+    let w1 = tokio::spawn(cancel_counting_worker(
+        format!("ws://127.0.0.1:{}/worker", server.port), key.clone(),
+        "alice".to_string(), "w1-partial".to_string(), 2, "partial-model".to_string(),
+        JobMode::Partial { sse, ending }, cancels, h_tx));
+    h_rx.recv().await.unwrap();
+    wait_for_free_workers(&server, 1).await;
+
+    let response = reqwest::Client::new()
+        .post(format!("http://127.0.0.1:{}/v1/chat/completions", server.port))
+        .bearer_auth(&key)
+        .json(&serde_json::json!({
+            "model": "partial-model",
+            "messages": [{ "role": "user", "content": "answer please" }],
+            "stream": sse,
+        }))
+        .send().await.unwrap();
+    assert_eq!(response.status(), 200, "the answer began, so the headers say 200");
+    let mut body = response.bytes_stream();
+    let mut text = Vec::new();
+    let mut aborted = false;
+    loop {
+        match tokio::time::timeout(std::time::Duration::from_secs(5), body.next()).await
+            .expect("the body ends within 5 seconds") {
+            Some(Ok(bytes)) => text.extend_from_slice(&bytes),
+            Some(Err(_)) => { aborted = true; break; }
+            None => break,
+        }
+    }
+
+    w1.abort();
+    let _ = std::fs::remove_file(&server.path);
+    (String::from_utf8_lossy(&text).into_owned(), aborted)
+}
+
+/// HF-5, control: a complete answer ends cleanly, with no error event.
+#[tokio::test]
+async fn complete_stream_ends_cleanly() {
+    let (text, aborted) = read_partial_answer(Ending::End, true).await;
+    assert!(!aborted, "a complete answer is not aborted: {text}");
+    assert!(text.contains("\"hi\""), "the content arrived: {text}");
+    assert!(!text.contains("\"error\""), "no error event on success: {text}");
+}
+
+/// HF-5: a worker Error frame after the 200 headers ends an SSE answer
+/// with an error event and an aborted body, so the client can tell the
+/// answer was cut short.
+#[tokio::test]
+async fn stream_error_after_headers_is_signalled() {
+    let (text, aborted) = read_partial_answer(Ending::Error, true).await;
+    assert!(text.contains("\"hi\""), "the content before the failure arrived: {text}");
+    assert!(text.contains("data: {\"error\":"), "an SSE error event follows: {text}");
+    assert!(text.contains("backend_error"), "the event says why: {text}");
+    assert!(aborted, "the body is aborted, not ended cleanly: {text}");
+}
+
+/// HF-5: a worker that disconnects mid-answer is signalled the same way.
+#[tokio::test]
+async fn worker_hang_up_mid_stream_is_signalled() {
+    let (text, aborted) = read_partial_answer(Ending::HangUp, true).await;
+    assert!(text.contains("data: {\"error\":"), "an SSE error event follows: {text}");
+    assert!(text.contains("worker_disconnected"), "the event says why: {text}");
+    assert!(aborted, "the body is aborted, not ended cleanly: {text}");
+}
+
+/// HF-5: a non-streaming JSON answer cut short is aborted, never a clean
+/// 200 carrying half a JSON document.
+#[tokio::test]
+async fn json_error_after_headers_aborts_the_body() {
+    let (text, aborted) = read_partial_answer(Ending::Error, false).await;
+    assert!(aborted, "a truncated JSON body must not end cleanly: {text}");
+    assert!(!text.contains("data: "), "no SSE event inside a JSON body: {text}");
 }

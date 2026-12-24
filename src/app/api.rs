@@ -1,8 +1,7 @@
-use std::convert::Infallible;
 use std::sync::Arc;
 use std::time::Instant;
 
-use axum::body::{to_bytes, Body};
+use axum::body::{to_bytes, Body, Bytes};
 use axum::extract::{Request, State};
 use axum::http::{HeaderMap, HeaderValue, StatusCode};
 use axum::response::{IntoResponse, Response};
@@ -135,25 +134,58 @@ fn with_worker(mut response: Response, lease: &Lease) -> Response {
     response
 }
 
-fn downstream_stream(rx: mpsc::Receiver<Downstream>, guard: SessionGuard)
-    -> impl Stream<Item = Result<axum::body::Bytes, Infallible>> {
-    use axum::body::Bytes;
-    futures::stream::unfold((rx, Some(guard)), |(mut rx, guard)| async move {
-        loop {
+/// The body of an answer whose headers have already gone out.
+///
+/// A failure from here on (a worker Error frame, a worker disconnect, the
+/// reaper, a preempt) can no longer change the status, so it must not end
+/// the body cleanly: a client would take the partial answer for the whole
+/// one. The stream yields an error instead, which makes hyper abort the
+/// response (no final chunk), and an SSE answer first gets an OpenAI-style
+/// `data: {"error":...}` event saying why.
+fn downstream_stream(rx: mpsc::Receiver<Downstream>, guard: SessionGuard, sse: bool)
+    -> impl Stream<Item = Result<Bytes, std::io::Error>> {
+    enum Step {
+        Open(mpsc::Receiver<Downstream>, SessionGuard),
+        Abort(String),
+        Done,
+    }
+    futures::stream::unfold(Step::Open(rx, guard), move |step| async move {
+        let (mut rx, guard) = match step {
+            Step::Open(rx, guard) => (rx, guard),
+            Step::Abort(message) => {
+                // Yield once first, so hyper flushes what it has buffered
+                // (the headers, the last chunks, the error event) before
+                // the error drops the connection.
+                tokio::task::yield_now().await;
+                return Some((Err(std::io::Error::other(message)), Step::Done));
+            }
+            Step::Done => return None,
+        };
+        let err = loop {
             match rx.recv().await {
                 Some(Downstream::Chunk(chunk)) => {
-                    return Some((Ok(Bytes::from(chunk)), (rx, guard)));
+                    return Some((Ok(Bytes::from(chunk)), Step::Open(rx, guard)));
                 }
-                Some(Downstream::End) | Some(Downstream::Failed(_)) => {
-                    if let Some(guard) = guard {
-                        guard.release();
-                    }
+                Some(Downstream::End) => {
+                    guard.release();
                     return None;
                 }
+                Some(Downstream::Failed(err)) => {
+                    guard.release();
+                    break err;
+                }
                 Some(Downstream::Moved(_)) | Some(Downstream::Headers { .. }) => continue,
-                None => return None,
+                // The session holds the sender, so this is not expected;
+                // if it happens the answer is still incomplete.
+                None => break RelayError::new(502, "backend_error",
+                    "The answer ended before it was complete."),
             }
-        }
+        };
+        tracing::warn!(code = err.code, "answer failed after it began; aborting the response");
+        let event = if sse { format!("data: {}\n\n", err.payload()) } else { String::new() };
+        // An empty chunk is skipped by hyper, so a JSON answer goes straight
+        // to the abort.
+        Some((Ok(Bytes::from(event)), Step::Abort(err.message)))
     })
 }
 
@@ -407,7 +439,8 @@ async fn decision_response(state: &AppState, session: &Session, mut lease: Arc<L
         return with_worker(error_response(err), &lease);
     };
     record(state, session, &lease.worker, started, status, Some(&lease));
-    let stream = downstream_stream(rx, guard);
+    let sse = content_type.trim_start().to_ascii_lowercase().starts_with("text/event-stream");
+    let stream = downstream_stream(rx, guard, sse);
     let status = StatusCode::from_u16(status).unwrap_or(StatusCode::BAD_GATEWAY);
     let content_type = HeaderValue::from_str(&content_type)
         .unwrap_or_else(|_| HeaderValue::from_static("application/octet-stream"));
