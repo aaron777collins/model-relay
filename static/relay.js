@@ -1420,6 +1420,10 @@ byId('login').addEventListener('submit', async event => {
       done.hidden = false;
       setText('signup-done-msg', result.message
         || 'Account created. Check your email and click the verification link to sign in.');
+      // No session until the email is verified: stop here so the message
+      // stays up. Polling /api/status now would 401 and show the landing page.
+      byId('password').value = '';
+      return;
     } else {
       // Sign in: email + password. When the password is the shared dashboard
       // password the server issues a full admin session regardless of email.
