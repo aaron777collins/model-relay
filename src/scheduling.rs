@@ -90,6 +90,15 @@ pub fn is_worker_fault(status: u16, body: &[u8]) -> bool {
     }
 }
 
+/// True for the statuses a backend uses to refuse a vision probe because
+/// the model takes no images: 400, 404, 415 or 422. The body still has to
+/// pass is_worker_fault (a CUDA out-of-memory is also a 400). Any other
+/// status, 401 and 403 included, refuses text requests too, so it says
+/// nothing about vision.
+fn refuses_images(status: u16) -> bool {
+    matches!(status, 400 | 404 | 415 | 422)
+}
+
 // --- Contribution / exchange system (design Dec 21 2026, earned-credit priority) --
 // Earned Credits are a PERMANENT owned balance (they never expire) and a
 // currency: using the network spends them (reserve/settle as today). The
@@ -3373,7 +3382,7 @@ impl RelayCore {
             // model takes no images; a resource failure, an Error frame or
             // an End with no Headers records no answer.
             let status = lease.status.load(Ordering::Relaxed);
-            let no_images = kind == TerminalKind::End && (400..500).contains(&status) && {
+            let no_images = kind == TerminalKind::End && refuses_images(status) && {
                 let held = lease.held_error.lock().unwrap_or_else(|e| e.into_inner()).take();
                 !is_worker_fault(status, held.as_deref().unwrap_or_default())
             };
@@ -3593,7 +3602,7 @@ impl RelayCore {
                 let Some(lease) = self.lookup(worker_id, &id) else { return };
                 lease.touch();
                 if lease.session.kind == JobKind::Probe {
-                    if (400..500).contains(&status) && !is_worker_fault(status, b"") {
+                    if refuses_images(status) {
                         // Either "this model takes no images" or a resource
                         // failure dressed as a 4xx (llama.cpp's CUDA OOM is
                         // a 400). Hold the body; the End frame decides.
@@ -3601,8 +3610,9 @@ impl RelayCore {
                         *lease.held_error.lock().unwrap_or_else(|e| e.into_inner()) = Some(Vec::new());
                         return;
                     }
-                    // A 2xx means vision. Anything else (5xx, 408, 429) says
-                    // nothing about the model: record no answer.
+                    // A 2xx means vision. Anything else (5xx, 408, 429, a
+                    // 401 or 403 that refuses text too) says nothing about
+                    // the model: record no answer.
                     self.finish_probe(&id, (200..300).contains(&status).then_some(true));
                     return;
                 }
@@ -3738,9 +3748,9 @@ impl RelayCore {
 
     /// Send a 1x1-image chat completion to a worker's backend through the
     /// standard job channel. The worker forwards it verbatim to its OpenAI-
-    /// compatible backend. A 2xx means vision, a clean 4xx means none, and
-    /// anything else (out of memory, still loading, no answer) records
-    /// nothing so the vision retry asks again. The probe job never reaches
+    /// compatible backend. A 2xx means vision, a clean 400, 404, 415 or 422
+    /// means none, and anything else (out of memory, still loading, no
+    /// answer) records nothing so the vision retry asks again. The probe job never reaches
     /// a client, so its session channel is drained here.
     async fn send_probe(self: &Arc<Self>, worker: &Arc<WorkerState>, model: &str) {
         // Smallest valid PNG (1x1 transparent pixel), base64.
@@ -7079,6 +7089,16 @@ mod probe_tests {
         }
     }
 
+    /// The id of the next probe job, waiting as long as it takes.
+    async fn next_probe_after(cmd: &mut mpsc::UnboundedReceiver<ServerFrame>) -> Option<String> {
+        while let Some(frame) = cmd.recv().await {
+            if let ServerFrame::Job { id, .. } = frame {
+                return Some(id);
+            }
+        }
+        None
+    }
+
     /// The worker answers a probe with `status` and `body`, then End.
     async fn answer(core: &Arc<RelayCore>, worker: &WorkerState, id: &str, status: u16, body: &str) {
         core.route(&worker.id, WorkerFrame::Headers {
@@ -7133,6 +7153,43 @@ mod probe_tests {
 
         core.discover_vision(&worker, false);
         assert!(next_probe(&mut cmd).await.is_none(), "a known model is not probed again");
+    }
+
+    /// Only the statuses a backend uses to refuse a request it cannot
+    /// handle mean "no images". A 401 or 403 (a backend whose key is set
+    /// wrong) refuses every request, text too, so it says nothing about
+    /// vision and must not mark the model text-only.
+    #[tokio::test]
+    async fn only_a_clean_rejection_records_no_vision() {
+        for (status, expected) in [(400, Some(false)), (404, Some(false)), (415, Some(false)),
+                                   (422, Some(false)), (401, None), (403, None), (409, None)] {
+            let core = fixture(&format!("probe-reject-{status}"));
+            let (worker, mut cmd) = worker_with_rx(&core);
+            core.discover_vision(&worker, false);
+            let id = next_probe(&mut cmd).await.expect("a probe is sent");
+            answer(&core, &worker, &id, status, r#"{"error":{"message":"no"}}"#).await;
+            assert_eq!(vision(&worker), expected, "a {status} probe answer");
+            assert!(!core.lock().jobs.contains_key(&id), "the probe's slot is free again");
+        }
+    }
+
+    /// The finding as it happened: the probe sent at registration gets a
+    /// 503 while the backend loads, and the background retry, with no
+    /// click and no reconnect, later records the real answer.
+    #[tokio::test(start_paused = true)]
+    async fn the_vision_retry_recovers_a_probe_that_got_503() {
+        let core = fixture("probe-retry-timer");
+        let (worker, mut cmd) = worker_with_rx(&core);
+        tokio::spawn(core.clone().vision_task());
+        core.discover_vision(&worker, false);
+        let id = next_probe(&mut cmd).await.expect("registration probes");
+        answer(&core, &worker, &id, 503, "loading model").await;
+        assert_eq!(vision(&worker), None, "a 503 leaves the model unknown");
+
+        let retry = tokio::time::timeout(VISION_RETRY + Duration::from_secs(1), next_probe_after(&mut cmd));
+        let id = retry.await.expect("the retry probes within VISION_RETRY").expect("a probe");
+        answer(&core, &worker, &id, 200, r#"{"choices":[]}"#).await;
+        assert_eq!(vision(&worker), Some(true), "the retried probe records vision");
     }
 
     /// A probe that ends with no answer (an Error frame, or its lease
