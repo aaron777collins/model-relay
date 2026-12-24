@@ -358,13 +358,7 @@ pub async fn chat_completions(State(state): State<AppState>, request: Request) -
         .filter(|id| !id.is_empty())
         .map(str::to_string);
     if let Some(pin) = pinned.as_deref() {
-        let known = {
-            let status = state.core.status();
-            status.get("workers").and_then(Value::as_array).is_some_and(|workers| {
-                workers.iter().any(|w| w.get("id").and_then(Value::as_str) == Some(pin))
-            })
-        };
-        if !known {
+        if !state.core.has_worker(pin) {
             return error_response(RelayError::new(404, "no_such_worker",
                 "No such worker is connected to the relay."));
         }
@@ -373,15 +367,8 @@ pub async fn chat_completions(State(state): State<AppState>, request: Request) -
     // are always theirs to use — no credit, freshness, or utilization gate
     // applies when the request would be served by their own machine. The
     // surplus gate only governs drawing on OTHER people's capacity.
-    let own_capacity_online = {
-        let status = state.core.status();
-        status.get("workers").and_then(Value::as_array).is_some_and(|workers| {
-            workers.iter().any(|w| {
-                w.get("owner").and_then(Value::as_str) == caller.as_deref()
-                    && !w.get("paused").and_then(Value::as_bool).unwrap_or(false)
-            })
-        })
-    };
+    let own_capacity_online = caller.as_deref()
+        .is_some_and(|caller| state.core.has_unpaused_worker_for(caller));
     // Contribution gate (spec Dec 18 2026 §13; unified Dec 21 2026 §5.4):
     // a member drawing on NETWORK capacity must either have a verified
     // contributing node online (within the disconnect grace period) OR hold

@@ -1845,6 +1845,18 @@ impl RelayCore {
         Ok(worker)
     }
 
+    /// True when a worker with this id is connected. A cheap check for the
+    /// request path: it does not build the dashboard status.
+    pub fn has_worker(&self, id: &str) -> bool {
+        self.lock().workers.contains_key(id)
+    }
+
+    /// True when `owner` has a connected worker that is not paused.
+    pub fn has_unpaused_worker_for(&self, owner: &str) -> bool {
+        self.lock().workers.values()
+            .any(|w| w.owner == owner && !w.paused.load(Ordering::Relaxed))
+    }
+
     /// Stable 1-based client number for a cache key, assigning a new one on
     /// first sight. Takes the core lock.
     pub fn client_number(&self, key: &str) -> u32 {
@@ -7891,5 +7903,24 @@ mod client_number_tests {
         assert_ne!(core.client_number("idle-conversation"), first_idle,
                    "a key not seen for a long time was dropped and renumbered");
         assert!(core.lock().clients.len() <= MAX_CLIENT_KEYS);
+    }
+
+    #[test]
+    fn worker_checks_answer_without_the_status_payload() {
+        let core = fixture("clients-worker-checks");
+        for i in 0..5_000 {
+            core.client_number(&format!("key-{i}"));
+        }
+        let mine = attach_worker(&core, "alice", "w1");
+        let theirs = attach_worker(&core, "bob", "w2");
+        assert!(core.has_worker(&mine.id));
+        assert!(core.has_worker(&theirs.id));
+        assert!(!core.has_worker("no-such-worker"));
+        assert!(core.has_unpaused_worker_for("alice"));
+        assert!(!core.has_unpaused_worker_for("carol"));
+        mine.paused.store(true, Ordering::Relaxed);
+        assert!(!core.has_unpaused_worker_for("alice"),
+                "a paused worker is not the owner's own capacity");
+        assert!(core.has_worker(&mine.id), "a paused worker is still connected");
     }
 }
