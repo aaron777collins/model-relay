@@ -217,6 +217,41 @@
       }
     }
 
+    // Read a streamed chat answer and call onEvent for each JSON event.
+    // An answer that fails partway (the hub sends a data: {"error":...}
+    // event, or the connection drops) throws, so a cut-off reply is never
+    // kept as a finished turn. A Stop click still throws AbortError.
+    async function readAnswer(reader, onEvent) {
+      const decoder = new TextDecoder();
+      let buffer = '';
+      for (;;) {
+        let chunk;
+        try {
+          chunk = await reader.read();
+        } catch (error) {
+          if (error.name === 'AbortError') throw error;
+          throw new Error('The connection dropped before the answer finished.');
+        }
+        if (chunk.done) return;
+        buffer += decoder.decode(chunk.value, { stream: true });
+        let index;
+        while ((index = buffer.indexOf('\n')) >= 0) {
+          const line = buffer.slice(0, index).trim();
+          buffer = buffer.slice(index + 1);
+          if (!line.startsWith('data:')) continue;
+          const payload = line.slice(5).trim();
+          if (payload === '[DONE]') continue;
+          let event;
+          try { event = JSON.parse(payload); } catch { continue; }
+          if (event.error) {
+            reader.cancel().catch(() => {});
+            throw new Error(event.error.message || 'The answer failed before it finished.');
+          }
+          onEvent(event);
+        }
+      }
+    }
+
     async function send() {
       const text = byId('prompt').value.trim();
       if (!text || generation) return;
@@ -252,32 +287,16 @@
           throw new Error(body?.error?.message || `Request failed (${response.status}).`);
         }
         lastTurn = { status: response.status, ms: 0 };
-        const reader = response.body.getReader();
-        const decoder = new TextDecoder();
-        let buffer = '';
-        for (;;) {
-          const { done, value } = await reader.read();
-          if (done) break;
-          buffer += decoder.decode(value, { stream: true });
-          let index;
-          while ((index = buffer.indexOf('\n')) >= 0) {
-            const line = buffer.slice(0, index).trim();
-            buffer = buffer.slice(index + 1);
-            if (!line.startsWith('data:')) continue;
-            const payload = line.slice(5).trim();
-            if (payload === '[DONE]') continue;
-            let event;
-            try { event = JSON.parse(payload); } catch { continue; }
-            if (event.usage) usage = event.usage;
-            if (event.relay_stats) relayStats = event.relay_stats;
-            const delta = event.choices?.[0]?.delta?.content;
-            if (delta) {
-              reply += delta;
-              bubble.textContent = reply;
-              byId('log').scrollTop = byId('log').scrollHeight;
-            }
+        await readAnswer(response.body.getReader(), event => {
+          if (event.usage) usage = event.usage;
+          if (event.relay_stats) relayStats = event.relay_stats;
+          const delta = event.choices?.[0]?.delta?.content;
+          if (delta) {
+            reply += delta;
+            bubble.textContent = reply;
+            byId('log').scrollTop = byId('log').scrollHeight;
           }
-        }
+        });
         lastTurn.ms = Math.round(performance.now() - started);
         if (!reply) bubble.textContent = '(Empty response)';
         history.push({ role: 'assistant', content: reply });
