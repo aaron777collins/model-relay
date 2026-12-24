@@ -4059,10 +4059,23 @@ async fn old_worker_single_chunk_large_reply_is_delivered() {
 /// short SSE answer, and every other request gets `reply` verbatim as a
 /// 200 application/json body.
 async fn start_mock_backend(reply: String) -> u16 {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let app = mock_chat_router(reply);
+    tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+    port
+}
+
+/// The chat side of `start_mock_backend`. A message "slow" is answered
+/// after three seconds.
+fn mock_chat_router(reply: String) -> axum::Router {
     use axum::response::IntoResponse;
     let handler = move |axum::Json(body): axum::Json<Value>| {
         let reply = reply.clone();
         async move {
+            if body["messages"][0]["content"] == "slow" {
+                tokio::time::sleep(std::time::Duration::from_secs(3)).await;
+            }
             if body["max_tokens"].as_u64() == Some(8) {
                 let error = serde_json::json!({ "error": {
                     "message": "model does not support image inputs",
@@ -4079,12 +4092,132 @@ async fn start_mock_backend(reply: String) -> u16 {
             ([(axum::http::header::CONTENT_TYPE, "application/json")], reply).into_response()
         }
     };
-    let app = axum::Router::new()
-        .route("/v1/chat/completions", axum::routing::post(handler));
-    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let port = listener.local_addr().unwrap().port();
+    axum::Router::new().route("/v1/chat/completions", axum::routing::post(handler))
+}
+
+/// `mock_chat_router` plus a /v1/models that lists whatever `models`
+/// holds at the time of the request.
+fn serve_models_backend(listener: TcpListener, models: Arc<std::sync::Mutex<Vec<String>>>) {
+    let list = move || {
+        let models = models.clone();
+        async move {
+            let data: Vec<Value> = models.lock().unwrap().iter()
+                .map(|id| serde_json::json!({ "id": id, "object": "model" })).collect();
+            axum::Json(serde_json::json!({ "object": "list", "data": data }))
+        }
+    };
+    let app = mock_chat_router(completion_body("ok").to_string())
+        .route("/v1/models", axum::routing::get(list));
     tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
-    port
+}
+
+/// Starts the real relay-worker binary for alice with no --models, so it
+/// asks the backend on `backend_port` what to advertise.
+fn spawn_detecting_worker(server: &Server, key: &str, name: &str, backend_port: u16,
+                          refresh_secs: &str) -> tokio::process::Child {
+    tokio::process::Command::new(env!("CARGO_BIN_EXE_relay-worker"))
+        .args(["--server", &format!("ws://127.0.0.1:{}/worker", server.port),
+               "--owner", "alice", "--name", name,
+               "--backend", &format!("http://127.0.0.1:{backend_port}/v1"),
+               "--no-auto-update"])
+        .env("RELAY_OWNER_PASSWORD", key)
+        .env("RELAY_WORKER_MODEL_REFRESH_SECS", refresh_secs)
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .kill_on_drop(true)
+        .spawn().unwrap()
+}
+
+/// The models a connected worker advertises, or None while it is away.
+fn listed_models(server: &Server, name: &str) -> Option<Value> {
+    server.core.status()["workers"].as_array().unwrap().iter()
+        .find(|w| w["name"] == name).map(|w| w["models"].clone())
+}
+
+/// W4: without --models the worker asked the backend once and exited on
+/// any error. A worker started at boot before Ollama or llama-server was
+/// up never joined. It now retries until the backend answers.
+#[tokio::test]
+async fn real_worker_waits_for_a_backend_that_starts_late() {
+    let server = start_server("late-backend", &[("alice", "alice-password-1")]).await;
+    let key = owner_api_key(server.port, "alice", "alice-password-1").await;
+    let backend_port = TcpListener::bind("127.0.0.1:0").await.unwrap().local_addr().unwrap().port();
+    let mut worker = spawn_detecting_worker(&server, &key, "w-late", backend_port, "0");
+
+    tokio::time::sleep(std::time::Duration::from_millis(1500)).await;
+    assert!(worker.try_wait().unwrap().is_none(), "the worker must keep waiting, not exit");
+    assert_eq!(listed_models(&server, "w-late"), None);
+
+    let models = Arc::new(std::sync::Mutex::new(vec!["late-model".to_string()]));
+    serve_models_backend(TcpListener::bind(("127.0.0.1", backend_port)).await.unwrap(), models);
+    wait_for_free_workers(&server, 1).await;
+    assert_eq!(listed_models(&server, "w-late"), Some(serde_json::json!(["late-model"])));
+
+    let _ = std::fs::remove_file(&server.path);
+}
+
+/// W4: the model list was read once at startup, so a model pulled or
+/// swapped in later was never advertised until a restart. The worker now
+/// checks the backend and re-registers when the list changes.
+#[tokio::test]
+async fn real_worker_re_registers_when_the_backend_models_change() {
+    let server = start_server("models-change", &[("alice", "alice-password-1")]).await;
+    server.ledger.credit_owner_for_test("alice", 100_000.0);
+    let key = owner_api_key(server.port, "alice", "alice-password-1").await;
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let backend_port = listener.local_addr().unwrap().port();
+    let models = Arc::new(std::sync::Mutex::new(vec!["first".to_string()]));
+    serve_models_backend(listener, models.clone());
+    let _worker = spawn_detecting_worker(&server, &key, "w-swap", backend_port, "1");
+    wait_for_free_workers(&server, 1).await;
+    assert_eq!(listed_models(&server, "w-swap"), Some(serde_json::json!(["first"])));
+
+    models.lock().unwrap().push("second".to_string());
+    let wanted = Some(serde_json::json!(["first", "second"]));
+    for _ in 0..200 {
+        if listed_models(&server, "w-swap") == wanted { break; }
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+    }
+    assert_eq!(listed_models(&server, "w-swap"), wanted);
+    wait_for_free_workers(&server, 1).await;
+    let (status, body) = chat_status(server.port, &key, "second").await;
+    assert_eq!(status, 200, "the new model is served: {body}");
+
+    let _ = std::fs::remove_file(&server.path);
+}
+
+/// W4: a model change found while a job runs waits for the job. The
+/// worker re-registers only once idle, so the caller still gets its answer.
+#[tokio::test]
+async fn real_worker_finishes_a_job_before_re_registering() {
+    let server = start_server("models-change-busy", &[("alice", "alice-password-1")]).await;
+    server.ledger.credit_owner_for_test("alice", 100_000.0);
+    let key = owner_api_key(server.port, "alice", "alice-password-1").await;
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let backend_port = listener.local_addr().unwrap().port();
+    let models = Arc::new(std::sync::Mutex::new(vec!["first".to_string()]));
+    serve_models_backend(listener, models.clone());
+    let _worker = spawn_detecting_worker(&server, &key, "w-busy", backend_port, "1");
+    wait_for_free_workers(&server, 1).await;
+
+    let port = server.port;
+    let job_key = key.clone();
+    let job = tokio::spawn(async move {
+        chat_status_with_content(port, &job_key, "first", "slow").await
+    });
+    tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+    models.lock().unwrap().push("second".to_string());
+    let (status, body) = job.await.unwrap();
+    assert_eq!(status, 200, "the running job is not cut short: {body}");
+
+    let wanted = Some(serde_json::json!(["first", "second"]));
+    for _ in 0..200 {
+        if listed_models(&server, "w-busy") == wanted { break; }
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+    }
+    assert_eq!(listed_models(&server, "w-busy"), wanted);
+
+    let _ = std::fs::remove_file(&server.path);
 }
 
 /// SSE-1, worker side: the real relay-worker binary used to forward a

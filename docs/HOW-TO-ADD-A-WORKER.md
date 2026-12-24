@@ -95,7 +95,10 @@ chmod +x relay-worker
 - `--token` is the **API key** from the dashboard. Owner passwords never work
   here; keys are the only machine credential.
 - `--models` is optional: when omitted, models are auto-detected from the
-  backend's `/models` endpoint.
+  backend's `/models` endpoint. If the backend is not up yet the worker
+  waits and retries, and it checks the list every 5 minutes
+  (`RELAY_WORKER_MODEL_REFRESH_SECS`, 0 turns it off), re-registering once
+  idle when a model is pulled or swapped.
 
 The worker connects outbound, auto-detects your models, and reconnects with
 exponential backoff if the network drops. Keep the terminal open for a first

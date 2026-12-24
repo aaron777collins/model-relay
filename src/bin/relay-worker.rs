@@ -320,85 +320,209 @@ async fn main() -> Result<()> {
     } else {
         tracing::info!("worker auto-update disabled");
     }
-    let mut models = cli.models.clone();
-    if models.is_empty() {
-        models = detect_models(&client, &cli.backend).await?;
-    }
-    if models.is_empty() {
-        bail!("no models to advertise; pass --models or serve a /models endpoint");
-    }
-    let mut contexts: HashMap<String, u64> = HashMap::new();
-    for entry in &cli.context {
-        match entry.split_once('=') {
-            Some((model, size)) => match parse_context_size(size) {
-                Some(value) => {
-                    contexts.insert(model.trim().to_string(), value);
-                }
-                None => tracing::warn!("ignoring --context {entry:?}: cannot parse the size"),
-            },
-            None => tracing::warn!("ignoring --context {entry:?}: expected NAME=SIZE"),
-        }
-    }
-    for model in &models {
-        if contexts.contains_key(model) {
-            continue;
-        }
-        match detect_props_context(&client, &cli.backend, model).await {
-            Some(value) => {
-                contexts.insert(model.clone(), value);
-            }
-            None => match detect_ollama_context(&client, &cli.backend, model).await {
-                Some(value) => {
-                    contexts.insert(model.clone(), value);
-                }
-                None => tracing::warn!(
-                    "no context window found for {model}; context-tier routes will not serve it"),
-            },
-        }
-    }
-    contexts.retain(|model, _| models.iter().any(|advertised| advertised == model));
-    for (model, value) in &contexts {
-        tracing::info!("context window for {model}: {value} tokens");
-    }
-    // Vision is discovered server-side by the relay probing the backend
-    // through this worker's job channel (standard OpenAI chat completions).
-    // The CLI only carries explicit --vision overrides, if any.
-    let mut vision: HashMap<String, bool> = HashMap::new();
-    for entry in &cli.vision {
-        match entry.split_once('=') {
-            Some((model, flag)) => {
-                let capable = !matches!(flag.trim().to_ascii_lowercase().as_str(),
-                    "off" | "false" | "no" | "0" | "text");
-                vision.insert(model.trim().to_string(), capable);
-            }
-            None => {
-                vision.insert(entry.trim().to_string(), true);
-            }
-        }
-    }
-    vision.retain(|model, _| models.iter().any(|advertised| advertised == model));
+    let detector = Arc::new(Detector::from_cli(&cli, client.clone()));
+    let models = detector.wait_for_models().await;
+    let mut advert = detector.advert(models, &HashMap::new(), true).await;
+    log_advert(&advert);
 
     let mut backoff = Duration::from_secs(1);
     loop {
-        match run_connection(&endpoint, &cli, &password, &name, slots, &models, &contexts,
-                             &vision, &client, &busy).await {
-            Ok(()) => {
+        let pause = match run_connection(&endpoint, &cli, &password, &name, slots, &advert,
+                                         &detector, &busy).await {
+            Ok(Ended::BackendChanged) => {
+                backoff = Duration::from_secs(1);
+                None
+            }
+            Ok(Ended::Dropped) => {
                 tracing::warn!("disconnected from the relay; reconnecting");
                 backoff = Duration::from_secs(1);
+                Some(backoff)
             }
-            Err(err) => tracing::warn!("relay connection failed: {err:#}"),
+            Err(err) => {
+                tracing::warn!("relay connection failed: {err:#}");
+                Some(backoff)
+            }
+        };
+        if let Some(pause) = pause {
+            tokio::time::sleep(pause).await;
+            backoff = (backoff * 2).min(Duration::from_secs(30));
         }
-        tokio::time::sleep(backoff).await;
-        backoff = (backoff * 2).min(Duration::from_secs(30));
+        // Every (re)connect registers what the backend serves now, so a
+        // model pulled or swapped while the relay was away is not missed.
+        let next = detector.refresh(&advert, true).await;
+        if next != advert {
+            log_advert(&next);
+            advert = next;
+        }
     }
+}
+
+/// What the worker registers with the hub.
+#[derive(Clone, Debug, PartialEq)]
+struct Advert {
+    models: Vec<String>,
+    contexts: HashMap<String, u64>,
+    vision: HashMap<String, bool>,
+}
+
+fn log_advert(advert: &Advert) {
+    tracing::info!("advertising {} model(s): {}", advert.models.len(), advert.models.join(", "));
+    for model in &advert.models {
+        match advert.contexts.get(model) {
+            Some(value) => tracing::info!("context window for {model}: {value} tokens"),
+            None => tracing::warn!(
+                "no context window found for {model}; context-tier routes will not serve it"),
+        }
+    }
+}
+
+/// Finds the models and context windows to advertise: the --models,
+/// --context and --vision flags first, the backend for the rest.
+struct Detector {
+    client: reqwest::Client,
+    backend: String,
+    /// --models; empty means ask the backend.
+    models: Vec<String>,
+    /// --context, which wins over detection.
+    contexts: HashMap<String, u64>,
+    /// --vision overrides. Vision is otherwise discovered by the relay,
+    /// which probes the backend through this worker's job channel.
+    vision: HashMap<String, bool>,
+}
+
+impl Detector {
+    fn from_cli(cli: &Cli, client: reqwest::Client) -> Self {
+        let mut contexts = HashMap::new();
+        for entry in &cli.context {
+            match entry.split_once('=') {
+                Some((model, size)) => match parse_context_size(size) {
+                    Some(value) => {
+                        contexts.insert(model.trim().to_string(), value);
+                    }
+                    None => tracing::warn!("ignoring --context {entry:?}: cannot parse the size"),
+                },
+                None => tracing::warn!("ignoring --context {entry:?}: expected NAME=SIZE"),
+            }
+        }
+        let mut vision = HashMap::new();
+        for entry in &cli.vision {
+            match entry.split_once('=') {
+                Some((model, flag)) => {
+                    let capable = !matches!(flag.trim().to_ascii_lowercase().as_str(),
+                        "off" | "false" | "no" | "0" | "text");
+                    vision.insert(model.trim().to_string(), capable);
+                }
+                None => {
+                    vision.insert(entry.trim().to_string(), true);
+                }
+            }
+        }
+        Detector { client, backend: cli.backend.clone(), models: cli.models.clone(),
+                   contexts, vision }
+    }
+
+    /// The models to start with. Without --models this waits for the
+    /// backend: a worker that starts at boot is often up before Ollama or
+    /// llama-server, and it used to exit at once and stay offline.
+    async fn wait_for_models(&self) -> Vec<String> {
+        if !self.models.is_empty() {
+            return self.models.clone();
+        }
+        let mut backoff = Duration::from_secs(1);
+        loop {
+            match detect_models(&self.client, &self.backend).await {
+                Ok(models) if !models.is_empty() => return models,
+                Ok(_) => tracing::warn!(
+                    "the backend at {} lists no models yet; retrying in {}s (or pass --models)",
+                    self.backend, backoff.as_secs()),
+                Err(err) => tracing::warn!("{err:#}; retrying in {}s", backoff.as_secs()),
+            }
+            tokio::time::sleep(backoff).await;
+            backoff = (backoff * 2).min(Duration::from_secs(30));
+        }
+    }
+
+    /// The advert for `models`. A context window from --context wins; one
+    /// in `known` is kept unless `recheck` asks the backend again, and is
+    /// also the fallback when the backend does not answer.
+    async fn advert(&self, models: Vec<String>, known: &HashMap<String, u64>,
+                    recheck: bool) -> Advert {
+        let mut contexts = HashMap::new();
+        for model in &models {
+            let value = match (self.contexts.get(model), known.get(model)) {
+                (Some(value), _) => Some(*value),
+                (None, Some(value)) if !recheck => Some(*value),
+                (None, previous) => match detect_props_context(&self.client, &self.backend, model).await {
+                    Some(value) => Some(value),
+                    None => detect_ollama_context(&self.client, &self.backend, model).await
+                        .or(previous.copied()),
+                },
+            };
+            if let Some(value) = value {
+                contexts.insert(model.clone(), value);
+            }
+        }
+        let mut vision = self.vision.clone();
+        vision.retain(|model, _| models.contains(model));
+        Advert { models, contexts, vision }
+    }
+
+    /// The advert as the backend stands now. When the backend cannot be
+    /// asked, the current models are kept: a blip must not drop them.
+    async fn refresh(&self, current: &Advert, recheck: bool) -> Advert {
+        let models = if !self.models.is_empty() {
+            self.models.clone()
+        } else {
+            match detect_models(&self.client, &self.backend).await {
+                Ok(models) if !models.is_empty() => models,
+                Ok(_) => {
+                    tracing::warn!("the backend at {} lists no models; keeping {}",
+                        self.backend, current.models.join(", "));
+                    current.models.clone()
+                }
+                Err(err) => {
+                    tracing::warn!("{err:#}; keeping {}", current.models.join(", "));
+                    current.models.clone()
+                }
+            }
+        };
+        self.advert(models, &current.contexts, recheck).await
+    }
+}
+
+/// Seconds between checks of the backend's model list while connected.
+/// Env `RELAY_WORKER_MODEL_REFRESH_SECS`; 0 turns the check off. Unset or
+/// unparseable values fall back to 300.
+fn model_refresh_secs() -> u64 {
+    parse_secs(std::env::var("RELAY_WORKER_MODEL_REFRESH_SECS").ok().as_deref(), 300)
+}
+
+/// Checks the backend every `every` and tells the connection, once, when
+/// what it would advertise differs from `advert`. It runs apart from the
+/// socket loop so a slow backend never holds up job frames or pings.
+async fn watch_backend(detector: Arc<Detector>, advert: Advert, every: Duration,
+                       changed: mpsc::Sender<()>) {
+    loop {
+        tokio::time::sleep(every).await;
+        if detector.refresh(&advert, false).await != advert {
+            let _ = changed.send(()).await;
+            return;
+        }
+    }
+}
+
+/// Why a relay connection ended without an error.
+enum Ended {
+    /// The relay closed it, went silent, or a send failed.
+    Dropped,
+    /// The backend's models changed; reconnect at once to register them.
+    BackendChanged,
 }
 
 #[allow(clippy::too_many_arguments)]
 async fn run_connection(endpoint: &str, cli: &Cli, password: &str, name: &str, slots: u32,
-                        models: &[String], contexts: &HashMap<String, u64>,
-                        vision: &HashMap<String, bool>,
-                        client: &reqwest::Client,
-                        busy: &Arc<relay::autoupdate::BusyCounter>) -> Result<()> {
+                        advert: &Advert, detector: &Arc<Detector>,
+                        busy: &Arc<relay::autoupdate::BusyCounter>) -> Result<Ended> {
     let mut request = endpoint.into_client_request()?;
     request.headers_mut().insert("Authorization",
         HeaderValue::from_str(&format!("Bearer {password}"))?);
@@ -413,9 +537,9 @@ async fn run_connection(endpoint: &str, cli: &Cli, password: &str, name: &str, s
         owner: cli.owner.clone(),
         name: name.to_string(),
         slots,
-        models: models.to_vec(),
-        contexts: contexts.clone(),
-        vision: vision.clone(),
+        models: advert.models.clone(),
+        contexts: advert.contexts.clone(),
+        vision: advert.vision.clone(),
         version: Some(env!("CARGO_PKG_VERSION").to_string()),
     };
     if ws.send(Message::text(serde_json::to_string(&register)?)).await.is_err() {
@@ -444,9 +568,23 @@ async fn run_connection(endpoint: &str, cli: &Cli, password: &str, name: &str, s
     let mut closed = false;
     let mut pings = tokio::time::interval(Duration::from_secs(25));
     let mut last_seen = Instant::now();
+    let (changed_tx, mut changed_rx) = mpsc::channel(1);
+    let refresh_secs = model_refresh_secs();
+    let watcher = (refresh_secs > 0).then(|| tokio::spawn(watch_backend(
+        detector.clone(), advert.clone(), Duration::from_secs(refresh_secs), changed_tx)));
+    let mut backend_changed = false;
     while !closed {
         jobs.retain(|_, handle| !handle.is_finished());
+        // Close for re-registration only when idle and every queued frame
+        // of the last job has gone out, so no job is cut short.
+        if backend_changed && jobs.is_empty() && frame_rx.is_empty() {
+            break;
+        }
         tokio::select! {
+            Some(()) = changed_rx.recv(), if !backend_changed => {
+                tracing::info!("the backend's models changed; re-registering once idle");
+                backend_changed = true;
+            }
             incoming = ws.next() => {
                 match incoming {
                     Some(Ok(Message::Text(text))) => {
@@ -460,7 +598,7 @@ async fn run_connection(endpoint: &str, cli: &Cli, password: &str, name: &str, s
                                 // auto-updater knows when the worker is idle.
                                 let guard = busy.guard();
                                 let backend = cli.backend.clone();
-                                let job_client = client.clone();
+                                let job_client = detector.client.clone();
                                 let handle = tokio::spawn(async move {
                                     let _guard = guard;
                                     proxy_job(id, body, backend, job_client, tx).await;
@@ -523,10 +661,13 @@ async fn run_connection(endpoint: &str, cli: &Cli, password: &str, name: &str, s
             }
         }
     }
+    if let Some(watcher) = watcher {
+        watcher.abort();
+    }
     for (_, handle) in jobs.drain() {
         handle.abort();
     }
-    Ok(())
+    Ok(if closed { Ended::Dropped } else { Ended::BackendChanged })
 }
 
 /// Post-first-token decode idle limit in seconds: once the first
@@ -542,10 +683,15 @@ fn decode_idle_secs() -> u64 {
 /// Pure parser behind `decode_idle_secs` so the fallback rules are testable
 /// without touching process-global env.
 fn parse_decode_idle_secs(raw: Option<&str>) -> u64 {
-    const DEFAULT: u64 = 60;
+    parse_secs(raw, 60)
+}
+
+/// A whole number of seconds from an environment variable, or `default`
+/// when it is unset, blank or not a number.
+fn parse_secs(raw: Option<&str>, default: u64) -> u64 {
     match raw.map(str::trim).filter(|value| !value.is_empty()) {
-        Some(value) => value.parse().unwrap_or(DEFAULT),
-        None => DEFAULT,
+        Some(value) => value.parse().unwrap_or(default),
+        None => default,
     }
 }
 
@@ -917,8 +1063,9 @@ fn tool_call_has_text(call: &Value) -> bool {
 #[cfg(test)]
 mod tests {
     use super::{clean_hostname, delta_tokens, detect_models, parse_decode_idle_secs, proxy_job,
-                resolve_hostname, valid_server, worker_endpoint, StreamUsage,
-                UsageTailFilter};
+                resolve_hostname, valid_server, worker_endpoint, Advert, Detector,
+                StreamUsage, UsageTailFilter};
+    use std::collections::HashMap;
     use relay::protocol::WorkerFrame;
     use tokio::sync::mpsc;
 
@@ -1016,6 +1163,29 @@ mod tests {
         let backend = models_backend(200, "application/json",
             r#"{"data":[{"id":"b"},{"id":"a"},{"id":"b"}]}"#).await;
         assert_eq!(detect_models(&reqwest::Client::new(), &backend).await.unwrap(), ["a", "b"]);
+    }
+
+    #[tokio::test]
+    async fn a_backend_blip_keeps_the_current_advert() {
+        // W4: the worker now re-reads the backend while connected. A backend
+        // that is briefly down must not drop the models or context windows
+        // it already advertised.
+        let port = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap()
+            .local_addr().unwrap().port();
+        let detector = Detector {
+            client: reqwest::Client::new(),
+            backend: format!("http://127.0.0.1:{port}/v1"),
+            models: Vec::new(),
+            contexts: HashMap::new(),
+            vision: HashMap::from([("a".to_string(), true), ("gone".to_string(), true)]),
+        };
+        let current = Advert {
+            models: vec!["a".to_string()],
+            contexts: HashMap::from([("a".to_string(), 8192)]),
+            vision: HashMap::from([("a".to_string(), true)]),
+        };
+        assert_eq!(detector.refresh(&current, true).await, current);
+        assert_eq!(detector.refresh(&current, false).await, current);
     }
 
     fn only_error(frames: &[WorkerFrame]) -> Option<&str> {
