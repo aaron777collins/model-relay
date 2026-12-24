@@ -2067,7 +2067,35 @@ impl RelayCore {
         }
     }
 
+    /// Give up on a lease because the worker let it down: cancel the job on
+    /// the worker, and strike the worker if it never produced a response.
     pub fn abandon(self: &Arc<Self>, lease: &Arc<Lease>) {
+        self.cancel_job(lease, true);
+    }
+
+    /// The client of `session` is gone (disconnected, timed out, or stopped
+    /// reading): cancel whichever of its leases is still live, so the worker
+    /// stops generating for nobody and frees its slot. Scanning the jobs
+    /// table instead of holding one lease means a failover replacement is
+    /// cancelled too. A client leaving is not the worker's fault: no strike.
+    pub fn client_gone(self: &Arc<Self>, session: &Arc<Session>) {
+        let live: Vec<Arc<Lease>> = {
+            let core = self.lock();
+            core.jobs.values()
+                .filter(|lease| Arc::ptr_eq(&lease.session, session))
+                .cloned()
+                .collect()
+        };
+        for lease in live {
+            self.cancel_job(&lease, false);
+        }
+    }
+
+    /// Mark `lease` abandoned and send its worker a Cancel, once. A worker
+    /// that does not release the slot within 5 seconds is closed. With
+    /// `strike_if_silent`, a worker that never produced a response takes a
+    /// strike (suspended at BAD_STRIKES).
+    fn cancel_job(self: &Arc<Self>, lease: &Arc<Lease>, strike_if_silent: bool) {
         if lease.abandoned.swap(true, Ordering::Relaxed) {
             return;
         }
@@ -2079,11 +2107,9 @@ impl RelayCore {
             core.workers.get(&lease.worker).cloned()
         };
         let Some(worker) = worker else { return };
-        // A lease abandoned with no headers means the worker never produced a
-        // response: count a strike and suspend the worker at BAD_STRIKES.
         let started_response = lease.session.response_started.load(Ordering::Relaxed)
             || lease.has_headers.load(Ordering::Relaxed);
-        if !started_response {
+        if strike_if_silent && !started_response {
             self.note_failure(&worker, "relay_abandoned_no_headers");
         }
         let _ = worker.cmd.send(ServerFrame::Cancel { id: lease.id.clone() });
@@ -2971,13 +2997,17 @@ impl RelayCore {
             .cloned()
     }
 
-    async fn forward(&self, lease: &Arc<Lease>, item: Downstream) {
-        if matches!(item, Downstream::Headers { .. } | Downstream::Chunk(_)) {
+    /// Send one item to the client. A client that is gone (its receiver
+    /// dropped) or has not read for 2 seconds gets its job cancelled on the
+    /// worker. A terminal item needs no cancel: the lease ends right after.
+    async fn forward(self: &Arc<Self>, lease: &Arc<Lease>, item: Downstream) {
+        let content = matches!(item, Downstream::Headers { .. } | Downstream::Chunk(_));
+        if content {
             lease.session.response_started.store(true, Ordering::Relaxed);
         }
-        let outcome = tokio::time::timeout(Duration::from_secs(2), lease.session.tx.send(item)).await;
-        if outcome.is_err() {
-            lease.abandoned.store(true, Ordering::Relaxed);
+        let sent = tokio::time::timeout(Duration::from_secs(2), lease.session.tx.send(item)).await;
+        if content && !matches!(sent, Ok(Ok(()))) {
+            self.client_gone(&lease.session);
         }
     }
 
@@ -3002,7 +3032,7 @@ impl RelayCore {
 
     /// Deliver what the lease is holding back, in order: the stashed
     /// Headers, then any held error body. A no-op once released.
-    async fn release_held(&self, lease: &Arc<Lease>) {
+    async fn release_held(self: &Arc<Self>, lease: &Arc<Lease>) {
         let stashed = lease.stashed_headers.lock().unwrap_or_else(|e| e.into_inner()).take();
         if let Some((status, content_type)) = stashed {
             self.forward(lease, Downstream::Headers { status, content_type }).await;
@@ -3126,7 +3156,7 @@ impl RelayCore {
         }
     }
 
-    async fn route_terminal(&self, worker_id: &str, id: &str, kind: TerminalKind) {
+    async fn route_terminal(self: &Arc<Self>, worker_id: &str, id: &str, kind: TerminalKind) {
         let (lease, has_headers, abandoned) = {
             let core = self.lock();
             match core.jobs.get(id).filter(|lease| lease.worker == worker_id) {
@@ -6014,5 +6044,85 @@ mod strike_tests {
         assert_eq!(strikes(&worker), 0);
         assert!(!suspended(&worker));
         assert_eq!(worker.suspensions.load(Ordering::Relaxed), 0);
+    }
+}
+
+#[cfg(test)]
+mod client_gone_tests {
+    use super::*;
+    use super::stats_features_tests::{chat_session, fixture};
+
+    /// Attach a one-slot worker and keep its command receiver, so a test
+    /// can see the Cancel frames the hub sends it.
+    fn worker_with_rx(core: &Arc<RelayCore>, name: &str)
+        -> (Arc<WorkerState>, mpsc::UnboundedReceiver<ServerFrame>) {
+        let (tx, rx) = mpsc::unbounded_channel();
+        let worker = core.attach(WorkerState::new(
+            name.to_string(), "alice".to_string(), 1,
+            vec!["m".to_string()], HashMap::new(), HashMap::new(), tx)).unwrap();
+        (worker, rx)
+    }
+
+    fn lease_on(core: &Arc<RelayCore>, worker: &Arc<WorkerState>, session: Arc<Session>)
+        -> Arc<Lease> {
+        let mut c = core.lock();
+        core.lease_locked(session, worker, Allocation::None, None, &mut c, None)
+    }
+
+    fn cancels(rx: &mut mpsc::UnboundedReceiver<ServerFrame>, lease: &Lease) -> usize {
+        let mut count = 0;
+        while let Ok(frame) = rx.try_recv() {
+            if matches!(frame, ServerFrame::Cancel { ref id } if *id == lease.id) {
+                count += 1;
+            }
+        }
+        count
+    }
+
+    async fn stream_chunk(core: &Arc<RelayCore>, worker: &WorkerState, lease: &Lease) {
+        core.route(&worker.id, WorkerFrame::Chunk {
+            id: lease.id.clone(), data: STANDARD.encode(b"data: x\n\n") }).await;
+    }
+
+    /// A client that stops reading fills its channel and forward() times
+    /// out. The worker must be told to stop: before, forward() only marked
+    /// the lease abandoned, which turned every later abandon() into a no-op
+    /// and left the slot held until the backend finished (or forever, if
+    /// it then hung).
+    #[tokio::test(start_paused = true)]
+    async fn a_client_that_stops_reading_cancels_the_job() {
+        let core = fixture("client-gone-slow");
+        let (worker, mut cmd) = worker_with_rx(&core, "w1");
+        let (session, _rx_never_read) = chat_session(false);
+        let lease = lease_on(&core, &worker, session);
+        core.route(&worker.id, WorkerFrame::Headers {
+            id: lease.id.clone(), status: 200, content_type: "text/event-stream".to_string() }).await;
+        // Headers plus CHANNEL_CAPACITY chunks: one more than the channel holds.
+        for _ in 0..CHANNEL_CAPACITY {
+            stream_chunk(&core, &worker, &lease).await;
+        }
+        assert!(lease.abandoned.load(Ordering::Relaxed), "the stuck client gives the lease up");
+        assert_eq!(cancels(&mut cmd, &lease), 1, "the worker is told to stop");
+        assert_eq!(worker.failures.load(Ordering::Relaxed), 0,
+            "a slow client is not the worker's fault");
+        core.route(&worker.id, WorkerFrame::Cancelled { id: lease.id.clone() }).await;
+        assert!(!core.lock().jobs.contains_key(&lease.id), "the slot is free again");
+    }
+
+    /// A client that is gone (its receiver dropped) is noticed at the next
+    /// content frame, even if nothing else cancelled the job.
+    #[tokio::test]
+    async fn a_closed_client_channel_cancels_the_job() {
+        let core = fixture("client-gone-closed");
+        let (worker, mut cmd) = worker_with_rx(&core, "w1");
+        let (session, rx) = chat_session(false);
+        let lease = lease_on(&core, &worker, session);
+        drop(rx);
+        core.route(&worker.id, WorkerFrame::Headers {
+            id: lease.id.clone(), status: 200, content_type: "text/event-stream".to_string() }).await;
+        stream_chunk(&core, &worker, &lease).await;
+        assert_eq!(cancels(&mut cmd, &lease), 1, "the worker is told to stop");
+        stream_chunk(&core, &worker, &lease).await;
+        assert_eq!(cancels(&mut cmd, &lease), 0, "and only once");
     }
 }
