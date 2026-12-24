@@ -783,12 +783,15 @@ async fn proxy_job(id: String, body: Value, backend: String, client: reqwest::Cl
         body["stream_options"] = serde_json::json!({"include_usage": true});
         usage_tail = Some(UsageTailFilter::default());
     }
+    let model = body.get("model").and_then(Value::as_str).unwrap_or("?").to_string();
+    let job = JobLog { id: &id, model: &model, url: &url };
+    tracing::debug!("job {id} started: model {model}, stream {streaming}, backend {url}");
     let started = Instant::now();
     let response = match client.post(&url).json(&body).send().await {
         Ok(response) => response,
         Err(e) => {
             let reason = if e.is_timeout() { "timeout" } else { "connect" };
-            let _ = tx.send(WorkerFrame::Error { id, reason: Some(reason.to_string()) });
+            job.fail(&tx, reason, error_chain(&e));
             return;
         }
     };
@@ -799,9 +802,8 @@ async fn proxy_job(id: String, body: Value, backend: String, client: reqwest::Cl
         .unwrap_or("application/json")
         .split(';').next().unwrap_or("application/json")
         .trim().to_string();
-    let model = body.get("model").and_then(Value::as_str).unwrap_or("?").to_string();
     if status >= 400 {
-        forward_error_reply(id, status, content_type, response, &tx).await;
+        forward_error_reply(&job, status, content_type, response, &tx).await;
         return;
     }
     let _ = tx.send(WorkerFrame::Headers { id: id.clone(), status, content_type });
@@ -834,13 +836,8 @@ async fn proxy_job(id: String, body: Value, backend: String, client: reqwest::Cl
                 ).await {
                     Ok(next) => next,
                     Err(_) => {
-                        tracing::warn!(
-                            "backend stalled mid-generation (no bytes for {decode_idle}s); job {id} aborted"
-                        );
-                        let _ = tx.send(WorkerFrame::Error {
-                            id,
-                            reason: Some("stall".to_string()),
-                        });
+                        job.fail(&tx, "stall",
+                                 format!("no bytes for {decode_idle}s mid-generation"));
                         return;
                     }
                 }
@@ -851,8 +848,7 @@ async fn proxy_job(id: String, body: Value, backend: String, client: reqwest::Cl
             let chunk = match chunk {
                 Ok(chunk) => chunk,
                 Err(e) => {
-                    let reason = if e.is_timeout() { "timeout" } else { "stall" };
-                    let _ = tx.send(WorkerFrame::Error { id, reason: Some(reason.to_string()) });
+                    job.fail(&tx, read_failure(&e), error_chain(&e));
                     return;
                 }
             };
@@ -887,8 +883,7 @@ async fn proxy_job(id: String, body: Value, backend: String, client: reqwest::Cl
                 send_chunks(&id, text.as_bytes(), &tx);
             }
             Err(e) => {
-                let reason = if e.is_timeout() { "timeout" } else { "stall" };
-                let _ = tx.send(WorkerFrame::Error { id, reason: Some(reason.to_string()) });
+                job.fail(&tx, read_failure(&e), error_chain(&e));
                 return;
             }
         }
@@ -914,6 +909,45 @@ async fn proxy_job(id: String, body: Value, backend: String, client: reqwest::Cl
     let _ = tx.send(WorkerFrame::End { id });
 }
 
+/// Names a job in the worker's log, so a failure line says which job,
+/// model and backend it was. Without it a crashed backend left the console
+/// silent while the hub counted strikes.
+struct JobLog<'a> {
+    id: &'a str,
+    model: &'a str,
+    url: &'a str,
+}
+
+impl JobLog<'_> {
+    /// Logs why the job failed on the backend's side, then sends the Error
+    /// frame the hub strikes this worker on.
+    fn fail(&self, tx: &mpsc::UnboundedSender<WorkerFrame>, reason: &str,
+            cause: impl std::fmt::Display) {
+        let JobLog { id, model, url } = self;
+        tracing::warn!("job {id} failed ({reason}): model {model}, backend {url}: {cause}");
+        let _ = tx.send(WorkerFrame::Error { id: id.to_string(), reason: Some(reason.to_string()) });
+    }
+}
+
+/// An error and each of its causes, joined by ": ". A reqwest error on its
+/// own only says "error sending request"; the cause says the port refused
+/// or the connection reset.
+fn error_chain(error: &dyn std::error::Error) -> String {
+    let mut text = error.to_string();
+    let mut cause = error.source();
+    while let Some(next) = cause {
+        text.push_str(": ");
+        text.push_str(&next.to_string());
+        cause = next.source();
+    }
+    text
+}
+
+/// The Error reason for a backend reply that broke off while being read.
+fn read_failure(error: &reqwest::Error) -> &'static str {
+    if error.is_timeout() { "timeout" } else { "stall" }
+}
+
 /// How much of a backend error body the worker reads before it decides
 /// whether the backend failed or the request was bad. Error bodies are
 /// small; anything past this is forwarded without being looked at.
@@ -924,7 +958,7 @@ const ERROR_PEEK: usize = 8 * 1024;
 /// hub, old ones included, strikes this worker and fails the job over. A
 /// caller error (bad request, context too long, unknown model) reaches the
 /// client verbatim: Headers, the body, End.
-async fn forward_error_reply(id: String, status: u16, content_type: String,
+async fn forward_error_reply(job: &JobLog<'_>, status: u16, content_type: String,
                              response: reqwest::Response,
                              tx: &mpsc::UnboundedSender<WorkerFrame>) {
     let mut stream = response.bytes_stream();
@@ -934,7 +968,7 @@ async fn forward_error_reply(id: String, status: u16, content_type: String,
         match stream.next().await {
             Some(Ok(chunk)) => head.extend_from_slice(&chunk),
             Some(Err(e)) => {
-                read_error = Some(if e.is_timeout() { "timeout" } else { "stall" });
+                read_error = Some(e);
                 break;
             }
             None => break,
@@ -942,25 +976,29 @@ async fn forward_error_reply(id: String, status: u16, content_type: String,
     }
     let text = String::from_utf8_lossy(&head);
     let preview: String = text.chars().take(300).collect();
-    tracing::warn!("job {id}: backend returned HTTP {status}: {preview}");
-    let failure = backend_failure(status, &head).or(read_error);
-    if let Some(reason) = failure {
-        let _ = tx.send(WorkerFrame::Error { id, reason: Some(reason.to_string()) });
+    if let Some(reason) = backend_failure(status, &head) {
+        job.fail(tx, reason, format!("HTTP {status}: {preview}"));
         return;
     }
-    let _ = tx.send(WorkerFrame::Headers { id: id.clone(), status, content_type });
-    send_chunks(&id, &head, tx);
+    if let Some(e) = read_error {
+        job.fail(tx, read_failure(&e), format!("HTTP {status}: {}", error_chain(&e)));
+        return;
+    }
+    let JobLog { id, model, .. } = job;
+    tracing::warn!("job {id}: backend returned HTTP {status} for model {model}, \
+                    passed to the client: {preview}");
+    let _ = tx.send(WorkerFrame::Headers { id: id.to_string(), status, content_type });
+    send_chunks(id, &head, tx);
     while let Some(chunk) = stream.next().await {
         match chunk {
-            Ok(chunk) => send_chunks(&id, &chunk, tx),
+            Ok(chunk) => send_chunks(id, &chunk, tx),
             Err(e) => {
-                let reason = if e.is_timeout() { "timeout" } else { "stall" };
-                let _ = tx.send(WorkerFrame::Error { id, reason: Some(reason.to_string()) });
+                job.fail(tx, read_failure(&e), error_chain(&e));
                 return;
             }
         }
     }
-    let _ = tx.send(WorkerFrame::End { id });
+    let _ = tx.send(WorkerFrame::End { id: id.to_string() });
 }
 
 /// The Error reason for a backend error reply that is the backend's
@@ -1137,7 +1175,7 @@ fn tool_call_has_text(call: &Value) -> bool {
 
 #[cfg(test)]
 mod tests {
-    use super::{await_registration, clean_hostname, delta_tokens, detect_models,
+    use super::{await_registration, clean_hostname, delta_tokens, detect_models, error_chain,
                 parse_decode_idle_secs, proxy_job, resolve_hostname, valid_server,
                 worker_endpoint, Advert, Detector, Rejected, StreamUsage, UsageTailFilter};
     use std::time::Duration;
@@ -1351,6 +1389,145 @@ mod tests {
             }
             other => panic!("expected Headers, the body and End, got {other:?}"),
         }
+    }
+
+    /// Collects what a test logs, so it can check the worker console.
+    #[derive(Clone, Default)]
+    struct LogBuffer(std::sync::Arc<std::sync::Mutex<Vec<u8>>>);
+
+    impl std::io::Write for LogBuffer {
+        fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+            self.0.lock().unwrap().extend_from_slice(bytes);
+            Ok(bytes.len())
+        }
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+
+    /// Runs `work` and returns its result with every line it logged at
+    /// debug and above. The tokio test runtime is single threaded, so a
+    /// thread-local subscriber sees the whole job.
+    async fn logged<F: std::future::Future>(work: F) -> (F::Output, String) {
+        let buffer = LogBuffer::default();
+        let writer = buffer.clone();
+        let subscriber = tracing_subscriber::fmt()
+            .with_writer(move || writer.clone())
+            .with_ansi(false)
+            .with_max_level(tracing::Level::DEBUG)
+            .finish();
+        let guard = tracing::subscriber::set_default(subscriber);
+        let output = work.await;
+        drop(guard);
+        let log = String::from_utf8(buffer.0.lock().unwrap().clone()).unwrap();
+        (output, log)
+    }
+
+    /// The log line that contains `needle`, or a panic showing the whole log.
+    fn line_with<'a>(log: &'a str, needle: &str) -> &'a str {
+        log.lines().find(|line| line.contains(needle))
+            .unwrap_or_else(|| panic!("no line with {needle:?} in:\n{log}"))
+    }
+
+    /// Runs one job against a backend that sends the headers and one chunk,
+    /// then drops the connection mid-body.
+    async fn frames_for_broken_body(stream: bool) -> Vec<WorkerFrame> {
+        use axum::{body::Body, routing::post, Router};
+        let app = Router::new().route("/v1/chat/completions", post(|| async {
+            let pieces = futures::stream::unfold(0, |step| async move {
+                match step {
+                    0 => Some((Ok(bytes_of("data: {\"choices\":[]}\n\n")), 1)),
+                    1 => {
+                        tokio::time::sleep(Duration::from_millis(50)).await;
+                        Some((Err(std::io::Error::other("backend crashed")), 2))
+                    }
+                    _ => None,
+                }
+            });
+            ([("content-type", "text/event-stream")], Body::from_stream(pieces))
+        }));
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let backend = format!("http://{}/v1", listener.local_addr().unwrap());
+        tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        let job = serde_json::json!({"model": "m", "messages": [], "stream": stream});
+        proxy_job("j1".into(), job, backend, reqwest::Client::new(), tx).await;
+        let mut frames = Vec::new();
+        while let Ok(frame) = rx.try_recv() {
+            frames.push(frame);
+        }
+        frames
+    }
+
+    fn bytes_of(text: &'static str) -> axum::body::Bytes {
+        axum::body::Bytes::from_static(text.as_bytes())
+    }
+
+    #[tokio::test]
+    async fn an_unreachable_backend_is_logged_with_the_job_and_the_error() {
+        // A crashed llama-server: every job fails with "connect" and, before
+        // this was logged, the worker console stayed silent.
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let backend = format!("http://{}/v1", listener.local_addr().unwrap());
+        drop(listener);
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        let job = serde_json::json!({"model": "qwen", "messages": []});
+        let ((), log) = logged(
+            proxy_job("j7".into(), job, backend.clone(), reqwest::Client::new(), tx)).await;
+        assert!(matches!(rx.try_recv(), Ok(WorkerFrame::Error { reason: Some(r), .. }) if r == "connect"));
+        let line = line_with(&log, "job j7 failed");
+        assert!(line.contains("WARN"), "{line}");
+        assert!(line.contains("connect"), "{line}");
+        assert!(line.contains("model qwen"), "{line}");
+        assert!(line.contains(&format!("{backend}/chat/completions")), "{line}");
+        assert!(line.contains("error sending request"), "{line}");
+    }
+
+    #[tokio::test]
+    async fn a_backend_that_dies_mid_reply_is_logged() {
+        for stream in [true, false] {
+            let (frames, log) = logged(frames_for_broken_body(stream)).await;
+            assert!(matches!(frames.last(), Some(WorkerFrame::Error { reason: Some(r), .. }) if r == "stall"),
+                    "stream {stream}: {frames:?}");
+            let line = line_with(&log, "job j1 failed");
+            assert!(line.contains("stall"), "stream {stream}: {line}");
+            assert!(line.contains("model m"), "stream {stream}: {line}");
+        }
+    }
+
+    #[tokio::test]
+    async fn job_start_and_backend_failures_name_the_model_and_status() {
+        let oom = r#"{"error":{"type":"invalid_request_error","message":"cudaMemGetInfo: out of memory"}}"#;
+        let (_, log) = logged(frames_for(400, oom)).await;
+        let started = line_with(&log, "job j1 started");
+        assert!(started.contains("model m"), "{started}");
+        assert!(started.contains("stream false"), "{started}");
+        let failed = line_with(&log, "job j1 failed");
+        assert!(failed.contains("backend_oom"), "{failed}");
+        assert!(failed.contains("HTTP 400"), "{failed}");
+        assert!(failed.contains("out of memory"), "{failed}");
+
+        let (_, log) = logged(frames_for(400, r#"{"error":"bad request"}"#)).await;
+        let passed = line_with(&log, "job j1: backend returned HTTP 400");
+        assert!(passed.contains("model m"), "{passed}");
+    }
+
+    #[test]
+    fn error_chain_shows_every_cause() {
+        #[derive(Debug)]
+        struct Outer(std::io::Error);
+        impl std::fmt::Display for Outer {
+            fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                f.write_str("error sending request")
+            }
+        }
+        impl std::error::Error for Outer {
+            fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+                Some(&self.0)
+            }
+        }
+        let error = Outer(std::io::Error::other("connection refused"));
+        assert_eq!(error_chain(&error), "error sending request: connection refused");
     }
 
     /// The decoded bytes of every Chunk frame, in order. Panics on a Chunk
