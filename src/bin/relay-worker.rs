@@ -175,8 +175,14 @@ fn machine_id() -> Option<String> {
 
 async fn detect_models(client: &reqwest::Client, backend: &str) -> Result<Vec<String>> {
     let url = format!("{}/models", backend.trim_end_matches('/'));
-    let response = client.get(&url).send().await.context("backend /models request failed")?;
-    let value: Value = response.json().await.context("backend /models was not valid JSON")?;
+    let response = client.get(&url).send().await
+        .with_context(|| format!("backend not reachable at {url}"))?;
+    let status = response.status();
+    if !status.is_success() {
+        bail!("backend answered {url} with HTTP {status}; check that --backend ends in /v1");
+    }
+    let value: Value = response.json().await
+        .with_context(|| format!("backend {url} did not answer with JSON"))?;
     let mut models = Vec::new();
     if let Some(list) = value.get("data").and_then(Value::as_array) {
         for entry in list {
@@ -910,7 +916,7 @@ fn tool_call_has_text(call: &Value) -> bool {
 
 #[cfg(test)]
 mod tests {
-    use super::{clean_hostname, delta_tokens, parse_decode_idle_secs, proxy_job,
+    use super::{clean_hostname, delta_tokens, detect_models, parse_decode_idle_secs, proxy_job,
                 resolve_hostname, valid_server, worker_endpoint, StreamUsage,
                 UsageTailFilter};
     use relay::protocol::WorkerFrame;
@@ -977,6 +983,39 @@ mod tests {
         assert_eq!(clean_hostname(&long).unwrap().chars().count(), 64);
         assert_eq!(clean_hostname("localhost.localdomain"), None);
         assert_eq!(clean_hostname(""), None);
+    }
+
+    /// Serves `status` and `body` on /v1/models and returns the backend URL.
+    async fn models_backend(status: u16, content_type: &'static str, body: &str) -> String {
+        use axum::{http::StatusCode, routing::get, Router};
+        let body = body.to_string();
+        let app = Router::new().route("/v1/models", get(move || async move {
+            (StatusCode::from_u16(status).unwrap(), [("content-type", content_type)], body)
+        }));
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let backend = format!("http://{}/v1", listener.local_addr().unwrap());
+        tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        backend
+    }
+
+    #[tokio::test]
+    async fn model_detection_reports_a_failed_status_and_the_url() {
+        // W4: the status was ignored. A JSON error body gave an empty list
+        // and "no models to advertise"; a plain 404 gave "not valid JSON".
+        let cases = [(404, "text/plain", "404 page not found"),
+                     (500, "application/json", r#"{"error":"boom"}"#),
+                     (401, "application/json", r#"{"error":{"message":"no key"}}"#)];
+        for (status, content_type, body) in cases {
+            let backend = models_backend(status, content_type, body).await;
+            let err = detect_models(&reqwest::Client::new(), &backend).await
+                .expect_err("a failed status is an error, not an empty list");
+            let text = format!("{err:#}");
+            assert!(text.contains(&format!("HTTP {status}")), "{text}");
+            assert!(text.contains(&format!("{backend}/models")), "{text}");
+        }
+        let backend = models_backend(200, "application/json",
+            r#"{"data":[{"id":"b"},{"id":"a"},{"id":"b"}]}"#).await;
+        assert_eq!(detect_models(&reqwest::Client::new(), &backend).await.unwrap(), ["a", "b"]);
     }
 
     fn only_error(frames: &[WorkerFrame]) -> Option<&str> {
