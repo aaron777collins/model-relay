@@ -6867,6 +6867,36 @@ mod client_gone_tests {
         assert!(core.lock().jobs.is_empty(), "no slot is held for the departed client");
     }
 
+    /// P6: a client that leaves during prefill (nothing sent back yet) has
+    /// its job cancelled. If the worker is slow to acknowledge and the
+    /// reaper runs first, the reaper must neither strike the worker nor
+    /// reissue the request on another one: the abandon was the client's
+    /// doing, and a reissue would burn a second GPU for nobody.
+    #[tokio::test]
+    async fn the_reaper_does_not_reissue_or_strike_after_the_client_left() {
+        let core = fixture("client-gone-reap");
+        let (w1, mut cmd1) = worker_with_rx(&core, "w1");
+        let (_w2, mut cmd2) = worker_with_rx(&core, "w2");
+        let (session, rx) = chat_session(false);
+        let lease = lease_on(&core, &w1, session.clone());
+        let attempts = session.attempts.load(Ordering::Relaxed);
+        drop(rx);
+        core.client_gone(&session);
+        assert_eq!(cancels(&mut cmd1, &lease), 1, "the worker is told to stop");
+        // w1 has not acknowledged yet; the reaper sees a silent lease.
+        core.reap(Duration::ZERO, LEASE_MAX).await;
+        let jobs: Vec<String> = std::iter::from_fn(|| cmd2.try_recv().ok())
+            .filter_map(|frame| match frame {
+                ServerFrame::Job { id, .. } => Some(id),
+                _ => None,
+            })
+            .collect();
+        assert!(jobs.is_empty(), "no reissue for a departed client: {jobs:?}");
+        assert_eq!(w1.failures.load(Ordering::Relaxed), 0, "a client leaving is no strike");
+        assert_eq!(session.attempts.load(Ordering::Relaxed), attempts, "no failover attempt is made");
+        assert_eq!(cancels(&mut cmd1, &lease), 0, "the Cancel is not sent twice");
+    }
+
     /// A reissued attempt gets the same dispatch bookkeeping as a first
     /// attempt: its warm score (the dashboard's "routed warm" cache stat)
     /// and the replacement worker's least-recently-dispatched stamp. Before,
