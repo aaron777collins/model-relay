@@ -22,7 +22,7 @@ use relay::protocol::{
 use relay::scheduling::is_worker_fault;
 
 #[derive(Parser)]
-#[command(name = "relay-worker", about = "Attach a local model machine to a model relay")]
+#[command(name = "relay-worker", version, about = "Attach a local model machine to a model relay")]
 struct Cli {
     /// Relay URL: wss:// (or ws:// for a loopback address); a root path is
     /// completed to /worker automatically

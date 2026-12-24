@@ -4702,3 +4702,18 @@ async fn real_worker_logs_why_the_hub_rejected_it() {
     assert!(line.contains("not registered to that owner"), "{line}");
     let _ = std::fs::remove_file(&server.path);
 }
+
+/// W12: auto-update smoke-tests a downloaded build by running it with
+/// `--version` before swapping it in, so the worker binary must answer that
+/// flag with its own version and exit 0, without needing --owner or a key.
+#[test]
+fn worker_binary_prints_its_version() {
+    let output = std::process::Command::new(env!("CARGO_BIN_EXE_relay-worker"))
+        .arg("--version")
+        .env_remove("RELAY_OWNER_PASSWORD")
+        .output()
+        .unwrap();
+    assert!(output.status.success(), "{output:?}");
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    assert_eq!(stdout.trim(), format!("relay-worker {}", env!("CARGO_PKG_VERSION")));
+}
