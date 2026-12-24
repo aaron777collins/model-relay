@@ -4244,10 +4244,14 @@ fn assemble_stream_reply(text: &str) -> Option<serde_json::Value> {
         }
         let Ok(value) = serde_json::from_str::<serde_json::Value>(payload) else { continue };
         let Some(choices) = value.get("choices").and_then(serde_json::Value::as_array) else { continue };
-        if choices.len() != 1 {
-            return None;
-        }
-        let choice = &choices[0];
+        // The usage-only tail chunk (stream_options.include_usage, which
+        // the worker always asks for) has no choices: nothing to assemble.
+        // More than one choice (n > 1) cannot be cached as one reply.
+        let choice = match choices.as_slice() {
+            [] => continue,
+            [choice] => choice,
+            _ => return None,
+        };
         saw_choice = true;
         if let Some(delta) = choice.get("delta") {
             if let Some(piece) = delta.get("content").and_then(serde_json::Value::as_str) {
@@ -4336,6 +4340,27 @@ mod reply_tests {
         // incomplete stream (no finish_reason) => None
         let incomplete = line(&content_delta("hi"));
         assert!(assemble_stream_reply(&incomplete).is_none());
+    }
+
+    /// The worker asks for stream_options.include_usage, so backends end
+    /// the stream with a usage-only chunk whose choices array is empty.
+    /// That chunk carries no reply text and must not void the reply.
+    #[test]
+    fn stream_reply_ignores_the_usage_only_tail_chunk() {
+        let line = |value: serde_json::Value| format!("data: {value}\n\n");
+        let mut stream = String::new();
+        stream.push_str(&line(serde_json::json!({"choices": [{"delta": {"content": "Hi"}}]})));
+        stream.push_str(&line(serde_json::json!({"choices": [{"delta": {}, "finish_reason": "stop"}]})));
+        stream.push_str(&line(serde_json::json!({"choices": [],
+            "usage": {"prompt_tokens": 5, "completion_tokens": 1, "total_tokens": 6}})));
+        stream.push_str("data: [DONE]\n\n");
+        let reply = assemble_stream_reply(&stream).expect("the usage tail is skipped");
+        assert_eq!(reply["content"], "Hi");
+        // More than one choice (n > 1) still cannot be cached.
+        let multi = line(serde_json::json!({"choices": [
+            {"delta": {"content": "a"}, "finish_reason": "stop"},
+            {"delta": {"content": "b"}, "finish_reason": "stop"}]}));
+        assert!(assemble_stream_reply(&multi).is_none());
     }
 }
 
@@ -7569,5 +7594,57 @@ mod reconnect_tests {
         assert_eq!(core.lock().workers.len(), 4);
         assert_eq!(new.generation.load(Ordering::Relaxed),
                    old.generation.load(Ordering::Relaxed) + 1);
+    }
+}
+
+/// The worker's prefix-cache record after a whole request goes through
+/// route(): Headers, Chunks, End.
+#[cfg(test)]
+mod record_tests {
+    use super::*;
+    use super::stats_features_tests::fixture;
+
+    fn session_with_messages(stream: bool) -> (Arc<Session>, mpsc::Receiver<Downstream>) {
+        Session::with_pin(
+            None, Some("alice".to_string()), None, 0, "fast".to_string(), None, false,
+            "m".to_string(),
+            serde_json::json!({"stream": stream, "messages": [{"role": "user", "content": "hi"}]}),
+            JobKind::Chat, false)
+    }
+
+    /// Run one request to completion on a fresh worker and say whether the
+    /// worker kept a cache record afterwards.
+    async fn record_kept_after(tag: &str, stream: bool, content_type: &str, body: &[u8]) -> bool {
+        let core = fixture(tag);
+        let (tx, _cmd) = mpsc::unbounded_channel();
+        let worker = core.attach(WorkerState::new(
+            "w1".to_string(), "alice".to_string(), 1,
+            vec!["m".to_string()], HashMap::new(), HashMap::new(), tx)).unwrap();
+        let (session, _rx) = session_with_messages(stream);
+        let lease = {
+            let mut c = core.lock();
+            core.lease_locked(session, &worker, Allocation::None, None, &mut c, None)
+        };
+        core.route(&worker.id, WorkerFrame::Headers {
+            id: lease.id.clone(), status: 200, content_type: content_type.to_string() }).await;
+        core.route(&worker.id, WorkerFrame::Chunk {
+            id: lease.id.clone(), data: STANDARD.encode(body) }).await;
+        core.route(&worker.id, WorkerFrame::End { id: lease.id.clone() }).await;
+        let kept = worker.record.lock().unwrap().is_some();
+        kept
+    }
+
+    /// A streaming answer that ends with the usage-only chunk the worker
+    /// asks for keeps its record, so the next turn is routed back here.
+    #[tokio::test]
+    async fn a_stream_with_a_usage_tail_keeps_the_record() {
+        let line = |value: serde_json::Value| format!("data: {value}\n\n");
+        let mut body = String::new();
+        body.push_str(&line(serde_json::json!({"choices": [{"delta": {"content": "Hello"}}]})));
+        body.push_str(&line(serde_json::json!({"choices": [{"delta": {}, "finish_reason": "stop"}]})));
+        body.push_str(&line(serde_json::json!({"choices": [],
+            "usage": {"prompt_tokens": 5, "completion_tokens": 1, "total_tokens": 6}})));
+        body.push_str("data: [DONE]\n\n");
+        assert!(record_kept_after("record-usage-tail", true, "text/event-stream", body.as_bytes()).await);
     }
 }
