@@ -57,7 +57,7 @@
 //! scheduler and the worker socket loops. A hard crash can lose the last few
 //! seconds of records.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::fs;
 use std::path::Path;
 use std::sync::Mutex;
@@ -150,8 +150,9 @@ pub struct ExchangeStats {
 
 #[derive(Clone, Default, Serialize, Deserialize)]
 struct ExchangeData {
+    /// Oldest first by `ts`, so pruning pops from the front.
     #[serde(default)]
-    entries: Vec<ExchangeEntry>,
+    entries: VecDeque<ExchangeEntry>,
     /// Permanent per-owner totals (balance source of truth). `#[serde(default)]`
     /// so legacy files without totals load; open() rebuilds them from the
     /// surviving entries when missing.
@@ -227,6 +228,12 @@ impl ExchangeStore {
             // Audit-history cap: drop oldest entries beyond the cap. This
             // bounds the audit log only; balances come from totals and are
             // unaffected (earned credits survive the passage of time).
+            // Files from older versions may hold entries out of order.
+            let entries = data.entries.make_contiguous();
+            if !entries.is_sorted_by(|a, b| a.ts <= b.ts) {
+                entries.sort_by(|a, b| a.ts.total_cmp(&b.ts));
+                pruned = true;
+            }
             if data.entries.len() > max_entries {
                 Self::prune_entries(&mut data.entries, max_entries);
                 pruned = true;
@@ -272,20 +279,26 @@ impl ExchangeStore {
         self.file.writes()
     }
 
-    /// Drop the oldest entries until `len <= max_entries`. Entries are
-    /// appended chronologically in production, but record_exchange_at can
-    /// insert explicit timestamps, so sort (stably) by ts before draining.
-    fn prune_entries(entries: &mut Vec<ExchangeEntry>, max_entries: usize) {
-        if entries.len() <= max_entries {
-            return;
+    /// Drop the oldest entries until `len <= max_entries`. Entries are kept
+    /// oldest first, so this pops from the front and costs nothing per
+    /// surviving entry. It used to sort and shift all of them on every
+    /// record once the cap was reached (ST-03).
+    fn prune_entries(entries: &mut VecDeque<ExchangeEntry>, max_entries: usize) {
+        while entries.len() > max_entries {
+            entries.pop_front();
         }
-        entries.sort_by(|a, b| a.ts.partial_cmp(&b.ts).unwrap_or(std::cmp::Ordering::Equal));
-        let excess = entries.len() - max_entries;
-        entries.drain(..excess);
+    }
+
+    /// Insert keeping entries oldest first. Records arrive in time order,
+    /// so this is a push at the back; a backdated `ts` (or a clock that
+    /// stepped back) goes after every entry that is not newer.
+    fn insert_entry(entries: &mut VecDeque<ExchangeEntry>, entry: ExchangeEntry) {
+        let at = entries.partition_point(|e| e.ts <= entry.ts);
+        entries.insert(at, entry);
     }
 
     /// Rebuild per-owner totals from audit entries (legacy-file migration).
-    fn totals_from_entries(entries: &[ExchangeEntry]) -> HashMap<String, OwnerTotals> {
+    fn totals_from_entries(entries: &VecDeque<ExchangeEntry>) -> HashMap<String, OwnerTotals> {
         let mut totals: HashMap<String, OwnerTotals> = HashMap::new();
         let mut supplied_seen: HashSet<&str> = HashSet::new();
         let mut consumed_seen: HashSet<&str> = HashSet::new();
@@ -377,15 +390,15 @@ impl ExchangeStore {
         }
         // One exchange -> two entries (provider side + requester side),
         // same exchange_id, same credits.
-        for _ in 0..2 {
-            inner.data.entries.push(ExchangeEntry {
-                ts,
-                provider: provider.to_string(),
-                requester: requester.to_string(),
-                credits,
-                exchange_id: exchange_id.to_string(),
-            });
-        }
+        let entry = ExchangeEntry {
+            ts,
+            provider: provider.to_string(),
+            requester: requester.to_string(),
+            credits,
+            exchange_id: exchange_id.to_string(),
+        };
+        Self::insert_entry(&mut inner.data.entries, entry.clone());
+        Self::insert_entry(&mut inner.data.entries, entry);
         // Running totals are the permanent balance source: updated once per
         // Recorded exchange, independent of the audit-entry pruning below.
         inner.data.totals.entry(provider.to_string()).or_default().supplied_total += credits;
@@ -1009,7 +1022,7 @@ mod tests {
         // the whole file (about 100 ms per call at the 250k cap, in a
         // release build). Mutations must not scale with the ledger size.
         let path = temp_path("large");
-        let entries: Vec<ExchangeEntry> = (0..100_000u32)
+        let entries: VecDeque<ExchangeEntry> = (0..100_000u32)
             .map(|i| ExchangeEntry {
                 ts: 1_000_000.0 + f64::from(i),
                 provider: format!("p{}", i % 50),
@@ -1042,6 +1055,58 @@ mod tests {
         );
         drop(store);
         let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn records_stay_fast_when_the_ledger_is_at_its_cap() {
+        // Once the audit log reached its cap, every record sorted all the
+        // entries and shifted the whole list to drop the oldest two, under
+        // the store lock (ST-03). A record must not scale with the cap.
+        let cap = 100_000;
+        let path = temp_path("at-cap");
+        let entries: VecDeque<ExchangeEntry> = (0..cap as u32)
+            .map(|i| ExchangeEntry {
+                ts: 1_000_000.0 + f64::from(i),
+                provider: format!("p{}", i % 50),
+                requester: format!("r{}", i % 50),
+                credits: 1.0,
+                exchange_id: format!("cap-{}", i / 2),
+            })
+            .collect();
+        let data = ExchangeData { entries, ..ExchangeData::default() };
+        std::fs::write(&path, serde_json::to_vec(&data).unwrap()).unwrap();
+        let store = ExchangeStore::open_with_config(&path, cap).unwrap();
+        let started = std::time::Instant::now();
+        for i in 0..2_000 {
+            store.record_exchange("alice", "bob", 1.0, &format!("new-{i}"));
+        }
+        let elapsed = started.elapsed();
+        assert!(
+            elapsed < std::time::Duration::from_millis(500),
+            "2000 records took {elapsed:?} on a ledger at its {cap}-entry cap"
+        );
+        // The cap still holds, the oldest entries went first, and the
+        // newest are kept.
+        assert_eq!(store.stats().entries, cap);
+        // 2000 records added 4000 entries, so the first 4000 went.
+        let oldest = store.lock().data.entries.front().unwrap().exchange_id.clone();
+        assert_eq!(oldest, "cap-2000");
+        assert_eq!(store.recent("alice", 1)[0].exchange_id, "new-1999");
+        assert_eq!(store.balance("alice"), 2_000.0);
+        std::mem::forget(store); // skip the 100k-entry write on drop
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn entries_stay_oldest_first_when_timestamps_arrive_out_of_order() {
+        // Pruning drops the oldest by timestamp, not by arrival, so a
+        // backdated record (or a clock that stepped back) is pruned first.
+        let store = ExchangeStore::open_with_config(temp_path("order"), 4).unwrap();
+        store.record_exchange_at("a", "b", 1.0, "late", 300.0);
+        store.record_exchange_at("a", "b", 1.0, "early", 100.0);
+        store.record_exchange_at("a", "b", 1.0, "middle", 200.0);
+        let ids: Vec<String> = store.recent("a", 10).into_iter().map(|e| e.exchange_id).collect();
+        assert_eq!(ids, ["late", "late", "middle", "middle"]);
     }
 
     #[test]
