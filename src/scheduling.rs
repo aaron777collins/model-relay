@@ -3792,9 +3792,12 @@ impl RelayCore {
                 lease.touch();
                 // Workers split replies at CHUNK_SIZE, but relay-worker
                 // 0.8.7 and older send a whole non-streaming reply as one
-                // chunk, so accept anything up to MAX_FRAME.
+                // chunk, so accept anything up to MAX_FRAME. Those workers
+                // also send an empty reply as one empty chunk: it carries
+                // nothing, so it is skipped, and End delivers the Headers.
                 match STANDARD.decode(data.as_bytes()) {
-                    Ok(bytes) if !bytes.is_empty() && bytes.len() <= MAX_FRAME => {
+                    Ok(bytes) if bytes.is_empty() => {}
+                    Ok(bytes) if bytes.len() <= MAX_FRAME => {
                         if self.hold_error_chunk(&lease, &bytes) {
                             return;
                         }

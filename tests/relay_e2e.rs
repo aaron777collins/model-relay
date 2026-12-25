@@ -3275,8 +3275,9 @@ async fn http_error_worker(url: String, bearer: String, owner: String, name: Str
 }
 
 /// Same as `http_error_worker`, but the reply body is sent in Chunk frames
-/// of `piece` bytes. A `piece` larger than the body sends it as one frame,
-/// which is what relay-worker 0.8.7 and older did for non-streaming replies.
+/// of `piece` bytes. A `piece` of usize::MAX sends it as exactly one frame,
+/// even when the body is empty, which is what relay-worker 0.8.7 and older
+/// did for non-streaming replies.
 #[allow(clippy::too_many_arguments)]
 async fn scripted_reply_worker(url: String, bearer: String, owner: String, name: String,
                                model: String, status: u16, payload: String, piece: usize,
@@ -3330,7 +3331,12 @@ async fn scripted_reply_worker(url: String, bearer: String, owner: String, name:
                     jobs.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
                     let mut frames = vec![WorkerFrame::Headers { id: id.clone(), status,
                         content_type: "application/json".to_string() }];
-                    for part in payload.as_bytes().chunks(piece) {
+                    let parts: Vec<&[u8]> = if piece == usize::MAX {
+                        vec![payload.as_bytes()]
+                    } else {
+                        payload.as_bytes().chunks(piece).collect()
+                    };
+                    for part in parts {
                         frames.push(WorkerFrame::Chunk { id: id.clone(),
                             data: STANDARD.encode(part) });
                     }
@@ -4422,6 +4428,38 @@ async fn old_worker_single_chunk_large_reply_is_delivered() {
         Some(answer.len()));
     assert_eq!(jobs.load(std::sync::atomic::Ordering::SeqCst), 1);
     let worker = worker_status(&server, "w1-old");
+    assert_eq!(worker["hang_failures"].as_u64(), Some(0), "no strike: {worker}");
+
+    w1.abort();
+    let _ = std::fs::remove_file(&server.path);
+}
+
+/// T2, hub side: workers up to 0.8.7 send an empty non-streaming reply
+/// as one empty Chunk frame. The hub refused it as bad_chunk, so the
+/// caller got a 502 and a healthy worker a hang strike. An empty chunk
+/// carries nothing, so the hub now skips it and the caller gets the
+/// backend's empty 200.
+#[tokio::test]
+async fn old_worker_empty_chunk_reply_is_delivered() {
+    let server = start_server("empty-one-chunk", &[("alice", "alice-password-1")]).await;
+    server.ledger.credit_owner_for_test("alice", 100_000.0);
+    let key = owner_api_key(server.port, "alice", "alice-password-1").await;
+    let jobs = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let (ready_tx, mut ready_rx) = mpsc::channel::<()>(1);
+    let w1 = tokio::spawn(scripted_reply_worker(
+        format!("ws://127.0.0.1:{}/worker", server.port), key.clone(),
+        "alice".to_string(), "w1-old-empty".to_string(), "empty-model".to_string(),
+        200, String::new(), usize::MAX, jobs.clone(), ready_tx));
+    ready_rx.recv().await.unwrap();
+    wait_for_free_workers(&server, 1).await;
+
+    let response = post_chat(server.port, &key, "empty-model", None).await;
+    let status = response.status().as_u16();
+    let body = response.text().await.unwrap();
+    assert_eq!(status, 200, "the empty reply is delivered: {body}");
+    assert_eq!(body, "");
+    assert_eq!(jobs.load(std::sync::atomic::Ordering::SeqCst), 1, "no failover");
+    let worker = worker_status(&server, "w1-old-empty");
     assert_eq!(worker["hang_failures"].as_u64(), Some(0), "no strike: {worker}");
 
     w1.abort();
