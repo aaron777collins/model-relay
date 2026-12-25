@@ -5057,6 +5057,30 @@ fn worker_binary_prints_its_version() {
     assert_eq!(stdout.trim(), format!("relay-worker {}", env!("CARGO_PKG_VERSION")));
 }
 
+/// A release download is streamed from disk with its size up front, so a
+/// burst of workers updating at once does not hold a copy of the binary in
+/// memory per download. The bytes and the length must still be exact.
+#[tokio::test]
+async fn release_download_streams_a_large_binary_with_its_length() {
+    let server = start_server("releases-large", &[]).await;
+    let base = format!("http://127.0.0.1:{}", server.port);
+    let name = "relay-worker-9.9.9-linux-x86_64";
+    let payload: Vec<u8> = (0..6 * 1024 * 1024 + 123).map(|i: u32| (i % 251) as u8).collect();
+    publish_release(&server.releases, name, &payload);
+
+    let response = reqwest::get(format!("{base}/releases/{name}")).await.unwrap();
+    assert_eq!(response.status(), 200);
+    let length = response.headers().get(reqwest::header::CONTENT_LENGTH)
+        .expect("a release download states its length").to_str().unwrap().to_string();
+    assert_eq!(length, payload.len().to_string());
+    let body = response.bytes().await.unwrap();
+    assert_eq!(body.len(), payload.len());
+    assert!(body.as_ref() == payload.as_slice(), "downloaded bytes differ");
+
+    let _ = std::fs::remove_dir_all(&server.releases);
+    let _ = std::fs::remove_file(&server.path);
+}
+
 /// W12: a freshly installed update is marked unconfirmed so the next update
 /// keeps the known-good `.prev`. The worker clears the mark once it has
 /// registered, and leaves the rollback copy alone.
