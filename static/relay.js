@@ -1484,7 +1484,9 @@ async function resetPassword(name, currentEmail) {
 
 byId('login').addEventListener('submit', async event => {
   event.preventDefault();
-  const button = event.submitter;
+  // submitter is null for form.requestSubmit() with no argument (some
+  // password managers do this) and missing in Safari before 15.4.
+  const button = event.submitter || byId('login-submit');
   button.disabled = true;
   setText('login-error', '');
   byId('signin-resend-verify').hidden = true;

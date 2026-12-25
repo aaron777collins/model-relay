@@ -72,8 +72,11 @@ function render() {}
 function clearSessionViews() {}
 function showLanding() {}
 let bodies = {};
+// The sign-in button's state each time the page calls fetch.
+let disabledDuring = [];
 globalThis.fetch = async (path, options) => {
   calls.push(path);
+  disabledDuring.push(elements['login-submit']?.disabled);
   bodies[path] = options?.body;
   const [status, body] = routes[path] || [404, {}];
   return { ok: status < 400, status, json: async () => body };
@@ -83,8 +86,10 @@ function reset(mode) {
   mySession = null;
   calls = [];
   elements = { login: elements?.login };
+  disabledDuring = [];
   for (const id of ['login', 'login-error', 'login-email', 'password', 'signup-confirm',
-    'landing', 'console', 'signin', 'connection', 'signin-resend-verify']) elements[id] ??= element(id);
+    'landing', 'console', 'signin', 'connection', 'signin-resend-verify',
+    'login-submit']) elements[id] ??= element(id);
   elements['signin-resend-verify'].hidden = true;
   elements.login.hidden = false;
   elements.landing.hidden = true;
@@ -104,6 +109,12 @@ async function submit() {
   await submitHandler({ preventDefault() {}, submitter: button });
   await flush();
   return button;
+}
+// A submit event with no submitter: form.requestSubmit() with no argument
+// sets it to null, and Safari before 15.4 has no such property at all.
+async function submitWithoutSubmitter(event) {
+  await submitHandler({ preventDefault() {}, ...event });
+  await flush();
 }
 "#;
 
@@ -155,6 +166,15 @@ const CASES: &str = r#"
   routes = { '/api/login-owner': [401, { error: { message: 'The email or password is not correct.' } }] };
   await submit();
   console.log(`wrong error=${byId('login-error').textContent} resend_shown=${!resend.hidden}`);
+
+  // No submitter: the form's own button is disabled while the request runs.
+  for (const [name, event] of [['null', { submitter: null }], ['missing', {}]]) {
+    reset('owner');
+    routes = { '/api/login-owner': [401, { error: { message: 'The email or password is not correct.' } }] };
+    await submitWithoutSubmitter(event);
+    console.log(`no_submitter=${name} calls=${calls.join(',')} disabled_during=${disabledDuring.join(',')}`
+      + ` button_disabled=${byId('login-submit').disabled} error=${byId('login-error').textContent}`);
+  }
 })();
 "#;
 
@@ -187,5 +207,11 @@ fn signup_stays_on_the_check_your_email_panel() {
         "resend calls=/api/resend-verification body={\"email\":\"new@example.com\"} \
          msg=Verification email sent. button_disabled=false",
         "wrong error=The email or password is not correct. resend_shown=false",
+        // No submitter on the event: the sign-in still runs, with the form's
+        // own button disabled while it does.
+        "no_submitter=null calls=/api/login-owner disabled_during=true \
+         button_disabled=false error=The email or password is not correct.",
+        "no_submitter=missing calls=/api/login-owner disabled_during=true \
+         button_disabled=false error=The email or password is not correct.",
     ]);
 }
