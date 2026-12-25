@@ -155,6 +155,11 @@ cargo test          # unit + end-to-end routing/priority tests
 cargo clippy --all-targets
 ```
 
+CI (`.github/workflows/ci.yml`) runs the build with rustc warnings denied,
+the full test suite and a `node --check` of the dashboard script on Linux and
+macOS, plus the library tests five times at 64 threads to catch races. Clippy
+is reported there but does not fail the run yet.
+
 ## License
 
 MIT

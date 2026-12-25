@@ -219,3 +219,32 @@ fn the_build_uses_no_deprecated_apis() {
     );
 }
 
+/// Nothing else checks a push: CI must build, test and lint on both the
+/// platforms the hub and workers run on, and syntax-check the dashboard.
+#[test]
+fn ci_builds_tests_and_lints_on_linux_and_mac() {
+    let path = repo().join(".github/workflows/ci.yml");
+    let text = fs::read_to_string(&path)
+        .unwrap_or_else(|_| panic!("{} is missing, so nothing checks a push", path.display()));
+    for wanted in [
+        "ubuntu-latest",
+        "macos-latest",
+        "cargo build --all-targets",
+        "cargo test --no-fail-fast",
+        "cargo clippy --all-targets",
+        "node --check static/relay.js",
+        // The scheduling tests only flake under heavy parallelism (T3), so a
+        // separate job runs the library tests that way, several times.
+        "--test-threads=64",
+    ] {
+        assert!(text.contains(wanted), "{} never runs `{wanted}`", path.display());
+    }
+    // A plain build must work on a stock runner, with no cross toolchain.
+    for cross in ["zigcc", "setup-zig", "deploy/cross"] {
+        assert!(
+            !text.contains(cross),
+            "{} uses `{cross}`, but a native build needs no cross toolchain",
+            path.display()
+        );
+    }
+}
