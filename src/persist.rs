@@ -36,8 +36,8 @@ pub struct JsonFile {
     /// None for an in-memory store, which never writes.
     path: Option<PathBuf>,
     dirty: AtomicBool,
-    /// Held for a whole flush (snapshot through rename) so two flushes can
-    /// neither share the temporary file nor land an older snapshot last.
+    /// Held for a whole flush (snapshot through rename) so two flushes of
+    /// one store can never land an older snapshot last.
     write_lock: Mutex<()>,
     writes: AtomicU64,
 }
@@ -102,8 +102,20 @@ impl JsonFile {
     }
 }
 
+/// A temporary file next to `path` that no other write uses, in this
+/// process or another: `<name>.<pid>.<n>.tmp`. A shared name let two
+/// overlapping writes mix their bytes in one file and publish the result.
+fn temporary_path(path: &Path) -> PathBuf {
+    static NEXT: AtomicU64 = AtomicU64::new(0);
+    let n = NEXT.fetch_add(1, Ordering::Relaxed);
+    let mut name = path.file_name().unwrap_or_default().to_os_string();
+    name.push(format!(".{}.{n}.tmp", std::process::id()));
+    path.with_file_name(name)
+}
+
 /// Write `value` to `path` as compact JSON, atomically: a temporary file
-/// (owner-only on unix) renamed over the target.
+/// (owner-only on unix) renamed over the target. A failed write removes its
+/// temporary file.
 pub fn write_json<T: Serialize + ?Sized>(path: &Path, value: &T) -> io::Result<()> {
     if let Some(parent) = path.parent() {
         if !parent.as_os_str().is_empty() {
@@ -111,7 +123,7 @@ pub fn write_json<T: Serialize + ?Sized>(path: &Path, value: &T) -> io::Result<(
         }
     }
     let raw = serde_json::to_vec(value)?;
-    let temporary = path.with_extension("tmp");
+    let temporary = temporary_path(path);
     let mut options = OpenOptions::new();
     options.write(true).create(true).truncate(true);
     #[cfg(unix)]
@@ -119,8 +131,14 @@ pub fn write_json<T: Serialize + ?Sized>(path: &Path, value: &T) -> io::Result<(
         use std::os::unix::fs::OpenOptionsExt;
         options.mode(0o600);
     }
-    options.open(&temporary)?.write_all(&raw)?;
-    fs::rename(&temporary, path)
+    let written = options
+        .open(&temporary)
+        .and_then(|mut file| file.write_all(&raw))
+        .and_then(|()| fs::rename(&temporary, path));
+    if written.is_err() {
+        let _ = fs::remove_file(&temporary);
+    }
+    written
 }
 
 /// Spawn a task that flushes `store` every `every` on the blocking pool.
@@ -195,7 +213,45 @@ mod tests {
         assert!(file.is_dirty(), "a failed write must be retried");
         assert_eq!(file.writes(), 0);
         let _ = fs::remove_dir_all(&path);
-        let _ = fs::remove_file(path.with_extension("tmp"));
+        let dir = path.parent().unwrap();
+        let stem = path.file_name().unwrap().to_string_lossy().into_owned();
+        let leftovers: Vec<_> = fs::read_dir(dir)
+            .unwrap()
+            .filter_map(|e| e.ok())
+            .map(|e| e.file_name().to_string_lossy().into_owned())
+            .filter(|name| name.starts_with(&stem) && name.ends_with(".tmp"))
+            .collect();
+        assert!(leftovers.is_empty(), "a failed write left {leftovers:?}");
+    }
+
+    // Two files on the same path (or any two writers to one target) used to
+    // share one temporary file. Overlapping writes interleaved their bytes
+    // in it, and the second rename failed because the first had moved it.
+    #[test]
+    fn overlapping_writers_to_one_path_never_corrupt_it() {
+        let path = temp_path("overlap");
+        let _ = fs::remove_file(&path);
+        let writers: Vec<_> = (0..4u64)
+            .map(|id| {
+                let path = path.clone();
+                std::thread::spawn(move || {
+                    let file = JsonFile::new(&path);
+                    let payload: Vec<u64> = vec![id; 50_000];
+                    for _ in 0..30 {
+                        file.mark_dirty();
+                        file.flush(|| payload.clone()).expect("every write must land");
+                    }
+                })
+            })
+            .collect();
+        for w in writers {
+            w.join().unwrap();
+        }
+        let text = fs::read_to_string(&path).unwrap();
+        let read: Vec<u64> = serde_json::from_str(&text).expect("the file must parse");
+        assert_eq!(read.len(), 50_000);
+        assert!(read.iter().all(|v| *v == read[0]), "bytes from two writes were mixed");
+        let _ = fs::remove_file(&path);
     }
 
     #[test]

@@ -1256,6 +1256,63 @@ mod tests {
         let _ = fs::remove_file(&path);
     }
 
+    // 28. begin and end run on the ticker's blocking thread and on worker
+    //     register and disconnect, while the saver and Drop flush. Writers
+    //     that overlapped used to share one temporary file and could publish
+    //     interleaved bytes, or an older snapshot over a newer one, and
+    //     relayd then refused to start ("cannot open availability file").
+    #[test]
+    fn concurrent_mutations_and_flushes_leave_a_file_that_reopens() {
+        let path = temp_path("threads");
+        let store = std::sync::Arc::new(
+            AvailabilityStore::open_with_config(
+                &path,
+                AVAILABILITY_WINDOW_SECS_DEFAULT,
+                DISCONNECT_GRACE_SECS_DEFAULT,
+                AVAILABILITY_MAX_SEGMENTS,
+            )
+            .unwrap(),
+        );
+        // Seed a thousand closed segments so each write takes a while.
+        let t0 = now() - 100_000.0;
+        for i in 0..1000 {
+            let ts = t0 + 3.0 * i as f64;
+            store.begin("seed", "w1", 5.0, ts);
+            store.end("seed", "w1", ts + 1.0);
+        }
+        let threads: Vec<_> = (0..8)
+            .map(|id| {
+                let store = store.clone();
+                std::thread::spawn(move || {
+                    let name = format!("w{id}");
+                    for i in 0..20 {
+                        // Gaps between segments, so nothing merges on reopen.
+                        let ts = t0 + 3.0 * i as f64;
+                        store.begin("alice", &name, 10.0, ts);
+                        store.flush().unwrap();
+                        store.end("alice", &name, ts + 1.0);
+                        store.flush().unwrap();
+                    }
+                })
+            })
+            .collect();
+        for t in threads {
+            t.join().unwrap();
+        }
+        let expected = store.segment_count();
+        assert_eq!(expected, 1000 + 8 * 20);
+        drop(std::sync::Arc::into_inner(store).unwrap());
+        let reopened = AvailabilityStore::open_with_config(
+            &path,
+            AVAILABILITY_WINDOW_SECS_DEFAULT,
+            DISCONNECT_GRACE_SECS_DEFAULT,
+            AVAILABILITY_MAX_SEGMENTS,
+        )
+        .expect("the file must parse after overlapping writes");
+        assert_eq!(reopened.segment_count(), expected, "an older snapshot landed last");
+        let _ = fs::remove_file(&path);
+    }
+
     // 26. The store file is written compact. At the old segment volume the
     //     pretty-printed file was 28 MB, about twice the compact size.
     #[test]
