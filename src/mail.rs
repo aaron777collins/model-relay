@@ -91,20 +91,44 @@ impl Mailer {
 
     /// Email a verification link + 6-digit code.
     pub async fn send_verification(&self, to: &str, _name: &str, link: &str, code: &str) -> Result<(), String> {
-        let text = format!(
-            "Welcome to OpenMyToken!\n\nConfirm your email address to activate your account:\n\n{link}\n\nYour verification code (valid 1 hour, in case you are signing up through an AI agent): {code}\n\n             This link expires in 24 hours. If you did not create an OpenMyToken account, you can ignore this email.\n"
-        );
-        self.send(to, "Verify your OpenMyToken email", &text).await
+        self.send(to, "Verify your OpenMyToken email", &verification_body(link, code)).await
     }
 
     /// Email a password-reset link.
     pub async fn send_password_reset(&self, to: &str, link: &str) -> Result<(), String> {
-        let text = format!(
-            "You (or someone) asked to reset your OpenMyToken password.\n\nSet a new password here:\n\n{link}\n\n\\\n             This link expires in 24 hours. If you did not request this, you can ignore this email — your password stays unchanged.\n"
-        );
-        self.send(to, "Reset your OpenMyToken password", &text).await
+        self.send(to, "Reset your OpenMyToken password", &reset_body(link)).await
     }
 }
+
+/// The plain-text body of the verification email.
+fn verification_body(link: &str, code: &str) -> String {
+    format!(
+        concat!(
+            "Welcome to OpenMyToken!\n\n",
+            "Confirm your email address to activate your account:\n\n",
+            "{link}\n\n",
+            "Your verification code (valid 1 hour, in case you are signing up through an AI agent): {code}\n\n",
+            "This link expires in 24 hours. If you did not create an OpenMyToken account, you can ignore this email.\n",
+        ),
+        link = link,
+        code = code,
+    )
+}
+
+/// The plain-text body of the password-reset email.
+fn reset_body(link: &str) -> String {
+    format!(
+        concat!(
+            "You (or someone) asked to reset your OpenMyToken password.\n\n",
+            "Set a new password here:\n\n",
+            "{link}\n\n",
+            "This link expires in 24 hours. If you did not request this, you can ignore this email ",
+            "and your password stays unchanged.\n",
+        ),
+        link = link,
+    )
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -172,5 +196,32 @@ mod tests {
         .expect("a bad RELAY_MAIL_FROM is an error");
         assert!(err.contains("RELAY_MAIL_FROM"), "{err}");
         assert!(err.contains("not an email"), "{err}");
+    }
+
+    /// Checks a plain-text email body: no stray backslash line, no line
+    /// indented by leftover source whitespace, and the expiry note in its
+    /// own paragraph.
+    fn assert_clean_body(body: &str, expiry: &str) {
+        for line in body.lines() {
+            assert_ne!(line.trim(), "\\", "stray backslash line in:\n{body}");
+            assert!(!line.starts_with(' '), "indented line {line:?} in:\n{body}");
+        }
+        assert!(body.contains(&format!("\n\n{expiry}")), "expiry note not in its own paragraph:\n{body}");
+    }
+
+    #[test]
+    fn verification_body_is_clean_text() {
+        let body = verification_body("https://example.org/verify?t=abc", "123456");
+        assert!(body.contains("\n\nhttps://example.org/verify?t=abc\n\n"), "{body}");
+        assert!(body.contains("123456"), "{body}");
+        assert_clean_body(&body, "This link expires in 24 hours.");
+    }
+
+    #[test]
+    fn reset_body_is_clean_text() {
+        let body = reset_body("https://example.org/reset?t=abc");
+        assert!(body.contains("\n\nhttps://example.org/reset?t=abc\n\n"), "{body}");
+        assert_clean_body(&body, "This link expires in 24 hours.");
+        assert!(!body.contains('\u{2014}'), "no em dashes in mail text:\n{body}");
     }
 }
