@@ -8571,4 +8571,72 @@ mod client_number_tests {
                 "a paused worker is not the owner's own capacity");
         assert!(core.has_worker(&mine.id), "a paused worker is still connected");
     }
+
+    /// The checks the chat path used before `has_worker` and
+    /// `has_unpaused_worker_for`: scan the dashboard status payload.
+    fn status_has_worker(core: &RelayCore, id: &str) -> bool {
+        core.status()["workers"].as_array().unwrap().iter()
+            .any(|w| w["id"].as_str() == Some(id))
+    }
+
+    fn status_has_unpaused_worker_for(core: &RelayCore, owner: &str) -> bool {
+        core.status()["workers"].as_array().unwrap().iter()
+            .any(|w| w["owner"].as_str() == Some(owner) && !w["paused"].as_bool().unwrap_or(false))
+    }
+
+    #[test]
+    fn worker_checks_agree_with_the_status_payload() {
+        let core = fixture("clients-worker-checks-agree");
+        let plain = attach_worker(&core, "alice", "plain");
+        let paused = attach_worker(&core, "bob", "paused");
+        let suspended = attach_worker(&core, "carol", "suspended");
+        let closing = attach_worker(&core, "dave", "closing");
+        let paused_and_up = attach_worker(&core, "erin", "paused-one");
+        attach_worker(&core, "erin", "running-one");
+        paused.paused.store(true, Ordering::Relaxed);
+        paused_and_up.paused.store(true, Ordering::Relaxed);
+        suspended.suspended_until.store(epoch() as u64 + 600, Ordering::Relaxed);
+        closing.closing.store(true, Ordering::Relaxed);
+
+        for id in [plain.id.as_str(), paused.id.as_str(), suspended.id.as_str(),
+                   closing.id.as_str(), paused_and_up.id.as_str(), "no-such-worker"] {
+            assert_eq!(core.has_worker(id), status_has_worker(&core, id), "worker {id}");
+        }
+        for owner in ["alice", "bob", "carol", "dave", "erin", "nobody"] {
+            assert_eq!(core.has_unpaused_worker_for(owner),
+                       status_has_unpaused_worker_for(&core, owner), "owner {owner}");
+        }
+        assert!(!core.has_unpaused_worker_for("bob"), "a paused worker is not own capacity");
+        assert!(core.has_unpaused_worker_for("carol"), "a suspended worker is still own capacity");
+        assert!(core.has_unpaused_worker_for("erin"), "one running worker is enough");
+    }
+
+    #[test]
+    fn worker_checks_stay_cheap_with_many_workers() {
+        let core = fixture("clients-worker-checks-cheap");
+        let workers: Vec<_> = (0..50)
+            .map(|i| attach_worker(&core, &format!("owner-{i}"), &format!("w{i}")))
+            .collect();
+        let last = &workers.last().unwrap().id;
+        let checks = 1_000;
+
+        let started = Instant::now();
+        for _ in 0..checks {
+            assert!(core.has_worker(last));
+            assert!(!core.has_unpaused_worker_for("nobody"));
+        }
+        let cheap = started.elapsed();
+
+        let started = Instant::now();
+        for _ in 0..checks {
+            assert!(status_has_worker(&core, last));
+            assert!(!status_has_unpaused_worker_for(&core, "nobody"));
+        }
+        let via_status = started.elapsed();
+
+        assert!(cheap < Duration::from_millis(200),
+                "{checks} admission checks over 50 workers took {cheap:?}");
+        assert!(cheap < via_status,
+                "the direct checks ({cheap:?}) must beat building the status ({via_status:?})");
+    }
 }
