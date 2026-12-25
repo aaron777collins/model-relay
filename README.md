@@ -64,7 +64,8 @@ Want to plug a computer into an existing network like
 
 Same binary, from source — cross-platform (Linux, Windows, macOS; build on
 the platform you run, or cross-compile with
-`cargo build --release --target <triple>`):
+`cargo build --release --target <triple>`; from a Mac to x86_64 Linux, run
+`deploy/cross/build-linux-x86_64.sh`, which needs zig):
 
 ```bash
 git clone https://github.com/Dougie777/model-relay
