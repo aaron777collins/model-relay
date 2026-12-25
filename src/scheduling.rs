@@ -38,13 +38,16 @@ pub const SUSPEND_SECS: u64 = 300;
 pub const SUSPEND_MAX_SECS: u64 = 3600;
 /// Successive suspensions multiply by this.
 pub const SUSPEND_FACTOR: u64 = 3;
-/// How long a strike pushes a worker to the back of the routing order.
-/// Strikes only clear on a success, and a worker ranked last under light
-/// load never gets the job that would clear them, so without a limit one
-/// stray failure sidelined a fast machine until a busy spell or a
-/// reconnect. Past this, its strikes still count toward suspension, but
-/// it ranks like a clean worker again.
-pub const STRIKE_RANK_SECS: u64 = 600;
+/// How long a strike keeps a worker behind clean workers in the routing
+/// order: 7 days. Routing strikes are sticky on purpose, to keep the
+/// network healthy. Successes do not wear them off; only this long expiry,
+/// a dashboard un-pause, or a clean registration benchmark clears them.
+/// They are separate from `failures`, the run of failures in a row that
+/// drives suspension, which a real answer still resets as on main.
+pub const STRIKE_EXPIRY_SECS: u64 = 7 * 24 * 60 * 60;
+/// Most strike times a worker keeps for the routing order (the oldest is
+/// dropped past this).
+pub const RANK_STRIKES_KEPT: usize = 16;
 /// Reap leases whose worker has not reported anything for this long, so a
 /// wedged job cannot pin a worker's slot forever. Every Headers, Chunk and
 /// Stats frame restarts the clock, so a long answer that keeps streaming
@@ -835,8 +838,9 @@ pub struct WorkerState {
     /// timeouts, backend errors). Reset to zero on the first success.
     /// SUSPEND after BAD_STRIKES.
     pub failures: AtomicU32,
-    /// Epoch seconds of the last strike (see STRIKE_RANK_SECS).
-    pub last_failure: AtomicU64,
+    /// Epoch seconds of each recent strike, oldest first, for the routing
+    /// order (see STRIKE_EXPIRY_SECS). Not reset by a success.
+    pub strike_times: Mutex<Vec<u64>>,
     /// Timeouts in a row (worker Error frames with reason "timeout": no
     /// bytes from the backend for 300s). Reset to zero by a real answer.
     /// One is tolerated as a long prefill; from TIMEOUT_STRIKES in a row on
@@ -907,7 +911,7 @@ impl WorkerState {
             paused: AtomicBool::new(false),
             job_count: AtomicUsize::new(0),
             failures: AtomicU32::new(0),
-            last_failure: AtomicU64::new(0),
+            strike_times: Mutex::new(Vec::new()),
             timeouts: AtomicU32::new(0),
             suspended_until: AtomicU64::new(0),
             suspensions: AtomicU32::new(0),
@@ -939,10 +943,11 @@ impl WorkerState {
     fn restore(&self, state: &Retained) {
         self.paused.store(state.paused, Ordering::Relaxed);
         self.failures.store(state.failures, Ordering::Relaxed);
-        // The saved state has no strike time: count restored strikes from
-        // now, so they rank for one STRIKE_RANK_SECS window at most.
-        if state.failures > 0 {
-            self.last_failure.store(epoch() as u64, Ordering::Relaxed);
+        // The saved state has no strike times: count restored strikes as
+        // struck now.
+        let now = epoch() as u64;
+        for _ in 0..state.failures.min(RANK_STRIKES_KEPT as u32) {
+            self.add_rank_strike(now);
         }
         self.timeouts.store(state.timeouts, Ordering::Relaxed);
         self.suspended_until.store(state.suspended_until, Ordering::Relaxed);
@@ -956,12 +961,24 @@ impl WorkerState {
     }
 
     /// Strikes that still count for the routing order at `now` (epoch
-    /// seconds): all of them within STRIKE_RANK_SECS of the last one,
-    /// none after.
-    fn ranking_strikes(&self, now: u64) -> u32 {
-        let failures = self.failures.load(Ordering::Relaxed);
-        let last = self.last_failure.load(Ordering::Relaxed);
-        if failures > 0 && now.saturating_sub(last) < STRIKE_RANK_SECS { failures } else { 0 }
+    /// seconds): each one younger than STRIKE_EXPIRY_SECS.
+    pub fn ranking_strikes(&self, now: u64) -> u32 {
+        let times = self.strike_times.lock().unwrap_or_else(|e| e.into_inner());
+        times.iter().filter(|&&at| now.saturating_sub(at) < STRIKE_EXPIRY_SECS).count() as u32
+    }
+
+    /// Record a strike at `now` for the routing order, dropping expired
+    /// ones and keeping at most RANK_STRIKES_KEPT.
+    pub fn add_rank_strike(&self, now: u64) {
+        let mut times = self.strike_times.lock().unwrap_or_else(|e| e.into_inner());
+        times.retain(|&at| now.saturating_sub(at) < STRIKE_EXPIRY_SECS);
+        times.push(now);
+        let excess = times.len().saturating_sub(RANK_STRIKES_KEPT);
+        times.drain(..excess);
+    }
+
+    fn clear_rank_strikes(&self) {
+        self.strike_times.lock().unwrap_or_else(|e| e.into_inner()).clear();
     }
 
     fn free(&self) -> bool {
@@ -1568,7 +1585,7 @@ impl RelayCore {
     /// zero on the first success.
     pub fn note_failure(&self, worker: &Arc<WorkerState>, reason: &str) {
         let strikes = worker.failures.fetch_add(1, Ordering::Relaxed) + 1;
-        worker.last_failure.store(epoch() as u64, Ordering::Relaxed);
+        worker.add_rank_strike(epoch() as u64);
         if strikes >= BAD_STRIKES {
             // Ladder: first suspension SUSPEND_SECS, each subsequent one
             // multiplies by SUSPEND_FACTOR up to SUSPEND_MAX_SECS. The count
@@ -1980,7 +1997,8 @@ impl RelayCore {
             if existing.name == worker.name && existing.owner == worker.owner {
                 has_twin = true;
                 worker.failures.store(existing.failures.load(Ordering::Relaxed), Ordering::Relaxed);
-                worker.last_failure.store(existing.last_failure.load(Ordering::Relaxed), Ordering::Relaxed);
+                *worker.strike_times.lock().unwrap_or_else(|e| e.into_inner()) =
+                    existing.strike_times.lock().unwrap_or_else(|e| e.into_inner()).clone();
                 worker.timeouts.store(existing.timeouts.load(Ordering::Relaxed), Ordering::Relaxed);
                 worker.suspended_until.store(existing.suspended_until.load(Ordering::Relaxed), Ordering::Relaxed);
                 worker.suspensions.store(existing.suspensions.load(Ordering::Relaxed), Ordering::Relaxed);
@@ -3703,6 +3721,12 @@ impl RelayCore {
                         self.note_failure(worker, failure_reason.as_deref().unwrap_or("http_error")),
                     TerminalKind::End if healthy => {
                         self.note_success(worker);
+                        // A clean registration benchmark clears routing
+                        // strikes, as it cleared every strike on main. A
+                        // chat success does not (see STRIKE_EXPIRY_SECS).
+                        if succeeded && lease.session.kind == JobKind::Benchmark {
+                            worker.clear_rank_strikes();
+                        }
                         // Owner-affinity window (Feature 1): a healthy
                         // completion by the machine owner refreshes the
                         // window to completion time — long jobs anchor the
@@ -4359,6 +4383,7 @@ impl RelayCore {
             // clear its strikes, suspension, and the backoff ladder so it
             // starts from a clean 300s base, exactly like a fresh recovery.
             worker.failures.store(0, Ordering::Relaxed);
+            worker.clear_rank_strikes();
             worker.timeouts.store(0, Ordering::Relaxed);
             worker.suspended_until.store(0, Ordering::Relaxed);
             worker.suspensions.store(0, Ordering::Relaxed);
@@ -7062,33 +7087,81 @@ mod strike_tests {
         assert_eq!(outcome.as_deref(), Some("worker_disconnected"));
     }
 
-    /// A strike used to rank a worker last for good: strikes clear only on
-    /// a success, and under light load a worker ranked last never gets the
-    /// job that would clear them. After STRIKE_RANK_SECS it ranks like a
-    /// clean worker again (its strikes still count toward suspension).
+    /// Routing strikes are sticky (Aaron, Dec 24 2026): a worker with a
+    /// real-fault strike still ranks behind a clean worker after many
+    /// successes and a few hours. The run of failures that drives
+    /// suspension still resets on a success, as on main.
     #[tokio::test]
-    async fn an_old_strike_stops_ranking_a_worker_last() {
-        let core = fixture("strike-rank-decay");
-        let fast = attach_worker(&core, "alice", "a-fast");
-        let other = attach_worker(&core, "alice", "b-other");
-        *other.record.lock().unwrap() = Some(crate::routing::WorkerRecord::new(
+    async fn a_strike_outlasts_many_successes_and_hours() {
+        let core = fixture("strike-rank-sticky");
+        let struck = attach_worker(&core, "alice", "a-struck");
+        let clean = attach_worker(&core, "alice", "b-clean");
+        // The clean worker was used most recently, so on dispatch order
+        // alone the struck one would come first.
+        *clean.record.lock().unwrap() = Some(crate::routing::WorkerRecord::new(
             (Some("alice".to_string()), "m".to_string()), Vec::new(), None, epoch()));
-        core.note_failure(&fast, "test");
+        let hours_ago = epoch() as u64 - 5 * 3600;
+        struck.add_rank_strike(hours_ago);
+        for _ in 0..20 {
+            core.note_success(&struck);
+        }
+        assert_eq!(strikes(&struck), 0, "the run of failures resets, as on main");
+        assert_eq!(struck.ranking_strikes(epoch() as u64), 1, "the routing strike stays");
 
         let (session, _rx) = chat_session(false);
         let lease = core.reserve(session, false, Duration::from_millis(50), None).await.unwrap();
-        assert_eq!(lease.worker, other.id, "a fresh strike ranks last");
+        assert_eq!(lease.worker, clean.id, "a struck worker ranks behind a clean one");
         {
             let mut c = core.lock();
             core.drop_lease(&lease, &mut c);
         }
 
-        let long_ago = epoch() as u64 - STRIKE_RANK_SECS - 1;
-        fast.last_failure.store(long_ago, Ordering::Relaxed);
+        // A real chat success through the frame loop does not clear it.
+        let lease = lease_for(&core, &struck);
+        answer(&core, &struck, &lease, 200, r#"{"choices":[]}"#).await;
+        assert_eq!(struck.ranking_strikes(epoch() as u64), 1, "a chat success leaves it");
+
+        // When the clean worker is busy, the struck one still gets traffic.
+        let (session, _rx) = chat_session(false);
+        let busy = core.reserve(session, false, Duration::from_millis(50), None).await.unwrap();
+        assert_eq!(busy.worker, clean.id);
         let (session, _rx) = chat_session(false);
         let lease = core.reserve(session, false, Duration::from_millis(50), None).await.unwrap();
-        assert_eq!(lease.worker, fast.id, "an old strike no longer ranks it last");
-        assert_eq!(strikes(&fast), 1, "the strike itself stays until a success");
+        assert_eq!(lease.worker, struck.id, "a struck worker still serves");
+    }
+
+    /// A strike older than STRIKE_EXPIRY_SECS (7 days) no longer counts.
+    #[tokio::test]
+    async fn a_strike_older_than_seven_days_stops_counting() {
+        assert_eq!(STRIKE_EXPIRY_SECS, 7 * 24 * 3600);
+        let core = fixture("strike-rank-expiry");
+        let struck = attach_worker(&core, "alice", "a-struck");
+        let clean = attach_worker(&core, "alice", "b-clean");
+        *clean.record.lock().unwrap() = Some(crate::routing::WorkerRecord::new(
+            (Some("alice".to_string()), "m".to_string()), Vec::new(), None, epoch()));
+        let now = epoch() as u64;
+        struck.add_rank_strike(now - STRIKE_EXPIRY_SECS - 1);
+        struck.add_rank_strike(now - STRIKE_EXPIRY_SECS + 3600);
+        assert_eq!(struck.ranking_strikes(now), 1, "only the one inside 7 days counts");
+        assert_eq!(struck.ranking_strikes(now + 3601), 0, "and then none");
+
+        *struck.strike_times.lock().unwrap() = vec![now - STRIKE_EXPIRY_SECS - 1];
+        let (session, _rx) = chat_session(false);
+        let lease = core.reserve(session, false, Duration::from_millis(50), None).await.unwrap();
+        assert_eq!(lease.worker, struck.id, "an expired strike ranks like a clean worker");
+    }
+
+    /// The clear paths kept from main: a dashboard un-pause and a clean
+    /// registration benchmark clear routing strikes.
+    #[tokio::test]
+    async fn unpause_and_a_clean_benchmark_clear_routing_strikes() {
+        let core = fixture("strike-rank-clear");
+        let worker = attach_worker(&core, "alice", "w1");
+        core.note_failure(&worker, "test");
+        assert_eq!(worker.ranking_strikes(epoch() as u64), 1);
+        assert_eq!(core.toggle_pause(&worker.id), Some(true));
+        assert_eq!(core.toggle_pause(&worker.id), Some(false));
+        assert_eq!(worker.ranking_strikes(epoch() as u64), 0, "un-pause clears");
     }
 
     /// HF-11: a reissue skips every worker this request already tried, not
@@ -8389,6 +8462,24 @@ mod benchmark_tests {
         core.route(&b.id, WorkerFrame::End { id }).await;
         assert!(b.benchmark_tok_s() > 0.0, "b-second's benchmark is recorded");
         assert_eq!(a.benchmark_tok_s(), 0.0, "a-first's benchmark is untouched");
+    }
+
+    /// A clean registration benchmark clears routing strikes, the clear
+    /// path main had (there it cleared every strike).
+    #[tokio::test]
+    async fn a_clean_benchmark_clears_routing_strikes() {
+        let core = fixture("bench-clears-strikes");
+        let (w, mut cmd) = worker_with_rx(&core, "w1");
+        w.add_rank_strike(epoch() as u64);
+        core.start_benchmark(&w).await;
+        let id = job_id(&mut cmd).expect("benchmarked");
+        core.route(&w.id, WorkerFrame::Headers {
+            id: id.clone(), status: 200, content_type: "text/event-stream".to_string() }).await;
+        core.route(&w.id, WorkerFrame::Stats {
+            id: id.clone(), tokens: 40, seconds: 1.0,
+            prompt_tokens: None, cached_tokens: None, ttft_secs: None }).await;
+        core.route(&w.id, WorkerFrame::End { id }).await;
+        assert_eq!(w.ranking_strikes(epoch() as u64), 0);
     }
 
     /// When the registering worker is busy the benchmark is skipped, not
