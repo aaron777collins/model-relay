@@ -4981,6 +4981,22 @@ mod contribution_tests {
         CallerLoad { active: avail + credit, avail, credit }
     }
 
+    /// Give `owner` an availability score of exactly `tps * 100` that does
+    /// not move with the clock. An open segment from `epoch() - 100` scores
+    /// whatever time has passed since, so shares built on it change from run
+    /// to run. Here the score comes from one closed 100 s segment on whole
+    /// seconds, and the owner's tenure starts before the window, so the
+    /// tenure scaling is exactly 1.
+    fn fixed_score(f: &Fixture, owner: &str, tps: f64) {
+        let end = epoch().floor() - 100.0;
+        let joined = end - 2.0 * f.availability.window_secs();
+        // Zero throughput: sets the tenure anchor, adds nothing to the score.
+        f.availability.begin(owner, "tenure", 0.0, joined);
+        f.availability.end(owner, "tenure", joined + 1.0);
+        f.availability.begin(owner, "w", tps, end - 100.0);
+        f.availability.end(owner, "w", end);
+    }
+
     /// A finished request runs record_stats on the worker's socket loop. It
     /// used to rewrite the usage, ledger and abuse files there, one full
     /// file write per store. It now changes memory only and the saver
@@ -5207,9 +5223,8 @@ mod contribution_tests {
     fn admit_unused_share_redistributes_to_active_requester() {
         let f = fixture("redistrib");
         for i in 0..9 { add_worker(&f, "bob", &format!("w{i}"), 1); } // capacity 9
-        let now = epoch();
-        f.availability.begin("alice", "a1", 100.0, now - 100.0); // weight 1/3 => 3
-        f.availability.begin("bob", "b1", 200.0, now - 100.0);   // weight 2/3 => 6
+        fixed_score(&f, "alice", 100.0); // weight 1/3 => 3
+        fixed_score(&f, "bob", 200.0);   // weight 2/3 => 6
         let mut core = f.core.lock();
         core.caller_load.insert("alice".to_string(), load(1, 0));
         core.caller_load.insert("bob".to_string(), load(1, 0));
@@ -5234,9 +5249,8 @@ mod contribution_tests {
     fn admit_contribution_ratio_two_to_one_gets_two_to_one_service() {
         let f = fixture("ratio");
         for i in 0..9 { add_worker(&f, "bob", &format!("w{i}"), 1); } // capacity 9
-        let now = epoch();
-        f.availability.begin("alice", "a1", 100.0, now - 100.0); // score s
-        f.availability.begin("bob", "b1", 200.0, now - 100.0);   // score 2s
+        fixed_score(&f, "alice", 100.0); // score s
+        fixed_score(&f, "bob", 200.0);   // score 2s
         let mut core = f.core.lock();
         core.caller_load.insert("alice".to_string(), load(1, 0));
         core.caller_load.insert("bob".to_string(), load(1, 0));
@@ -5260,9 +5274,8 @@ mod contribution_tests {
     fn admit_additional_connections_do_not_increase_share() {
         let f = fixture("conns");
         for i in 0..4 { add_worker(&f, "bob", &format!("w{i}"), 1); }
-        let now = epoch();
-        f.availability.begin("alice", "a1", 100.0, now - 100.0);
-        f.availability.begin("bob", "b1", 100.0, now - 100.0);
+        fixed_score(&f, "alice", 100.0);
+        fixed_score(&f, "bob", 100.0);
         let mut core = f.core.lock();
         // alice opens three connections (three active leases); bob is active
         // with one connection, using 1 of his 2-slot entitlement.
@@ -5275,6 +5288,61 @@ mod contribution_tests {
             "extra connections must not raise entitlement (3 active == effective cap 3)");
         // bob keeps his share.
         assert!(matches!(f.core.admit("bob", &session("bob"), &core), Admit::Avail));
+    }
+
+    /// Shares are float fractions of capacity, so a whole-slot share can
+    /// come out as 3.0000000000000004. A member already at that share must
+    /// still wait. Scores 1:2 on 9 slots at 50 different scales give shares
+    /// of 3 and 6 that land on both sides of the whole number in floats;
+    /// every scale must give the same verdicts.
+    #[test]
+    fn admit_general_cap_is_exact_at_a_whole_share_for_any_score_scale() {
+        for k in 0..50 {
+            let tps = 100.0 + f64::from(k) * 0.731;
+            let f = fixture(&format!("scale-avail-{k}"));
+            for i in 0..9 { add_worker(&f, "bob", &format!("w{i}"), 1); } // capacity 9
+            fixed_score(&f, "alice", tps);
+            fixed_score(&f, "bob", 2.0 * tps);
+            let mut core = f.core.lock();
+            f.core.waiting.store(1, Ordering::Relaxed);
+            let verdict = |core: &Core, member: &str| {
+                matches!(f.core.admit(member, &session(member), core), Admit::Avail)
+            };
+            core.caller_load.insert("alice".to_string(), load(3, 0));
+            core.caller_load.insert("bob".to_string(), load(6, 0));
+            assert!(!verdict(&core, "alice"), "tps {tps}: alice at 3 of 3 must wait");
+            assert!(!verdict(&core, "bob"), "tps {tps}: bob at 6 of 6 must wait");
+            core.caller_load.insert("alice".to_string(), load(2, 0));
+            assert!(verdict(&core, "alice"), "tps {tps}: alice at 2 of 3 is admitted");
+            core.caller_load.insert("alice".to_string(), load(3, 0));
+            core.caller_load.insert("bob".to_string(), load(5, 0));
+            assert!(verdict(&core, "bob"), "tps {tps}: bob at 5 of 6 is admitted");
+        }
+    }
+
+    /// The credit-class cap has the same float edge: balances 1:2 on a
+    /// 9-slot credit claim give entitlements of 3 and 6.
+    #[test]
+    fn admit_credit_cap_is_exact_at_a_whole_share_for_any_balance_scale() {
+        for k in 0..50 {
+            let balance = 1000.0 + f64::from(k) * 7.31;
+            let f = fixture(&format!("scale-credit-{k}"));
+            add_worker(&f, "bob", "w1", 9); // capacity 9
+            f.exchange.record_exchange("carol", "bob", balance, &format!("c{k}"));
+            f.exchange.record_exchange("dave", "bob", 2.0 * balance, &format!("d{k}"));
+            let mut core = f.core.lock();
+            f.core.waiting.store(1, Ordering::Relaxed);
+            // Demand 3 + 6 + the arrival = 10, so the credit claim is all 9.
+            core.caller_load.insert("carol".to_string(), load(0, 3));
+            core.caller_load.insert("dave".to_string(), load(0, 6));
+            assert!(matches!(f.core.admit("carol", &session("carol"), &core), Admit::Wait),
+                "balance {balance}: carol at 3 of 3 must wait");
+            assert!(matches!(f.core.admit("dave", &session("dave"), &core), Admit::Wait),
+                "balance {balance}: dave at 6 of 6 must wait");
+            core.caller_load.insert("carol".to_string(), load(0, 2));
+            assert!(matches!(f.core.admit("carol", &session("carol"), &core), Admit::Credit(_)),
+                "balance {balance}: carol at 2 of 3 is admitted");
+        }
     }
 
     /// Spec test #15 (decision level): a new requester gets served under
