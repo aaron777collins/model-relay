@@ -139,3 +139,23 @@ fn a_corrupt_key_file_opens_from_its_backup() {
     let _ = std::fs::remove_file(&path);
     let _ = std::fs::remove_file(&backup);
 }
+
+// A lookup saves `last_used_at` at most once a minute, and nothing wrote the
+// rest, so a restart lost the last minute of "last used" times. The saver and
+// relayd's shutdown now flush them.
+#[test]
+fn a_flush_saves_last_used_times_a_lookup_held_back() {
+    use relay::persist::Flush;
+    let path = temp_path("keys-last-used", "json");
+    let registry = KeyRegistry::open(&path).unwrap();
+    let (key, secret) = registry.create("alice", Some("laptop")).unwrap();
+    // Just saved by `create`, so this lookup does not write the file.
+    registry.resolve(&secret).unwrap();
+    let on_disk = || KeyRegistry::open(&path).unwrap().list()[0].last_used_at;
+    assert_eq!(on_disk(), None);
+
+    registry.flush().unwrap();
+    let saved = on_disk().expect("the flush must save the lookup time");
+    assert_eq!(Some(saved), registry.list().iter().find(|k| k.key_id == key.key_id).unwrap().last_used_at);
+    let _ = std::fs::remove_file(&path);
+}

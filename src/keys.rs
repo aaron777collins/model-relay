@@ -79,6 +79,9 @@ fn valid_label(raw: Option<&str>) -> Option<String> {
 struct Inner {
     records: HashMap<String, Record>,
     last_save: Option<Instant>,
+    /// A `last_used_at` changed since the last save. Lookups save at most
+    /// once a minute, so this is written by the saver and at shutdown.
+    unsaved: bool,
 }
 
 /// The key file's records. Any malformed entry rejects the whole file.
@@ -123,6 +126,7 @@ impl KeyRegistry {
         persist::write_bytes(&self.path, text.as_bytes())
             .map_err(|e| KeysError::Io(format!("cannot replace {}: {e}", self.path.display())))?;
         inner.last_save = Some(Instant::now());
+        inner.unsaved = false;
         Ok(())
     }
 
@@ -197,6 +201,7 @@ impl KeyRegistry {
         if let Some((key_id, _)) = &found {
             if let Some(record) = inner.records.get_mut(key_id) {
                 record.last_used_at = Some(now());
+                inner.unsaved = true;
             }
             let _ = self.save_if_stale(&mut inner);
         }
@@ -222,5 +227,16 @@ impl KeyRegistry {
             let _ = self.save(&mut inner);
         }
         removed
+    }
+}
+
+impl persist::Flush for KeyRegistry {
+    /// Write `last_used_at` times that lookups have not saved yet.
+    fn flush(&self) -> std::io::Result<()> {
+        let mut inner = self.lock();
+        if !inner.unsaved {
+            return Ok(());
+        }
+        self.save(&mut inner).map_err(|e| std::io::Error::other(e.message()))
     }
 }
