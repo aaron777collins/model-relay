@@ -74,6 +74,9 @@ struct CommsFile {
 #[derive(Debug)]
 pub struct CommsStore {
     inner: Mutex<CommsStoreInner>,
+    /// Held for a whole flush so two flushes (the saver and the one at
+    /// shutdown) can never land an older snapshot last.
+    write_lock: Mutex<()>,
     keep: usize,
     cap: usize,
     path: Option<PathBuf>,
@@ -83,7 +86,10 @@ pub struct CommsStore {
 struct CommsStoreInner {
     /// Oldest -> newest.
     entries: Vec<CommsEntry>,
-    dirty: bool,
+    /// Bumped by every `record`.
+    version: u64,
+    /// The version the file holds. Behind `version` means unsaved entries.
+    saved: u64,
 }
 
 impl CommsStore {
@@ -92,7 +98,8 @@ impl CommsStore {
     /// enables persistence.
     pub fn new(keep: usize, cap: usize, path: Option<PathBuf>) -> Self {
         CommsStore {
-            inner: Mutex::new(CommsStoreInner { entries: Vec::new(), dirty: false }),
+            inner: Mutex::new(CommsStoreInner { entries: Vec::new(), version: 0, saved: 0 }),
+            write_lock: Mutex::new(()),
             keep,
             cap,
             path,
@@ -126,7 +133,7 @@ impl CommsStore {
         }
         let count = entries.len();
         inner.entries = entries;
-        inner.dirty = false;
+        inner.saved = inner.version;
         Ok(count)
     }
 
@@ -138,7 +145,7 @@ impl CommsStore {
             let drop = inner.entries.len() - self.keep;
             inner.entries.drain(0..drop);
         }
-        inner.dirty = true;
+        inner.version += 1;
     }
 
     /// New entries first; optional worker-name filter.
@@ -164,16 +171,28 @@ impl CommsStore {
         let Some(path) = self.path.as_deref() else {
             return Ok(());
         };
-        let (entries, dirty) = {
-            let inner = self.lock();
-            (inner.entries.clone(), inner.dirty)
-        };
-        if !dirty {
+        let _writing = self.write_lock.lock().unwrap_or_else(|p| p.into_inner());
+        let Some((entries, version)) = self.unsaved() else {
             return Ok(());
-        }
+        };
         persist::write_json(path, &CommsFile { entries })?;
-        self.lock().dirty = false;
+        self.mark_saved(version);
         Ok(())
+    }
+
+    /// A copy of the entries and their version, if the file is behind.
+    fn unsaved(&self) -> Option<(Vec<CommsEntry>, u64)> {
+        let inner = self.lock();
+        (inner.saved != inner.version).then(|| (inner.entries.clone(), inner.version))
+    }
+
+    /// The file now holds `version`. An entry recorded since the copy was
+    /// taken keeps the store unsaved, so the next flush writes it. This used
+    /// to clear a dirty flag outright, and such an entry stayed off disk
+    /// until another one arrived.
+    fn mark_saved(&self, version: u64) {
+        let mut inner = self.lock();
+        inner.saved = inner.saved.max(version);
     }
 
     /// Spawn a background task that flushes every `every`. The handle is
@@ -199,6 +218,12 @@ impl CommsStore {
         // Internal invariants only; a poisoned lock means a panic while
         // mutating plain Vec state — safe to continue from.
         self.inner.lock().unwrap_or_else(|p| p.into_inner())
+    }
+}
+
+impl persist::Flush for CommsStore {
+    fn flush(&self) -> std::io::Result<()> {
+        CommsStore::flush(self)
     }
 }
 
@@ -588,6 +613,29 @@ mod tests {
         store.record(entry("l1", "w", "m", 1));
         store.flush().unwrap();
         assert!(path.exists());
+        let _ = std::fs::remove_file(&path);
+    }
+
+    // The flush used to clear its dirty flag after the write, so an entry
+    // recorded while the file was being written stayed off disk until
+    // another entry arrived.
+    #[test]
+    fn an_entry_recorded_during_a_flush_is_written_by_the_next_one() {
+        let path = temp_path("during-flush");
+        let _ = std::fs::remove_file(&path);
+        let store = CommsStore::new(50, 4096, Some(path.clone()));
+        store.record(entry("l1", "w", "m", 1));
+        // A flush in progress: the copy is taken, the write is under way.
+        let (entries, version) = store.unsaved().expect("one entry to save");
+        store.record(entry("l2", "w", "m", 2));
+        crate::persist::write_json(&path, &CommsFile { entries }).unwrap();
+        store.mark_saved(version);
+
+        assert!(store.unsaved().is_some(), "the second entry is not on disk yet");
+        store.flush().unwrap();
+        let reloaded = CommsStore::new(50, 4096, Some(path.clone()));
+        assert_eq!(reloaded.load().unwrap(), 2);
+        assert!(store.unsaved().is_none());
         let _ = std::fs::remove_file(&path);
     }
 
