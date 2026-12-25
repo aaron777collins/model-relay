@@ -98,8 +98,8 @@ curl -s https://openmytoken.com/api/worker-release | python3 -m json.tool
   semver: `0.10.0 > 0.9.0`), matches the worker's platform, and its
   `min_protocol` is not above the worker's protocol.
 - **Idle gate**: the update only starts when no job is in flight (a busy
-  worker defers to the next check); the gate is re-checked after the download
-  and before the swap.
+  worker tries again 2 minutes later, not at the next hourly check); the gate
+  is re-checked after the download and before the swap.
 - **Verify before anything else**: the binary streams over HTTPS into
   `<exe>.new` while hashing; SHA-256 is compared against the manifest. On a
   mismatch or download error the staged file is deleted, the running binary is

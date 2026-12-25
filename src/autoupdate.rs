@@ -5,8 +5,8 @@
 //! 60). When the manifest advertises a newer build for the worker's platform,
 //! the worker:
 //!
-//! 1. refuses to start unless it is idle (no job in flight) — busy workers
-//!    defer to the next check;
+//! 1. refuses to start unless it is idle (no job in flight); a busy worker
+//!    tries again in a couple of minutes;
 //! 2. downloads the binary over the same relay connection (HTTPS/WSS origin)
 //!    into `<exe>.new` (or `<exe>.new.new` when that is the running file),
 //!    hashing while it streams;
@@ -57,6 +57,9 @@ use crate::releases::{
 pub const MANIFEST_PATH: &str = "/api/worker-release";
 /// Default minutes between release checks.
 pub const DEFAULT_INTERVAL_MINUTES: u64 = 60;
+/// How soon an update that was deferred because a job was running is
+/// tried again (never later than the regular interval).
+pub const DEFERRED_RETRY: Duration = Duration::from_secs(2 * 60);
 /// Hard cap on a release download so a bad manifest cannot fill the disk.
 pub const MAX_RELEASE_BYTES: u64 = 512 * 1024 * 1024;
 
@@ -663,8 +666,8 @@ pub async fn check_once(client: &reqwest::Client, cfg: &UpdateConfig,
 
     if let Err(busy_jobs) = idle_gate(busy.load()) {
         tracing::info!(
-            "release check: {} {} available but {busy_jobs} job(s) in flight; deferring to the next check",
-            target.version, target.platform
+            "release check: {} {} available but {busy_jobs} job(s) in flight; retrying in {} min",
+            target.version, target.platform, DEFERRED_RETRY.min(cfg.interval).as_secs() / 60
         );
         return Ok(CheckOutcome::Deferred { available: target.version, busy_jobs });
     }
@@ -733,28 +736,33 @@ pub async fn check_once(client: &reqwest::Client, cfg: &UpdateConfig,
     }
 }
 
-/// Background loop: check once at startup, then every `interval`, with
-/// exponential backoff on consecutive failures.
+/// Background loop: check once at startup, then every `interval`, sooner
+/// after a deferred update, with exponential backoff on consecutive failures.
 pub async fn update_loop(client: reqwest::Client, cfg: UpdateConfig, busy: Arc<BusyCounter>) {
     let mut failures: u32 = 0;
     loop {
-        let delay = match check_once(&client, &cfg, &busy).await {
-            Ok(_) => {
-                failures = 0;
-                cfg.interval
-            }
-            Err(err) => {
-                failures = failures.saturating_add(1);
-                let delay = backoff_delay(cfg.interval, failures);
-                tracing::error!(
-                    "release check failed: {err}; keeping version {}; retrying in {} min",
-                    cfg.current_version,
-                    delay.as_secs() / 60
-                );
-                delay
-            }
-        };
+        let outcome = check_once(&client, &cfg, &busy).await;
+        failures = if outcome.is_ok() { 0 } else { failures.saturating_add(1) };
+        let delay = next_delay(&outcome, cfg.interval, failures);
+        if let Err(err) = &outcome {
+            tracing::error!(
+                "release check failed: {err}; keeping version {}; retrying in {} min",
+                cfg.current_version,
+                delay.as_secs() / 60
+            );
+        }
         tokio::time::sleep(delay).await;
+    }
+}
+
+/// How long to wait before the next check. `failures` counts consecutive
+/// failed checks, including this one.
+pub fn next_delay(outcome: &Result<CheckOutcome, String>, interval: Duration,
+                  failures: u32) -> Duration {
+    match outcome {
+        Ok(CheckOutcome::Deferred { .. }) => DEFERRED_RETRY.min(interval),
+        Ok(_) => interval,
+        Err(_) => backoff_delay(interval, failures),
     }
 }
 
@@ -951,6 +959,23 @@ mod tests {
         assert_eq!(backoff_delay(base, 4), base * 8);
         assert_eq!(backoff_delay(base, 5), base * 16);
         assert_eq!(backoff_delay(base, 9), base * 16);
+    }
+
+    /// ST-19: a busy worker waited the full interval (an hour by default)
+    /// after deferring an update, so a worker that was busy at each check
+    /// took hours to update. A deferred update is retried in minutes.
+    #[test]
+    fn a_deferred_update_is_retried_soon() {
+        let hour = Duration::from_secs(3600);
+        let deferred = Ok(CheckOutcome::Deferred { available: "9.9.9".into(), busy_jobs: 1 });
+        assert_eq!(next_delay(&deferred, hour, 0), DEFERRED_RETRY);
+        assert!(DEFERRED_RETRY >= Duration::from_secs(60) && DEFERRED_RETRY <= Duration::from_secs(300));
+        // Never later than a short configured interval.
+        let minute = Duration::from_secs(60);
+        assert_eq!(next_delay(&deferred, minute, 0), minute);
+        // Everything else keeps its old delay.
+        assert_eq!(next_delay(&Ok(CheckOutcome::UpToDate), hour, 0), hour);
+        assert_eq!(next_delay(&Err("down".into()), hour, 3), hour * 4);
     }
 
     #[test]
