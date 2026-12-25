@@ -1394,9 +1394,9 @@ fn epoch() -> f64 {
 }
 
 pub fn human_context(value: u64) -> String {
-    if value >= 1024 * 1024 && value % (1024 * 1024) == 0 {
+    if value >= 1024 * 1024 && value.is_multiple_of(1024 * 1024) {
         format!("{}M", value / (1024 * 1024))
-    } else if value >= 1024 && value % 1024 == 0 {
+    } else if value >= 1024 && value.is_multiple_of(1024) {
         format!("{}K", value / 1024)
     } else {
         value.to_string()
@@ -2017,17 +2017,17 @@ impl RelayCore {
                 worker.job_count.fetch_sub(1, Ordering::Relaxed);
             }
             // Caller bookkeeping + reservation release (contribution system).
-            if let Some(caller) = lease.session.caller.clone() {
-                if let Some(load) = core.caller_load.get_mut(&caller) {
-                    load.active = load.active.saturating_sub(1);
-                    match lease.allocation {
-                        Allocation::Avail => load.avail = load.avail.saturating_sub(1),
-                        Allocation::Credit => load.credit = load.credit.saturating_sub(1),
-                        _ => {}
-                    }
-                    if load.active == 0 && load.avail == 0 && load.credit == 0 {
-                        core.caller_load.remove(&caller);
-                    }
+            if let Some(caller) = lease.session.caller.clone()
+                && let Some(load) = core.caller_load.get_mut(&caller)
+            {
+                load.active = load.active.saturating_sub(1);
+                match lease.allocation {
+                    Allocation::Avail => load.avail = load.avail.saturating_sub(1),
+                    Allocation::Credit => load.credit = load.credit.saturating_sub(1),
+                    _ => {}
+                }
+                if load.active == 0 && load.avail == 0 && load.credit == 0 {
+                    core.caller_load.remove(&caller);
                 }
             }
             // A credit reservation that never reached completion stats is
@@ -2210,44 +2210,45 @@ impl RelayCore {
         // Prefill-speed sample (chat jobs only): prompt tokens processed per
         // second of time-to-first-token. Only newer workers report ttft;
         // old workers simply never fill this deque.
-        if lease.kind == JobKind::Chat {
-            if let (Some(prompt), Some(ttft)) = (prompt, ttft) {
-                if prompt > 0 && ttft.is_finite() && ttft > 0.0 && ttft < seconds {
-                    if let Some(worker) = {
-                        let core = self.lock();
-                        core.workers.get(&lease.worker).cloned()
-                    } {
-                        worker.record_prefill(prompt as f64 / ttft);
-                        // Time-allocation totals (owner dashboard, Dec 19
-                        // 2026): the same ttft splits this job's wall clock
-                        // into prefill (ttft) and generation (seconds − ttft).
-                        // Guarded by the job budget like the speed samples so
-                        // a wedged worker cannot poison the split.
-                        if seconds.is_finite() && seconds <= JOB.as_secs_f64() {
-                            worker.record_timing(ttft, seconds - ttft, Some(prompt), tokens);
-                        }
-                    }
-                }
+        if lease.kind == JobKind::Chat
+            && let (Some(prompt), Some(ttft)) = (prompt, ttft)
+            && prompt > 0
+            && ttft.is_finite()
+            && ttft > 0.0
+            && ttft < seconds
+            && let Some(worker) = {
+                let core = self.lock();
+                core.workers.get(&lease.worker).cloned()
+            }
+        {
+            worker.record_prefill(prompt as f64 / ttft);
+            // Time-allocation totals (owner dashboard, Dec 19
+            // 2026): the same ttft splits this job's wall clock
+            // into prefill (ttft) and generation (seconds − ttft).
+            // Guarded by the job budget like the speed samples so
+            // a wedged worker cannot poison the split.
+            if seconds.is_finite() && seconds <= JOB.as_secs_f64() {
+                worker.record_timing(ttft, seconds - ttft, Some(prompt), tokens);
             }
         }
-        if tokens > 0 || prompt.is_some() {
-            if let Some(key_id) = lease.session.key_id.as_deref() {
-                self.usage.record(key_id, prompt, tokens, cached);
-            }
+        if (tokens > 0 || prompt.is_some())
+            && let Some(key_id) = lease.session.key_id.as_deref()
+        {
+            self.usage.record(key_id, prompt, tokens, cached);
         }
         // Per-worker prompt-cache stats for the dashboard. Only chat jobs
         // count (probes/benchmarks are synthetic traffic).
-        if lease.kind == JobKind::Chat {
-            if let Some(worker) = {
+        if lease.kind == JobKind::Chat
+            && let Some(worker) = {
                 let core = self.lock();
                 core.workers.get(&lease.worker).cloned()
-            } {
-                let warm = lease.warm_score.load(Ordering::Relaxed) >= 1;
-                let mut stats = worker.cache_stats.lock().unwrap_or_else(|e| e.into_inner());
-                stats.note(prompt, cached, tokens);
-                if warm {
-                    stats.routed_warm += 1;
-                }
+            }
+        {
+            let warm = lease.warm_score.load(Ordering::Relaxed) >= 1;
+            let mut stats = worker.cache_stats.lock().unwrap_or_else(|e| e.into_inner());
+            stats.note(prompt, cached, tokens);
+            if warm {
+                stats.routed_warm += 1;
             }
         }
         // Multi-model normalization (Dec 20 2026): all accounting is
@@ -2286,18 +2287,19 @@ impl RelayCore {
         // someone else's. The other-server bucket feeds the surplus
         // dual-bound demand cap; the own-server bucket is display-only and
         // is never restricted — your own machines are always yours to use.
-        if lease.kind == JobKind::Chat && tokens > 0 {
-            if let Some(caller) = lease.session.caller.as_deref() {
-                let serving_owner = {
-                    let core = self.lock();
-                    core.workers.get(&lease.worker).map(|w| w.owner.clone())
-                };
-                if let Some(serving_owner) = serving_owner {
-                    if serving_owner == caller {
-                        self.ledger.record_own_consumption(caller, tokens);
-                    } else {
-                        self.ledger.record_consumption(caller, tokens);
-                    }
+        if lease.kind == JobKind::Chat
+            && tokens > 0
+            && let Some(caller) = lease.session.caller.as_deref()
+        {
+            let serving_owner = {
+                let core = self.lock();
+                core.workers.get(&lease.worker).map(|w| w.owner.clone())
+            };
+            if let Some(serving_owner) = serving_owner {
+                if serving_owner == caller {
+                    self.ledger.record_own_consumption(caller, tokens);
+                } else {
+                    self.ledger.record_consumption(caller, tokens);
                 }
             }
         }
@@ -2765,11 +2767,11 @@ impl RelayCore {
                 // re-scan and skip the held worker, while the preemptor
                 // itself (session.id matches) stays eligible and consumes
                 // the hold in lease_locked.
-                if let Choice::Preempt(job) = &choice {
-                    if let Some(worker) = core.workers.get(&job.worker) {
-                        *worker.hold.lock().unwrap_or_else(|e| e.into_inner()) =
-                            Some((session.id.clone(), now_ms + preempt_hold_ms()));
-                    }
+                if let Choice::Preempt(job) = &choice
+                    && let Some(worker) = core.workers.get(&job.worker)
+                {
+                    *worker.hold.lock().unwrap_or_else(|e| e.into_inner()) =
+                        Some((session.id.clone(), now_ms + preempt_hold_ms()));
                 }
                 // Queue accounting: a Wait choice (no free slot, or capped by
                 // allocation control) takes a place in the queue, bounded by
@@ -4010,10 +4012,10 @@ impl RelayCore {
 
     /// Remove a probe lease and free its slot.
     fn release_probe(lease: &Arc<Lease>, core: &mut Core) {
-        if core.jobs.remove(&lease.id).is_some() {
-            if let Some(worker) = core.workers.get(&lease.worker) {
-                worker.job_count.fetch_sub(1, Ordering::Relaxed);
-            }
+        if core.jobs.remove(&lease.id).is_some()
+            && let Some(worker) = core.workers.get(&lease.worker)
+        {
+            worker.job_count.fetch_sub(1, Ordering::Relaxed);
         }
     }
 

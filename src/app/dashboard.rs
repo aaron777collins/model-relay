@@ -50,10 +50,10 @@ fn cookie_value(headers: &HeaderMap, name: &str) -> Option<String> {
     let cookies = headers.get(header::COOKIE)?.to_str().ok()?;
     for pair in cookies.split(';') {
         let mut parts = pair.splitn(2, '=');
-        if let (Some(key), Some(value)) = (parts.next(), parts.next()) {
-            if key.trim() == name {
-                return Some(value.trim().to_string());
-            }
+        if let (Some(key), Some(value)) = (parts.next(), parts.next())
+            && key.trim() == name
+        {
+            return Some(value.trim().to_string());
         }
     }
     None
@@ -191,10 +191,10 @@ pub async fn dashboard_status(State(state): State<AppState>, headers: HeaderMap)
     };
     // Per-owner scoped view: only this owner's keys, ledger row, workers,
     // and activity. No other owner's data is ever included.
-    if let Session::Owner(owner, admin) = &sess {
-        if !admin {
-            return Json(owner_status(&state, &owner.name)).into_response();
-        }
+    if let Session::Owner(owner, admin) = &sess
+        && !admin
+    {
+        return Json(owner_status(&state, &owner.name)).into_response();
     }
     let mut value = state.core.status();
     if let Some(object) = value.as_object_mut() {

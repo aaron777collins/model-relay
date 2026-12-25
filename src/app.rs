@@ -168,19 +168,19 @@ pub fn authenticate(state: &AppState, headers: &HeaderMap) -> Result<Auth, Relay
         return Err(RelayError::new(401, "unauthorized",
             "A bearer token is required."));
     };
-    if let Some((key_id, owner)) = state.keys.resolve(token) {
-        if let Some(owner) = state.registry.get(&owner) {
-            return Ok(Auth::ApiKey(owner, key_id));
-        }
+    if let Some((key_id, owner)) = state.keys.resolve(token)
+        && let Some(owner) = state.registry.get(&owner)
+    {
+        return Ok(Auth::ApiKey(owner, key_id));
     }
     // Owner passwords are NO LONGER accepted as bearer credentials (Doug,
     // Dec 16: "the login token thing is a disaster. Just remove it").
     // Machine access is API keys only (relay-...); humans sign in with
     // name + password via /api/login-owner.
-    if let Some(api) = state.config.api_token.as_deref() {
-        if constant_time_eq(token.as_bytes(), api.as_bytes()) {
-            return Ok(Auth::Guest);
-        }
+    if let Some(api) = state.config.api_token.as_deref()
+        && constant_time_eq(token.as_bytes(), api.as_bytes())
+    {
+        return Ok(Auth::Guest);
     }
     Err(RelayError::new(401, "unauthorized",
         "The provided credentials are not valid. Use an API key (relay-...) for machine access."))

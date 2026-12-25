@@ -358,10 +358,10 @@ pub async fn download_and_verify(client: &reqwest::Client, url: &str, dest: &Pat
     if !response.status().is_success() {
         return Err(format!("download returned HTTP {}", response.status()));
     }
-    if let Some(len) = response.content_length() {
-        if len > MAX_RELEASE_BYTES {
-            return Err(format!("release is {len} bytes (cap {MAX_RELEASE_BYTES})"));
-        }
+    if let Some(len) = response.content_length()
+        && len > MAX_RELEASE_BYTES
+    {
+        return Err(format!("release is {len} bytes (cap {MAX_RELEASE_BYTES})"));
     }
     let mut file = tokio::fs::File::create(dest)
         .await

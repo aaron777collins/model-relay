@@ -363,11 +363,11 @@ pub async fn chat_completions(State(state): State<AppState>, request: Request) -
         .map(str::trim)
         .filter(|id| !id.is_empty())
         .map(str::to_string);
-    if let Some(pin) = pinned.as_deref() {
-        if !state.core.has_worker(pin) {
-            return error_response(RelayError::new(404, "no_such_worker",
-                "No such worker is connected to the relay."));
-        }
+    if let Some(pin) = pinned.as_deref()
+        && !state.core.has_worker(pin)
+    {
+        return error_response(RelayError::new(404, "no_such_worker",
+            "No such worker is connected to the relay."));
     }
     // Own-server exemption (Doug, Dec 16): an owner's own connected workers
     // are always theirs to use — no credit, freshness, or utilization gate
@@ -383,14 +383,14 @@ pub async fn chat_completions(State(state): State<AppState>, request: Request) -
     // online are always exempt (Doug's Dec 16 rule, kept). Availability-based
     // admission is bounded by the scheduler's availability share; the credit
     // class claims capacity first there.
-    if let Some(caller) = caller.as_deref() {
-        if !own_capacity_online {
-            let contributing = state.core.availability.is_online(caller);
-            let has_credits = state.core.earned_credits(caller) > 0.0;
-            if !contributing && !has_credits {
-                return error_response(RelayError::new(403, "no_contribution_access",
-                    "Contribution required: connect a verified node or earn credits to use network capacity."));
-            }
+    if let Some(caller) = caller.as_deref()
+        && !own_capacity_online
+    {
+        let contributing = state.core.availability.is_online(caller);
+        let has_credits = state.core.earned_credits(caller) > 0.0;
+        if !contributing && !has_credits {
+            return error_response(RelayError::new(403, "no_contribution_access",
+                "Contribution required: connect a verified node or earn credits to use network capacity."));
         }
     }
     // Opt-in per-request relay_stats SSE event: only the explicit

@@ -368,10 +368,10 @@ impl AbuseMonitor {
             entry.first_seen = ts;
         }
         entry.exchanges = entry.exchanges.saturating_add(1);
-        if let Some(c) = counterparty {
-            if c != name {
-                entry.counterparties.insert(c.to_string());
-            }
+        if let Some(c) = counterparty
+            && c != name
+        {
+            entry.counterparties.insert(c.to_string());
         }
         if let Some(c) = supplied {
             entry.total_supplied += c;

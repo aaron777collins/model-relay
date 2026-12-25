@@ -113,15 +113,14 @@ fn merge_contiguous(segments: &mut Vec<AvailSegment>) {
     });
     let mut merged: Vec<AvailSegment> = Vec::with_capacity(segments.len());
     for seg in segments.drain(..) {
-        if let Some(last) = merged.last_mut() {
-            if last.owner == seg.owner
-                && last.name == seg.name
-                && last.tps == seg.tps
-                && last.end == Some(seg.start)
-            {
-                last.end = seg.end;
-                continue;
-            }
+        if let Some(last) = merged.last_mut()
+            && last.owner == seg.owner
+            && last.name == seg.name
+            && last.tps == seg.tps
+            && last.end == Some(seg.start)
+        {
+            last.end = seg.end;
+            continue;
         }
         merged.push(seg);
     }
@@ -374,10 +373,10 @@ impl AvailabilityStore {
         let mut inner = self.lock();
         let open = inner.data.segments.iter()
             .find(|s| s.owner == owner && s.name == name && s.end.is_none());
-        if let Some(seg) = open {
-            if !rebase_is_material(seg.tps, seg.start, tps, ts) {
-                return;
-            }
+        if let Some(seg) = open
+            && !rebase_is_material(seg.tps, seg.start, tps, ts)
+        {
+            return;
         }
         self.apply_begin(&mut inner, owner, name, tps, ts);
     }

@@ -332,10 +332,10 @@ impl ReleaseStore {
         let len = meta.len();
         if let Some((cached_mtime, cached_len, sha)) =
             self.sha_cache.lock().unwrap_or_else(|e| e.into_inner()).get(path)
+            && *cached_mtime == mtime
+            && *cached_len == len
         {
-            if *cached_mtime == mtime && *cached_len == len {
-                return Ok(sha.clone());
-            }
+            return Ok(sha.clone());
         }
         let sha = sha256_file(path)?;
         self.sha_cache

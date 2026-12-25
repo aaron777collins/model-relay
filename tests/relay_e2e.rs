@@ -4290,10 +4290,10 @@ async fn a_reconnected_worker_replaces_its_silent_ghost_within_seconds() {
         contexts: HashMap::new(), vision: HashMap::new(), version: Some("0.7.0-test".to_string()) };
     ghost.send(Message::text(serde_json::to_string(&register).unwrap())).await.unwrap();
     let ghost_id = loop {
-        if let Some(Ok(Message::Text(text))) = ghost.next().await {
-            if let Ok(ServerFrame::Registered { id }) = serde_json::from_str::<ServerFrame>(&text) {
-                break id;
-            }
+        if let Some(Ok(Message::Text(text))) = ghost.next().await
+            && let Ok(ServerFrame::Registered { id }) = serde_json::from_str::<ServerFrame>(&text)
+        {
+            break id;
         }
     };
 

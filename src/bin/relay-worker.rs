@@ -388,10 +388,10 @@ async fn main() -> Result<()> {
     // If an earlier update launched us from a staged `<exe>.new` copy
     // (Windows path — a running .exe cannot be replaced in place), move the
     // staged binary into its canonical location now.
-    if let Ok(current) = std::env::current_exe() {
-        if let Some(promoted) = relay::autoupdate::promote_pending_update(&current) {
-            tracing::info!("promoted staged update into {}", promoted.display());
-        }
+    if let Ok(current) = std::env::current_exe()
+        && let Some(promoted) = relay::autoupdate::promote_pending_update(&current)
+    {
+        tracing::info!("promoted staged update into {}", promoted.display());
     }
 
     let client = reqwest::Client::builder()
@@ -1164,10 +1164,10 @@ async fn proxy_job(id: String, body: Value, backend: String, client: reqwest::Cl
     } else {
         match response.text().await {
             Ok(text) => {
-                if let Ok(value) = serde_json::from_str::<Value>(&text) {
-                    if let Some(report) = value.get("usage") {
-                        harvest_usage(report, &mut usage);
-                    }
+                if let Ok(value) = serde_json::from_str::<Value>(&text)
+                    && let Some(report) = value.get("usage")
+                {
+                    harvest_usage(report, &mut usage);
                 }
                 tokens = usage.completion.unwrap_or(0);
                 send_chunks(&id, text.as_bytes(), &tx);
