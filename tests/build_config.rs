@@ -157,3 +157,65 @@ fn docs_name_the_declared_rust_version() {
         );
     }
 }
+
+/// Variables Cargo sets for this test process that describe this package.
+/// Build scripts such as ring's watch some of them (`CARGO_PKG_NAME`,
+/// `CARGO_MANIFEST_DIR`), so passing them on to a nested cargo makes it
+/// rebuild those crates, and the next `cargo test` rebuild them back.
+fn is_test_run_variable(name: &str) -> bool {
+    name == "OUT_DIR"
+        || name == "CARGO_PRIMARY_PACKAGE"
+        || name == "CARGO_TARGET_TMPDIR"
+        || ["CARGO_PKG_", "CARGO_MANIFEST_", "CARGO_CRATE_", "CARGO_BIN_"]
+            .iter()
+            .any(|prefix| name.starts_with(prefix))
+}
+
+/// Runs `cargo build --all-targets` and returns the rendered text of every
+/// compiler warning in this package whose lint is `lint`. After `cargo test`
+/// has built everything this is a no-op build: Cargo replays the stored
+/// warnings of fresh units, so it costs well under a second.
+fn build_warnings_for_lint(lint: &str) -> Vec<String> {
+    let cargo = std::env::var("CARGO").unwrap_or_else(|_| "cargo".into());
+    let mut command = std::process::Command::new(cargo);
+    for (name, _) in std::env::vars_os() {
+        if name.to_str().is_some_and(is_test_run_variable) {
+            command.env_remove(name);
+        }
+    }
+    let output = command
+        .args(["build", "--all-targets", "--locked", "--message-format", "json"])
+        .current_dir(repo())
+        .output()
+        .expect("run cargo build");
+    assert!(
+        output.status.success(),
+        "cargo build failed: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    String::from_utf8_lossy(&output.stdout)
+        .lines()
+        .filter_map(|line| serde_json::from_str::<serde_json::Value>(line).ok())
+        .filter(|message| message["reason"] == "compiler-message")
+        .filter(|message| {
+            message["package_id"]
+                .as_str()
+                .is_some_and(|id| id.contains(env!("CARGO_PKG_NAME")))
+        })
+        .filter(|message| message["message"]["code"]["code"] == lint)
+        .filter_map(|message| message["message"]["rendered"].as_str().map(str::to_owned))
+        .collect()
+}
+
+/// A deprecated dependency API is a warning today and a build break on the
+/// next major release. CI builds with `-D warnings`, so one also fails CI.
+#[test]
+fn the_build_uses_no_deprecated_apis() {
+    let warnings = build_warnings_for_lint("deprecated");
+    assert!(
+        warnings.is_empty(),
+        "the build uses deprecated APIs:\n{}",
+        warnings.join("\n")
+    );
+}
+

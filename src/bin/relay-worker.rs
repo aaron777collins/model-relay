@@ -353,13 +353,22 @@ fn ollama_ps_context(ps: &Value, model: &str) -> Option<u64> {
         .filter(|tokens| *tokens > 0)
 }
 
+/// rustls 0.23.48 deprecated ring's provider only because ring has no
+/// post-quantum key exchange. It still works and is what the worker has
+/// always used, so keep it on purpose here rather than switch every worker's
+/// TLS to aws-lc-rs as a side effect of a dependency bump.
+#[allow(deprecated)]
+fn ring_provider() -> rustls::crypto::CryptoProvider {
+    rustls::crypto::ring::default_provider()
+}
+
 #[tokio::main]
 async fn main() -> Result<()> {
     // rustls auto-selects a process-wide crypto provider only when exactly
     // one is linked. The worker binary links both aws-lc-rs (via reqwest)
-    // and ring (via lettre), so install ring explicitly — the provider
-    // lettre already uses for mail — before any TLS is touched.
-    rustls::crypto::ring::default_provider()
+    // and ring (via lettre), so install ring explicitly, the provider
+    // lettre already uses for mail, before any TLS is touched.
+    ring_provider()
         .install_default()
         .map_err(|e| anyhow::anyhow!("install rustls crypto provider: {e:?}"))?;
     // Parse first: the auto-updater smoke-tests a staged build by running it
