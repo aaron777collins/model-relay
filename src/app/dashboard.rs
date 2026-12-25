@@ -73,7 +73,7 @@ pub enum Session {
     Owner(Owner, bool),
 }
 
-fn is_admin_owner(state: &AppState, name: &str) -> bool {
+pub(crate) fn is_admin_owner(state: &AppState, name: &str) -> bool {
     state.config.admin_owners.iter().any(|admin| admin == name)
 }
 

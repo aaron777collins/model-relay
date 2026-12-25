@@ -70,7 +70,7 @@ async fn owner_api_key(port: u16, name: &str, password: &str) -> String {
     let response = client
         .post(format!("http://127.0.0.1:{port}/api/keys"))
         .header("Cookie", &cookie)
-        .json(&serde_json::json!({"label": format!("{name}-test-key")}))
+        .json(&serde_json::json!({"label": format!("{name}-test-key"), "owner": name}))
         .send().await.unwrap();
     assert_eq!(response.status(), 200, "owner must be able to create an API key");
     let key: serde_json::Value = response.json().await.unwrap();
@@ -3916,12 +3916,62 @@ async fn post_chat(port: u16, bearer: &str, model: &str, pin: Option<&str>) -> r
     })).send().await.unwrap()
 }
 
+/// Worker names are machine names, so only the relay's admin owner sees
+/// them. An ordinary owner's key (and a guest, which takes the same path)
+/// gets the worker id and no name.
+#[tokio::test]
+async fn non_admin_response_has_no_worker_name() {
+    let server = start_server("visibility-noname", &[("alice", "alice-password-1")]).await;
+    server.ledger.credit_owner_for_test("alice", 100_000.0);
+    let key = owner_api_key(server.port, "alice", "alice-password-1").await;
+    let (h_tx, mut h_rx) = mpsc::channel::<()>(1);
+    let w1 = tokio::spawn(fake_worker(
+        format!("ws://127.0.0.1:{}/worker", server.port), key.clone(),
+        "alice".to_string(), "w1-private".to_string(),
+        vec!["named-model".to_string()], HashMap::new(),
+        "hello".to_string(), h_tx));
+    h_rx.recv().await.unwrap();
+    wait_for_free_workers(&server, 1).await;
+
+    let response = post_chat(server.port, &key, "named-model", None).await;
+    assert_eq!(response.status(), 200);
+    assert_eq!(header(&response, "x-relay-worker-name"), None, "no machine name for a non-admin");
+    assert!(header(&response, "x-relay-worker").is_some(), "the id is still sent");
+
+    w1.abort();
+    let _ = std::fs::remove_file(&server.path);
+}
+
+/// An admin owner's key does get the worker name.
+#[tokio::test]
+async fn admin_owner_response_has_worker_name() {
+    let server = start_server_with_admins("visibility-admin",
+        &[("alice", "alice-password-1")], &["alice"]).await;
+    server.ledger.credit_owner_for_test("alice", 100_000.0);
+    let key = owner_api_key(server.port, "alice", "alice-password-1").await;
+    let (h_tx, mut h_rx) = mpsc::channel::<()>(1);
+    let w1 = tokio::spawn(fake_worker(
+        format!("ws://127.0.0.1:{}/worker", server.port), key.clone(),
+        "alice".to_string(), "w1-private".to_string(),
+        vec!["named-model".to_string()], HashMap::new(),
+        "hello".to_string(), h_tx));
+    h_rx.recv().await.unwrap();
+    wait_for_free_workers(&server, 1).await;
+
+    let response = post_chat(server.port, &key, "named-model", None).await;
+    assert_eq!(response.status(), 200);
+    assert_eq!(header(&response, "x-relay-worker-name").as_deref(), Some("w1-private"));
+
+    w1.abort();
+    let _ = std::fs::remove_file(&server.path);
+}
+
 /// HF-2: a successful response says which worker served it, so a bad
 /// machine can be found from the response alone. One attempt: no
 /// X-Relay-Attempts header.
 #[tokio::test]
 async fn response_names_the_serving_worker() {
-    let server = start_server("visibility-ok", &[("alice", "alice-password-1")]).await;
+    let server = start_server_with_admins("visibility-ok", &[("alice", "alice-password-1")], &["alice"]).await;
     server.ledger.credit_owner_for_test("alice", 100_000.0);
     let key = owner_api_key(server.port, "alice", "alice-password-1").await;
     let (h_tx, mut h_rx) = mpsc::channel::<()>(1);
@@ -3947,7 +3997,7 @@ async fn response_names_the_serving_worker() {
 /// worker that produced it.
 #[tokio::test]
 async fn proxied_400_names_the_worker() {
-    let server = start_server("visibility-400", &[("alice", "alice-password-1")]).await;
+    let server = start_server_with_admins("visibility-400", &[("alice", "alice-password-1")], &["alice"]).await;
     server.ledger.credit_owner_for_test("alice", 100_000.0);
     let key = owner_api_key(server.port, "alice", "alice-password-1").await;
     let jobs = Arc::new(std::sync::atomic::AtomicUsize::new(0));
@@ -3974,7 +4024,7 @@ async fn proxied_400_names_the_worker() {
 /// the worker that failed.
 #[tokio::test]
 async fn hub_error_names_the_failed_worker() {
-    let server = start_server("visibility-502", &[("alice", "alice-password-1")]).await;
+    let server = start_server_with_admins("visibility-502", &[("alice", "alice-password-1")], &["alice"]).await;
     server.ledger.credit_owner_for_test("alice", 100_000.0);
     let key = owner_api_key(server.port, "alice", "alice-password-1").await;
     let (s_tx, mut s_rx) = mpsc::channel::<()>(1);
@@ -4003,7 +4053,7 @@ async fn hub_error_names_the_failed_worker() {
 /// stats.
 #[tokio::test]
 async fn failover_attributes_the_replacement_worker() {
-    let server = start_server("visibility-failover", &[("alice", "alice-password-1")]).await;
+    let server = start_server_with_admins("visibility-failover", &[("alice", "alice-password-1")], &["alice"]).await;
     server.ledger.credit_owner_for_test("alice", 100_000.0);
     let key = owner_api_key(server.port, "alice", "alice-password-1").await;
     let (s_tx, mut s_rx) = mpsc::channel::<()>(1);
@@ -4052,7 +4102,7 @@ async fn failover_attributes_the_replacement_worker() {
 /// time, and pinning the other worker lands there instead.
 #[tokio::test]
 async fn returned_worker_id_pins_the_next_request() {
-    let server = start_server("visibility-roundtrip", &[("alice", "alice-password-1")]).await;
+    let server = start_server_with_admins("visibility-roundtrip", &[("alice", "alice-password-1")], &["alice"]).await;
     server.ledger.credit_owner_for_test("alice", 100_000.0);
     let key = owner_api_key(server.port, "alice", "alice-password-1").await;
     let url = format!("ws://127.0.0.1:{}/worker", server.port);
@@ -4098,7 +4148,7 @@ async fn returned_worker_id_pins_the_next_request() {
 /// characters as '?'.
 #[tokio::test]
 async fn odd_worker_names_still_give_a_valid_response() {
-    let server = start_server("visibility-odd-names", &[("alice", "alice-password-1")]).await;
+    let server = start_server_with_admins("visibility-odd-names", &[("alice", "alice-password-1")], &["alice"]).await;
     server.ledger.credit_owner_for_test("alice", 100_000.0);
     let key = owner_api_key(server.port, "alice", "alice-password-1").await;
     let url = format!("ws://127.0.0.1:{}/worker", server.port);
@@ -5272,7 +5322,7 @@ async fn real_worker_backend_failures_strike_it_and_fail_over() {
     for (tag, status, body) in [("crash", 500, r#"{"error":"llama runner process has terminated"}"#),
                                 ("oom", 400, OOM_BODY),
                                 ("loading", 503, r#"{"error":{"code":503,"message":"Loading model","type":"unavailable_error"}}"#)] {
-        let server = start_server(&format!("real-fault-{tag}"), &[("alice", "alice-password-1")]).await;
+        let server = start_server_with_admins(&format!("real-fault-{tag}"), &[("alice", "alice-password-1")], &["alice"]).await;
         server.ledger.credit_owner_for_test("alice", 100_000.0);
         let key = owner_api_key(server.port, "alice", "alice-password-1").await;
         let (bad_port, failed) = start_failing_backend(status, body).await;

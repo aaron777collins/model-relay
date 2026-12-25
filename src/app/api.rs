@@ -120,21 +120,25 @@ fn record(state: &AppState, session: &Session, started: Instant, status: u16,
 
 /// Name the worker that served (or failed) this request, so a client or an
 /// operator can find a misbehaving machine from the response alone:
-/// `X-Relay-Worker` (id), `X-Relay-Worker-Name`, and `X-Relay-Attempts`
-/// when failover needed more than one try.
-fn with_worker(mut response: Response, lease: &Lease) -> Response {
+/// `X-Relay-Worker` (id) and `X-Relay-Attempts` when failover needed more
+/// than one try go to every caller. `X-Relay-Worker-Name` is a machine name,
+/// so it goes only to the relay's owner (an admin owner), never to guests or
+/// ordinary keys.
+fn with_worker(mut response: Response, lease: &Lease, show_name: bool) -> Response {
     let headers = response.headers_mut();
     if let Ok(value) = HeaderValue::from_str(&lease.worker) {
         headers.insert("x-relay-worker", value);
     }
-    // A worker name may hold any character. Non-ASCII goes out as raw UTF-8
-    // bytes; control characters cannot go in a header at all, so they become
-    // '?' and the machine can still be found by name.
-    let name: String = lease.worker_name.chars()
-        .map(|c| if c.is_control() { '?' } else { c })
-        .collect();
-    if let Ok(value) = HeaderValue::from_bytes(name.as_bytes()) {
-        headers.insert("x-relay-worker-name", value);
+    if show_name {
+        // A worker name may hold any character. Non-ASCII goes out as raw
+        // UTF-8 bytes; control characters cannot go in a header at all, so
+        // they become '?' and the machine can still be found by name.
+        let name: String = lease.worker_name.chars()
+            .map(|c| if c.is_control() { '?' } else { c })
+            .collect();
+        if let Ok(value) = HeaderValue::from_bytes(name.as_bytes()) {
+            headers.insert("x-relay-worker-name", value);
+        }
     }
     if lease.attempt > 1 {
         headers.insert("x-relay-attempts", HeaderValue::from(lease.attempt));
@@ -310,6 +314,13 @@ pub async fn chat_completions(State(state): State<AppState>, request: Request) -
         // Master dashboard session and guests carry no owner identity.
         Auth::Admin(_) | Auth::Guest => None,
     };
+    // Machine names are for the relay's owner only.
+    let show_name = match &auth {
+        Auth::Admin(_) => true,
+        Auth::Owner(owner) | Auth::ApiKey(owner, _) =>
+            crate::app::dashboard::is_admin_owner(&state, &owner.name),
+        Auth::Guest => false,
+    };
     let key_id = match &auth {
         Auth::ApiKey(_, id) => Some(id.clone()),
         _ => None,
@@ -417,10 +428,10 @@ pub async fn chat_completions(State(state): State<AppState>, request: Request) -
     };
     if let Err(err) = state.core.dispatch(&lease) {
         record(&state, &session, started, err.status, Some(&lease));
-        return with_worker(error_response(err), &lease);
+        return with_worker(error_response(err), &lease, show_name);
     }
     let guard = SessionGuard::new(state.core.clone(), session.clone());
-    decision_response(&state, &session, lease, rx, guard, started).await
+    decision_response(&state, &session, lease, rx, guard, started, show_name).await
 }
 
 /// Wait for the worker's answer and turn it into the HTTP response. `lease`
@@ -431,7 +442,7 @@ pub async fn chat_completions(State(state): State<AppState>, request: Request) -
 /// away, from here until the answer ends.
 async fn decision_response(state: &AppState, session: &Session, mut lease: Arc<Lease>,
                            mut rx: mpsc::Receiver<Downstream>, guard: SessionGuard,
-                           started: Instant) -> Response {
+                           started: Instant, show_name: bool) -> Response {
     let (status, content_type) = loop {
         let err = match tokio::time::timeout(crate::scheduling::JOB, rx.recv()).await {
             Ok(Some(Downstream::Headers { status, content_type })) => break (status, content_type),
@@ -447,7 +458,7 @@ async fn decision_response(state: &AppState, session: &Session, mut lease: Arc<L
             Ok(None) | Err(_) => RelayError::new(504, "timeout", "The worker did not respond in time."),
         };
         record(state, session, started, err.status, Some(&lease));
-        return with_worker(error_response(err), &lease);
+        return with_worker(error_response(err), &lease, show_name);
     };
     record(state, session, started, status, Some(&lease));
     let sse = content_type.trim_start().to_ascii_lowercase().starts_with("text/event-stream");
@@ -466,7 +477,7 @@ async fn decision_response(state: &AppState, session: &Session, mut lease: Arc<L
             .header("x-accel-buffering", "no");
     }
     match builder.body(Body::from_stream(stream)) {
-        Ok(response) => with_worker(response, &lease),
+        Ok(response) => with_worker(response, &lease, show_name),
         Err(_) => error_response(
             RelayError::new(500, "response_build", "Failed to build the response.")),
     }
@@ -595,7 +606,7 @@ mod tests {
         let mut lease = Lease::new(session, "worker-id-1".to_string());
         lease.worker_name = name.to_string();
         lease.attempt = attempt;
-        with_worker(StatusCode::OK.into_response(), &lease).headers().clone()
+        with_worker(StatusCode::OK.into_response(), &lease, true).headers().clone()
     }
 
     #[test]
