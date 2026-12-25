@@ -199,7 +199,7 @@ async fn run() -> Result<()> {
         .unwrap_or_else(|_| "https://openmytoken.com".to_string());
     let mail = match relay::mail::Mailer::from_env() {
         Ok(Some(mailer)) => {
-            tracing::info!("transactional mail enabled (verification + reset emails)");
+            tracing::info!("transactional mail enabled (verification + reset emails) via {}", mailer.server());
             Some(mailer)
         }
         Ok(None) => {

@@ -1,22 +1,30 @@
 //! Transactional email for OpenMyToken: verification links and password
-//! resets. Sends via SMTP through Resend (smtp.resend.com:587 STARTTLS).
-//! Config comes from env (RELAY_SMTP_USER / RELAY_SMTP_PASSWORD /
-//! RELAY_MAIL_FROM / RELAY_PUBLIC_URL); when the SMTP credentials are unset,
-//! mail sending is disabled and callers degrade gracefully (signup still
-//! works, links just don't arrive).
+//! resets, sent over SMTP. The default server is Resend
+//! (smtp.resend.com:587, STARTTLS); RELAY_SMTP_HOST and RELAY_SMTP_PORT
+//! point it elsewhere, and port 465 uses implicit TLS. Credentials come from
+//! RELAY_SMTP_USER / RELAY_SMTP_PASSWORD and the sender from RELAY_MAIL_FROM.
+//! When the credentials are unset, mail sending is disabled and callers
+//! degrade gracefully (signup still works, links just don't arrive).
 
 use lettre::message::Mailbox;
 use lettre::transport::smtp::authentication::Credentials;
-use lettre::transport::smtp::client::Tls;
+use lettre::transport::smtp::client::{Tls, TlsParameters};
 use lettre::{Message, SmtpTransport, Transport};
 
 /// Everything needed to send mail.
 #[derive(Clone)]
 pub struct Mailer {
     from: Mailbox,
-    credentials: Credentials,
+    host: String,
+    port: u16,
+    transport: SmtpTransport,
     public_url: String,
 }
+
+const DEFAULT_SMTP_HOST: &str = "smtp.resend.com";
+const DEFAULT_SMTP_PORT: u16 = 587;
+/// The port where SMTP servers expect TLS from the first byte.
+const IMPLICIT_TLS_PORT: u16 = 465;
 
 impl Mailer {
     /// Build from the process environment. See [`Mailer::from_vars`].
@@ -37,8 +45,32 @@ impl Mailer {
         let from = from
             .parse::<Mailbox>()
             .map_err(|err| format!("RELAY_MAIL_FROM {from:?} is not a valid address: {err}"))?;
+        let host = set("RELAY_SMTP_HOST")
+            .map(|host| host.trim().to_string())
+            .unwrap_or_else(|| DEFAULT_SMTP_HOST.to_string());
+        let port = match set("RELAY_SMTP_PORT") {
+            None => DEFAULT_SMTP_PORT,
+            Some(raw) => raw.trim().parse::<u16>().ok().filter(|port| *port != 0).ok_or_else(|| {
+                format!("RELAY_SMTP_PORT {raw:?} is not a port number (1 to 65535)")
+            })?,
+        };
+        let tls = TlsParameters::new_rustls(host.clone())
+            .map_err(|err| format!("RELAY_SMTP_HOST {host:?} is not a valid host name: {err}"))?;
+        // Resend's SMTP endpoint REQUIRES STARTTLS before auth; without it
+        // the server rejects with 538 "Must issue a STARTTLS first".
+        let tls = if port == IMPLICIT_TLS_PORT { Tls::Wrapper(tls) } else { Tls::Required(tls) };
+        let transport = SmtpTransport::builder_dangerous(&host)
+            .port(port)
+            .tls(tls)
+            .credentials(Credentials::new(user, password))
+            .build();
         let public_url = set("RELAY_PUBLIC_URL").unwrap_or_else(|| "https://openmytoken.com".to_string());
-        Ok(Some(Self { from, credentials: Credentials::new(user, password), public_url }))
+        Ok(Some(Self { from, host, port, transport, public_url }))
+    }
+
+    /// The SMTP server mail goes to, as host:port, for the startup log.
+    pub fn server(&self) -> String {
+        format!("{}:{}", self.host, self.port)
     }
 
     /// Base URL for email links (no trailing slash).
@@ -54,17 +86,9 @@ impl Mailer {
             .subject(subject)
             .body(text.to_string())
             .map_err(|e| format!("build: {e}"))?;
-        let transport = SmtpTransport::builder_dangerous("smtp.resend.com")
-            .port(587)
-            // Resend's SMTP endpoint REQUIRES STARTTLS before auth; without
-            // this the server rejects with 538 "Must issue a STARTTLS first".
-            .tls(Tls::Required(lettre::transport::smtp::client::TlsParameters::new_rustls(
-                "smtp.resend.com".to_string()).expect("valid hostname")))
-            .credentials(self.credentials.clone())
-            .build();
         // lettre's send is blocking; run it on a blocking task so a slow
         // SMTP server never stalls the request handler.
-        let transport = transport.clone();
+        let transport = self.transport.clone();
         tokio::task::spawn_blocking(move || transport.send(&email))
             .await
             .map_err(|e| format!("task: {e}"))?
@@ -93,7 +117,7 @@ mod tests {
     use super::*;
     use std::collections::HashMap;
 
-    fn vars(pairs: &[(&str, &str)]) -> impl Fn(&str) -> Option<String> {
+    fn vars(pairs: &[(&str, &str)]) -> impl Fn(&str) -> Option<String> + use<> {
         let map: HashMap<String, String> =
             pairs.iter().map(|(k, v)| (k.to_string(), v.to_string())).collect();
         move |name| map.get(name).cloned()
@@ -108,23 +132,49 @@ mod tests {
 
     #[test]
     fn valid_settings_turn_mail_on() {
-        let mailer = Mailer::from_vars(vars(&[
-            ("RELAY_SMTP_USER", "resend"),
-            ("RELAY_SMTP_PASSWORD", "secret"),
-            ("RELAY_MAIL_FROM", "Relay <noreply@example.org>"),
-        ]))
+        let mailer = Mailer::from_vars(with_creds(&[("RELAY_MAIL_FROM", "Relay <noreply@example.org>")]))
         .unwrap()
         .expect("mail on");
         assert_eq!(mailer.from.email.to_string(), "noreply@example.org");
     }
 
+    /// Valid SMTP credentials plus `extra`.
+    fn with_creds(extra: &[(&'static str, &'static str)]) -> impl Fn(&str) -> Option<String> {
+        let mut pairs = vec![("RELAY_SMTP_USER", "resend"), ("RELAY_SMTP_PASSWORD", "secret")];
+        pairs.extend_from_slice(extra);
+        vars(&pairs)
+    }
+
+    #[test]
+    fn smtp_host_and_port_default_to_resend() {
+        let mailer = Mailer::from_vars(with_creds(&[])).unwrap().expect("mail on");
+        assert_eq!((mailer.host.as_str(), mailer.port), ("smtp.resend.com", 587));
+    }
+
+    #[test]
+    fn smtp_host_and_port_can_be_set() {
+        let mailer = Mailer::from_vars(with_creds(&[
+            ("RELAY_SMTP_HOST", " mail.example.org "),
+            ("RELAY_SMTP_PORT", "2525"),
+        ]))
+        .unwrap()
+        .expect("mail on");
+        assert_eq!((mailer.host.as_str(), mailer.port), ("mail.example.org", 2525));
+    }
+
+    #[test]
+    fn bad_smtp_port_is_reported() {
+        for port in ["smtp", "0", "70000"] {
+            let err = Mailer::from_vars(with_creds(&[("RELAY_SMTP_PORT", port)]))
+                .err()
+                .expect("a bad port is an error");
+            assert!(err.contains("RELAY_SMTP_PORT"), "{err}");
+        }
+    }
+
     #[test]
     fn bad_from_address_is_reported_not_treated_as_missing_credentials() {
-        let err = Mailer::from_vars(vars(&[
-            ("RELAY_SMTP_USER", "resend"),
-            ("RELAY_SMTP_PASSWORD", "secret"),
-            ("RELAY_MAIL_FROM", "not an email"),
-        ]))
+        let err = Mailer::from_vars(with_creds(&[("RELAY_MAIL_FROM", "not an email")]))
         .err()
         .expect("a bad RELAY_MAIL_FROM is an error");
         assert!(err.contains("RELAY_MAIL_FROM"), "{err}");
