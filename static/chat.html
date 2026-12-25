@@ -356,8 +356,16 @@
       window.visualViewport.addEventListener('scroll', pinBody);
       pinBody();
     }
-    // Keep the stats live while the window sits idle, too.
-    setInterval(refreshCacheStrip, 3000);
+    // Keep the stats live while the window sits idle, too. Each status build
+    // costs the hub lock time, so poll every 10 seconds, not at all while the
+    // window is hidden (it catches up the moment it is shown), and only in a
+    // window pinned to a worker, the only kind with a cache strip.
+    if (pinned) {
+      setInterval(() => { if (!document.hidden) refreshCacheStrip(); }, 10000);
+      document.addEventListener('visibilitychange', () => {
+        if (!document.hidden) refreshCacheStrip();
+      });
+    }
 
     loadModels().then(refreshCacheStrip);
   </script>

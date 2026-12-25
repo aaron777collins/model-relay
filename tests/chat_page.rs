@@ -124,14 +124,21 @@ class Option extends El {
   constructor(text, value) { super('option'); this.textContent = text; this.value = value; }
 }
 const elements = {};
+const docListeners = {};
 globalThis.document = {
   body: new El('body'),
+  hidden: false,
   getElementById: id => (elements[id] ??= new El(id)),
   createElement: tag => new El(tag),
+  addEventListener: (type, fn) => (docListeners[type] ??= []).push(fn),
 };
 globalThis.location = { search: SEARCH };
 globalThis.window = {};
-globalThis.setInterval = () => 0;
+// Intervals are recorded, not run: a test calls `tick()` to fire them.
+const intervals = [];
+globalThis.setInterval = (fn, ms) => intervals.push({ fn, ms });
+const tick = () => intervals.forEach(interval => interval.fn());
+const settle = () => new Promise(resolve => setTimeout(resolve, 20));
 const requests = [];
 let handler = () => new Response('{}');
 const setFetch = fn => { handler = fn; };
@@ -199,4 +206,50 @@ console.log('last bubble:', log().at(-1));
         r#"after error: [{"role":"user","content":"second"},{"role":"assistant","content":"hello"}]"#,
         "last bubble: msg error: boom",
     ]);
+}
+
+#[test]
+fn pinned_chat_polls_status_gently_and_not_while_hidden() {
+    let script = page_harness("?worker=w1&name=Box", r#"
+setFetch(path => {
+  if (path === '/v1/models') return json({ data: [{ id: 'model-a' }] });
+  if (path === '/api/status') return json({ workers: [{ id: 'w1', models: ['model-a'], cache: {} }] });
+  return json({});
+});
+await settle();
+const polls = () => requests.filter(r => r.path === '/api/status').length;
+const before = polls();
+console.log('interval ms:', intervals.map(interval => interval.ms).join(','));
+document.hidden = true;
+for (let i = 0; i < 5; i++) tick();
+await settle();
+console.log('hidden polls:', polls() - before);
+document.hidden = false;
+(docListeners.visibilitychange || []).forEach(fn => fn());
+await settle();
+console.log('shown polls:', polls() - before);
+tick();
+await settle();
+console.log('visible tick polls:', polls() - before);
+"#);
+    let Some(stdout) = run_node(&script) else { return };
+    let lines: Vec<&str> = stdout.lines().collect();
+    assert_eq!(lines, [
+        // One status build every 10 seconds is plenty for a cache strip.
+        "interval ms: 10000",
+        // A hidden window does not poll, and catches up when shown.
+        "hidden polls: 0",
+        "shown polls: 1",
+        "visible tick polls: 2",
+    ]);
+}
+
+#[test]
+fn unpinned_chat_does_not_poll_status() {
+    let script = page_harness("", r#"
+await settle();
+console.log('intervals:', intervals.length);
+"#);
+    let Some(stdout) = run_node(&script) else { return };
+    assert_eq!(stdout.trim(), "intervals: 0");
 }
