@@ -682,7 +682,9 @@ mod tests {
         let store = Arc::new(Counter(JsonFile::new(&path)));
         store.0.mark_dirty();
         let saver = spawn_saver("test", store.clone(), Duration::from_millis(10));
-        for _ in 0..200 {
+        // Up to 10 seconds: under a heavily loaded full suite the 2 second
+        // wait this test had ran out before the saver's first tick.
+        for _ in 0..1000 {
             if store.0.writes() > 0 {
                 break;
             }
