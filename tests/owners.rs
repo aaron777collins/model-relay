@@ -1,3 +1,5 @@
+use std::sync::Arc;
+
 use relay::owners::Registry;
 
 fn temp_path(tag: &str) -> std::path::PathBuf {
@@ -271,4 +273,89 @@ fn a_corrupt_owner_file_opens_from_its_backup() {
     assert!(Registry::open(&path).is_err(), "with no good copy the registry must refuse to open");
     let _ = std::fs::remove_file(&path);
     let _ = std::fs::remove_file(&backup);
+}
+
+/// Runs `work` on another thread and counts the session checks this thread
+/// gets through meanwhile. A check takes microseconds, so thousands fit in
+/// one password hash; a hash that holds the registry lock lets almost none
+/// through. A count, unlike the longest wait, does not trip when one file
+/// sync is slow on a busy machine.
+fn session_checks_during(registry: &Arc<Registry>, work: impl FnOnce(&Registry) + Send + 'static) -> usize {
+    let worker_registry = registry.clone();
+    let worker = std::thread::spawn(move || work(&worker_registry));
+    let mut checks = 0;
+    while !worker.is_finished() {
+        registry.resolve_session("not-a-session");
+        checks += 1;
+    }
+    worker.join().unwrap();
+    checks
+}
+
+#[test]
+fn password_hashing_does_not_hold_up_session_checks() {
+    // ST-13: every request that checks a session cookie waits on the
+    // registry lock. PBKDF2 must run with that lock released, or one
+    // sign-in stalls the whole dashboard and worker registration with it.
+    const ENOUGH: usize = 1_000;
+    let path = temp_path("hash-outside-lock");
+    let registry = Arc::new(Registry::open(&path).unwrap());
+    registry.create_with_email("ivy", "ivy-password-1", Some("ivy@example.com")).unwrap();
+
+    let checks = session_checks_during(&registry, |r| {
+        for _ in 0..3 {
+            r.login("ivy@example.com", "ivy-password-1").unwrap();
+        }
+    });
+    assert!(checks >= ENOUGH, "only {checks} session checks got through during three sign-ins");
+
+    let checks = session_checks_during(&registry, |r| {
+        r.create_with_email("jo", "jo-password-12", Some("jo@example.com")).unwrap();
+    });
+    assert!(checks >= ENOUGH, "only {checks} session checks got through while an owner was created");
+
+    let checks = session_checks_during(&registry, |r| {
+        r.signup("kim@example.com", "kim-password-1").unwrap();
+    });
+    assert!(checks >= ENOUGH, "only {checks} session checks got through during a signup");
+
+    let checks = session_checks_during(&registry, |r| {
+        r.reset_password_with_email("ivy", "ivy-password-2", None).unwrap();
+    });
+    assert!(checks >= ENOUGH, "only {checks} session checks got through during an admin password reset");
+
+    let (token, _) = registry.issue_password_reset("ivy@example.com").unwrap();
+    let checks = session_checks_during(&registry, move |r| {
+        r.reset_password_with_token(&token, "ivy-password-3").unwrap();
+    });
+    assert!(checks >= ENOUGH, "only {checks} session checks got through during a password reset");
+    assert!(registry.login("ivy@example.com", "ivy-password-3").is_some());
+    let _ = std::fs::remove_file(&path);
+}
+
+#[test]
+fn a_legacy_hash_signs_in_and_is_upgraded() {
+    // Records written before the `rounds` field were hashed at 600k rounds.
+    // They must still sign in, and the first sign-in re-hashes them at the
+    // current work factor.
+    let path = temp_path("legacy-rounds");
+    let registry = Registry::open(&path).unwrap();
+    registry.create_with_email("lee", "lee-password-1", Some("lee@example.com")).unwrap();
+    drop(registry);
+    let mut data: serde_json::Value = serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
+    let record = data["lee"].as_object_mut().unwrap();
+    let salt = record["salt"].as_str().unwrap().to_string();
+    let mut digest = [0u8; 32];
+    pbkdf2::pbkdf2_hmac::<sha2::Sha256>(b"lee-password-1", salt.as_bytes(), 600_000, &mut digest);
+    record.insert("digest".into(), hex::encode(digest).into());
+    record.remove("rounds");
+    std::fs::write(&path, data.to_string()).unwrap();
+
+    let registry = Registry::open(&path).unwrap();
+    assert!(registry.login("lee@example.com", "wrong-password-1").is_none());
+    assert!(registry.login("lee@example.com", "lee-password-1").is_some());
+    let written: serde_json::Value = serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
+    assert_eq!(written["lee"]["rounds"], 100_000, "the legacy hash is upgraded on sign-in");
+    assert!(Registry::open(&path).unwrap().login("lee@example.com", "lee-password-1").is_some());
+    let _ = std::fs::remove_file(&path);
 }

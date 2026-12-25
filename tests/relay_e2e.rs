@@ -1700,6 +1700,44 @@ async fn admin_created_owner_can_sign_in() {
     let _ = std::fs::remove_file(&server.path);
 }
 
+/// ST-13: a sign-in hashes the password, which takes tens of milliseconds
+/// or more. The hash must run off the async threads, or every other request
+/// on the hub waits behind it. The test runtime has one thread, like a busy
+/// hub whose threads are all taken.
+#[tokio::test]
+async fn a_sign_in_does_not_stall_other_requests() {
+    let server = start_server("login-off-runtime", &[("mia", "mia-password-1")]).await;
+    let client = reqwest::Client::new();
+    let base = format!("http://127.0.0.1:{}", server.port);
+    let login = {
+        let (client, base) = (client.clone(), base.clone());
+        move || {
+            let (client, base) = (client.clone(), base.clone());
+            async move {
+                client.post(format!("{base}/api/login-owner"))
+                    .json(&serde_json::json!({"email": "mia@example.com", "password": "mia-password-1"}))
+                    .send().await.unwrap().status()
+            }
+        }
+    };
+    // A health check over loopback takes about a millisecond, so hundreds
+    // fit in three sign-ins. A sign-in that hashes on the async thread lets
+    // only a few through, one per sign-in at best.
+    let sign_ins = tokio::spawn(async move {
+        for _ in 0..3 {
+            assert_eq!(login().await, 200);
+        }
+    });
+    let mut checks = 0;
+    while !sign_ins.is_finished() {
+        let response = client.get(format!("{base}/healthz")).send().await.unwrap();
+        assert_eq!(response.status(), 200);
+        checks += 1;
+    }
+    sign_ins.await.unwrap();
+    assert!(checks >= 30, "only {checks} health checks got through during three sign-ins");
+}
+
 #[tokio::test]
 async fn owner_login_and_scoped_status() {
     let server = start_server("user-dash", &[

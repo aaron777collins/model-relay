@@ -6,7 +6,7 @@ use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 
 use super::{error_response, keys_response, registry_response, unauthorized, AppState};
-use crate::owners::{Owner, RegistryError};
+use crate::owners::{Owner, Registry, RegistryError};
 use crate::protocol::RelayError;
 use crate::protocol::constant_time_eq;
 
@@ -115,6 +115,15 @@ pub async fn dashboard_login(State(state): State<AppState>, Json(body): Json<Val
      Json(json!({"ok": true, "role": "admin"}))).into_response()
 }
 
+/// Run a registry call that hashes a password on the blocking thread pool.
+/// PBKDF2 takes tens of milliseconds or more, and run inline it would hold
+/// up every other request on the same async thread.
+async fn hashing<T: Send + 'static>(state: &AppState, work: impl FnOnce(&Registry) -> T + Send + 'static) -> T {
+    let registry = state.registry.clone();
+    tokio::task::spawn_blocking(move || work(&registry)).await
+        .unwrap_or_else(|err| std::panic::resume_unwind(err.into_panic()))
+}
+
 /// Owner login: EMAIL + password -> per-owner dashboard session
 /// (Doug, Dec 16: "every site i know uses email and password. People wont
 /// remember their name."). Accounts must have a verified email to log in;
@@ -142,7 +151,8 @@ pub async fn dashboard_owner_login(State(state): State<AppState>, Json(body): Js
     // whether the account exists: the password check happens first via
     // registry.login (which also rejects unverified accounts), and we only
     // explain the verification case when the credentials were right.
-    match state.registry.login(email, password) {
+    let (owned_email, password) = (email.to_string(), password.to_string());
+    match hashing(&state, move |registry| registry.login(&owned_email, &password)).await {
         Some((owner, token)) => {
             let role = if is_admin_owner(&state, &owner.name) { "admin" } else { "user" };
             (StatusCode::OK, [set_cookie(&token)],
@@ -630,7 +640,9 @@ pub async fn create_owner(State(state): State<AppState>, headers: HeaderMap,
     }
     let name = body.get("name").and_then(Value::as_str).unwrap_or("");
     let password = body.get("password").and_then(Value::as_str).unwrap_or("");
-    match state.registry.create_with_email(name, password, optional_email(&body)) {
+    let (name, password) = (name.to_string(), password.to_string());
+    let email = optional_email(&body).map(str::to_string);
+    match hashing(&state, move |registry| registry.create_with_email(&name, &password, email.as_deref())).await {
         Ok(owner) => (StatusCode::OK,
             Json(json!({"name": owner.name, "created_at": owner.created_at, "email": owner.email})))
             .into_response(),
@@ -647,7 +659,8 @@ pub async fn signup_agent(State(state): State<AppState>, Json(body): Json<Value>
     let email = body.get("email").and_then(Value::as_str).unwrap_or("");
     let password = body.get("password").and_then(Value::as_str).unwrap_or("");
 
-    match state.registry.signup(email, password) {
+    let (email, password) = (email.to_string(), password.to_string());
+    match hashing(&state, move |registry| registry.signup(&email, &password)).await {
         Ok((owner, token, code)) => {
             let mail = owner.email.clone().unwrap_or_default();
             let link = format!(
@@ -801,7 +814,8 @@ pub async fn get_agent_key(State(state): State<AppState>, headers: HeaderMap,
 pub async fn signup_owner(State(state): State<AppState>, Json(body): Json<Value>) -> Response {
     let email = body.get("email").and_then(Value::as_str).unwrap_or("");
     let password = body.get("password").and_then(Value::as_str).unwrap_or("");
-    match state.registry.signup(email, password) {
+    let (email, password) = (email.to_string(), password.to_string());
+    match hashing(&state, move |registry| registry.signup(&email, &password)).await {
         Ok((owner, token, code)) => {
             let mail = owner.email.clone().unwrap_or_default();
             let link = format!(
@@ -908,7 +922,8 @@ pub async fn forgot_password(State(state): State<AppState>, Json(body): Json<Val
 pub async fn reset_password(State(state): State<AppState>, Json(body): Json<Value>) -> Response {
     let token = body.get("token").and_then(Value::as_str).unwrap_or("");
     let password = body.get("password").and_then(Value::as_str).unwrap_or("");
-    match state.registry.reset_password_with_token(token, password) {
+    let (token, password) = (token.to_string(), password.to_string());
+    match hashing(&state, move |registry| registry.reset_password_with_token(&token, &password)).await {
         Ok(owner) => {
             tracing::info!(owner = %owner.name, "password reset completed");
             (StatusCode::OK, Json(json!({"ok": true, "message": "Password updated. You can sign in with your new password."}))).into_response()
@@ -938,7 +953,9 @@ pub async fn reset_owner_password(State(state): State<AppState>, headers: Header
         return response;
     }
     let password = body.get("password").and_then(Value::as_str).unwrap_or("");
-    match state.registry.reset_password_with_email(&name, password, optional_email(&body)) {
+    let password = password.to_string();
+    let email = optional_email(&body).map(str::to_string);
+    match hashing(&state, move |registry| registry.reset_password_with_email(&name, &password, email.as_deref())).await {
         Ok(()) => (StatusCode::OK, Json(json!({"ok": true}))).into_response(),
         Err(err) => registry_response(err),
     }
