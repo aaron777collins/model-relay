@@ -209,21 +209,28 @@ function clientChip(number, cacheKey) {
   return chip;
 }
 
+// A whole number for a table cell. `|| 0` turns -0 into 0: the hub can send
+// -0.0 (an empty sum in Rust) and Math.round(-0.3) is -0, and both would
+// otherwise print as "-0". Anything that is not a number counts as 0.
+function roundedCount(value) {
+  return (Math.round(Number(value)) || 0).toLocaleString();
+}
+
 function renderLedger(ledger) {
   const bar = ledger?.bar_tps;
   setText('ledger-bar', bar ? `${bar.toFixed(1)} tok/s` : '—');
   const owners = ledger?.owners || [];
   const total = owners.reduce((sum, o) => sum + (o.credits || 0), 0);
-  setText('ledger-total', Math.round(total).toLocaleString());
+  setText('ledger-total', roundedCount(total));
   const surplus = ledger?.surplus || {};
   if (surplus.drawn !== undefined) {
     setText('ledger-surplus',
-      `${Math.round(surplus.drawn).toLocaleString()} / ${Math.round(surplus.generated).toLocaleString()}`);
+      `${roundedCount(surplus.drawn)} / ${roundedCount(surplus.generated)}`);
   }
   const trial = ledger?.trial || {};
   if (trial.pool !== undefined) {
     setText('ledger-trial',
-      `${Math.round(trial.pool).toLocaleString()} credits (grant: ${Math.round(trial.grant || 0)})`);
+      `${roundedCount(trial.pool)} credits (grant: ${roundedCount(trial.grant)})`);
   }
   const rows = owners
     .slice()
@@ -231,13 +238,12 @@ function renderLedger(ledger) {
     .map(o => {
       const share = total > 0 ? ((o.credits || 0) / total * 100).toFixed(1) + '%' : '—';
       const vsBar = bar && o.avg_speed ? `${(o.avg_speed / bar).toFixed(2)}×` : '—';
-      const count = value => Math.round(Number(value || 0)).toLocaleString();
       return row([
         o.owner,
-        count(o.credits),
+        roundedCount(o.credits),
         share,
-        count(o.jobs),
-        count(o.completion_tokens),
+        roundedCount(o.jobs),
+        roundedCount(o.completion_tokens),
         o.avg_speed ? `${o.avg_speed.toFixed(1)} tok/s` : '—',
         vsBar,
         o.last_job_at ? time.format(o.last_job_at * 1000) : '—',
@@ -249,20 +255,19 @@ function renderLedger(ledger) {
 
 function renderMyStats(stats) {
   if (!stats) return;
-  const count = value => Math.round(Number(value || 0)).toLocaleString();
-  byId('ms-credits').textContent = count(stats.credits);
-  byId('ms-jobs').textContent = count(stats.jobs_served);
-  byId('ms-generated').textContent = count(stats.tokens_generated);
+  byId('ms-credits').textContent = roundedCount(stats.credits);
+  byId('ms-jobs').textContent = roundedCount(stats.jobs_served);
+  byId('ms-generated').textContent = roundedCount(stats.tokens_generated);
   byId('ms-avg-speed').textContent =
     stats.avg_speed ? `${stats.avg_speed.toFixed(1)} tok/s` : '—';
   byId('ms-bar').textContent =
     stats.bar_tps ? `${stats.bar_tps.toFixed(1)} tok/s` : '—';
   byId('ms-fresh').textContent = stats.fresh ? 'Active' : 'Expired — contribute to refresh';
-  byId('ms-contributed').textContent = count(stats.contribution_30d);
-  byId('ms-other').textContent = count(stats.other_consumption_30d);
-  byId('ms-own').textContent = count(stats.own_consumption_30d);
-  byId('ms-allowance').textContent = count(stats.surplus_allowance);
-  byId('ms-drawn-today').textContent = count(stats.surplus_drawn_today);
+  byId('ms-contributed').textContent = roundedCount(stats.contribution_30d);
+  byId('ms-other').textContent = roundedCount(stats.other_consumption_30d);
+  byId('ms-own').textContent = roundedCount(stats.own_consumption_30d);
+  byId('ms-allowance').textContent = roundedCount(stats.surplus_allowance);
+  byId('ms-drawn-today').textContent = roundedCount(stats.surplus_drawn_today);
 }
 
 // --- Capacity + contribution panels -------------------------------------
@@ -276,7 +281,7 @@ const fmtNum = (value, digits = 0) => {
 };
 const fmtAmount = value => {
   const n = Number(value);
-  return Number.isFinite(n) ? Math.round(n).toLocaleString() : '—';
+  return Number.isFinite(n) ? roundedCount(n) : '—';
 };
 const fmtDuration = secs => {
   const n = Number(secs);
