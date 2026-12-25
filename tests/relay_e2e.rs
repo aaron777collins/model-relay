@@ -5041,3 +5041,99 @@ async fn relayd_starts_with_corrupt_store_files() {
     relayd.kill().await.unwrap();
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+// A store file that cannot be written (a data directory made by root, a full
+// disk) used to fail with no log line, so nobody knew the hub was running
+// from memory until a restart lost the data. relayd now logs the file it
+// cannot save and /healthz says so until a write works again.
+#[tokio::test]
+async fn relayd_reports_a_store_it_cannot_save() {
+    use tokio::io::{AsyncBufReadExt, BufReader};
+
+    let dir = std::env::temp_dir().join(format!("model-relay-e2e-unwritable-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let file = |name: &str| dir.join(name);
+    // A plain file where the owners' directory should be: every write fails.
+    let blocker = file("owners");
+    std::fs::write(&blocker, b"").unwrap();
+    let owners = blocker.join("owners.json");
+    let port = std::net::TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap().port();
+
+    let mut relayd = tokio::process::Command::new(env!("CARGO_BIN_EXE_relayd"))
+        .env("RELAY_DASHBOARD_PASSWORD", "e2e-dashboard-pass")
+        .env("RELAY_BIND", format!("127.0.0.1:{port}"))
+        .env("RELAY_OWNERS_FILE", &owners)
+        .env("RELAY_KEYS_FILE", file("keys.json"))
+        .env("RELAY_USAGE_FILE", file("usage.json"))
+        .env("RELAY_LEDGER_FILE", file("ledger.json"))
+        .env("RELAY_EXCHANGE_FILE", file("exchange.json"))
+        .env("RELAY_AVAILABILITY_FILE", file("availability.json"))
+        .env("RELAY_ABUSE_FILE", file("abuse.json"))
+        .env("RELAY_WORKER_STATE_FILE", file("worker-state.json"))
+        .env("RELAY_COMMS_FILE", file("comms.json"))
+        .env("RELAY_RELEASES_DIR", file("releases"))
+        .env("RUST_LOG", "error")
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::null())
+        .kill_on_drop(true)
+        .spawn()
+        .unwrap();
+    let log = Arc::new(std::sync::Mutex::new(String::new()));
+    // relayd logs to stdout.
+    let mut lines = BufReader::new(relayd.stdout.take().unwrap()).lines();
+    tokio::spawn({
+        let log = log.clone();
+        async move {
+            while let Ok(Some(line)) = lines.next_line().await {
+                let mut log = log.lock().unwrap();
+                log.push_str(&line);
+                log.push('\n');
+            }
+        }
+    });
+
+    let client = reqwest::Client::new();
+    let base = format!("http://127.0.0.1:{port}");
+    let health = || async {
+        let body: Value = client.get(format!("{base}/healthz")).send().await.unwrap().json().await.unwrap();
+        body["persistence_ok"].clone()
+    };
+    for _ in 0..100 {
+        if let Some(status) = relayd.try_wait().unwrap() {
+            panic!("relayd exited at startup with {status}");
+        }
+        if client.get(format!("{base}/healthz")).send().await.is_ok() {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+    }
+    assert_eq!(health().await, true, "nothing has failed yet");
+
+    let signup = |email: &'static str| {
+        client.post(format!("{base}/api/signup"))
+            .json(&serde_json::json!({"email": email, "password": "new-password-123"}))
+            .send()
+    };
+    assert!(!signup("first@example.com").await.unwrap().status().is_success(),
+            "a signup that cannot be saved must fail");
+    assert_eq!(health().await, false, "/healthz must report the failed write");
+    let named = format!("cannot save {}", owners.display());
+    let mut logged = false;
+    for _ in 0..50 {
+        logged = log.lock().unwrap().contains(&named);
+        if logged {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+    }
+    assert!(logged, "relayd must log the file it cannot save, got: {}", log.lock().unwrap());
+
+    std::fs::remove_file(&blocker).unwrap();
+    assert_eq!(signup("second@example.com").await.unwrap().status(), 200);
+    assert_eq!(health().await, true, "a write that works again clears the flag");
+    assert!(owners.exists());
+
+    relayd.kill().await.unwrap();
+    let _ = std::fs::remove_dir_all(&dir);
+}

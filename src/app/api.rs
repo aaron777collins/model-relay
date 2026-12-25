@@ -193,8 +193,10 @@ fn downstream_stream(rx: mpsc::Receiver<Downstream>, guard: SessionGuard, sse: b
     })
 }
 
+/// Liveness. `persistence_ok` is false while a store file cannot be saved
+/// (see `crate::persist::persistence_ok`); the hub still serves meanwhile.
 pub async fn healthz() -> Response {
-    Json(json!({"status": "ok"})).into_response()
+    Json(json!({"status": "ok", "persistence_ok": crate::persist::persistence_ok()})).into_response()
 }
 
 pub async fn list_models(State(state): State<AppState>, request: Request) -> Response {

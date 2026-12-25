@@ -187,8 +187,9 @@ impl CommsStore {
             tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
             loop {
                 tick.tick().await;
+                // The write already logged it, naming the file, rate-limited.
                 if let Err(e) = store.flush() {
-                    tracing::warn!("comms log flush failed: {e}");
+                    tracing::debug!("comms log flush failed: {e}");
                 }
             }
         })

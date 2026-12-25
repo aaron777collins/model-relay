@@ -21,14 +21,22 @@
 //! `<name>.corrupt-<ms>` and `<name>.bak` is used instead. When the backup is
 //! unreadable too, a statistics store starts empty and an authoritative one
 //! (owners, keys, ledgers) refuses to open, leaving both files untouched.
+//!
+//! A write that fails is logged as an error naming the file, then again at
+//! most every [`FAILURE_LOG_EVERY`] while it keeps failing, and once more
+//! when it works again. [`persistence_ok`] is false while any file's last
+//! write failed; `/healthz` reports it. A data directory that cannot be
+//! written used to leave the stores running in memory with no log line, and
+//! a restart lost everything since.
 
+use std::collections::HashMap;
 use std::ffi::OsStr;
 use std::fs::{self, OpenOptions};
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{Arc, Mutex};
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::sync::{Arc, Mutex, OnceLock};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use serde::de::DeserializeOwned;
 use serde::Serialize;
@@ -136,15 +144,78 @@ pub fn backup_path(path: &Path) -> PathBuf {
 
 /// Write `value` to `path` as compact JSON. See [`write_bytes`].
 pub fn write_json<T: Serialize + ?Sized>(path: &Path, value: &T) -> io::Result<()> {
-    write_bytes(path, &serde_json::to_vec(value)?)
+    let written = serde_json::to_vec(value)
+        .map_err(io::Error::from)
+        .and_then(|raw| replace_file(path, &raw));
+    note_outcome(path, written)
 }
 
 /// Replace `path` with `raw`, atomically and durably: a temporary file
 /// (owner-only on unix) is written and synced, the current file is kept as
 /// `<name>.bak`, the temporary file is renamed over the target, and the
 /// directory is synced so the rename itself survives a power cut. A failed
-/// write removes its temporary file.
+/// write removes its temporary file, and is logged (see [`persistence_ok`]).
 pub fn write_bytes(path: &Path, raw: &[u8]) -> io::Result<()> {
+    note_outcome(path, replace_file(path, raw))
+}
+
+/// How often a write that keeps failing is logged again.
+pub const FAILURE_LOG_EVERY: Duration = Duration::from_secs(600);
+
+/// A file whose last write failed.
+struct Failing {
+    attempts: u64,
+    last_logged: Instant,
+}
+
+/// Files whose last write failed, by path.
+fn failing() -> std::sync::MutexGuard<'static, HashMap<PathBuf, Failing>> {
+    static FAILING: OnceLock<Mutex<HashMap<PathBuf, Failing>>> = OnceLock::new();
+    FAILING.get_or_init(Default::default).lock().unwrap_or_else(|e| e.into_inner())
+}
+
+/// Log a failed write of `path` (rate-limited) or its recovery, and keep
+/// [`persistence_ok`] up to date. Returns `outcome` unchanged.
+fn note_outcome(path: &Path, outcome: io::Result<()>) -> io::Result<()> {
+    let mut failing = failing();
+    match &outcome {
+        Ok(()) => {
+            if let Some(was) = failing.remove(path) {
+                tracing::info!("{} is being saved again, after {} failed writes", path.display(), was.attempts);
+            }
+        }
+        Err(e) => match failing.get_mut(path) {
+            None => {
+                tracing::error!(
+                    "cannot save {}: {e}. Its changes are kept in memory and lost on restart until a write works",
+                    path.display(),
+                );
+                failing.insert(path.to_path_buf(), Failing { attempts: 1, last_logged: Instant::now() });
+            }
+            Some(was) => {
+                was.attempts += 1;
+                if was.last_logged.elapsed() >= FAILURE_LOG_EVERY {
+                    tracing::error!("still cannot save {} after {} tries: {e}", path.display(), was.attempts);
+                    was.last_logged = Instant::now();
+                }
+            }
+        },
+    }
+    outcome
+}
+
+/// True unless some file's last write failed. A failed file counts until a
+/// later write of it works.
+pub fn persistence_ok() -> bool {
+    failing().is_empty()
+}
+
+/// Files whose last write failed.
+pub fn failing_files() -> Vec<PathBuf> {
+    failing().keys().cloned().collect()
+}
+
+fn replace_file(path: &Path, raw: &[u8]) -> io::Result<()> {
     let parent = path.parent().filter(|p| !p.as_os_str().is_empty());
     if let Some(parent) = parent {
         fs::create_dir_all(parent)?;
@@ -294,7 +365,7 @@ fn quarantine(path: &Path) -> io::Result<PathBuf> {
 }
 
 /// Spawn a task that flushes `store` every `every` on the blocking pool.
-/// Errors are logged and retried on the next tick. Aborting the task never
+/// A failed write is retried on the next tick. Aborting the task never
 /// leaves a partial file, because each write is atomic.
 pub fn spawn_saver(name: &'static str, store: Arc<dyn Flush>, every: Duration) -> tokio::task::JoinHandle<()> {
     tokio::spawn(async move {
@@ -311,7 +382,8 @@ pub fn spawn_saver(name: &'static str, store: Arc<dyn Flush>, every: Duration) -
 pub async fn flush_off_runtime(name: &'static str, store: Arc<dyn Flush>) {
     match tokio::task::spawn_blocking(move || store.flush()).await {
         Ok(Ok(())) => {}
-        Ok(Err(e)) => tracing::warn!("{name} flush failed: {e}"),
+        // The write already logged it, naming the file, rate-limited.
+        Ok(Err(e)) => tracing::debug!("{name} flush failed: {e}"),
         Err(e) => tracing::warn!("{name} flush task failed: {e}"),
     }
 }
@@ -374,6 +446,66 @@ mod tests {
             .filter(|name| name.starts_with(&stem) && name.ends_with(".tmp"))
             .collect();
         assert!(leftovers.is_empty(), "a failed write left {leftovers:?}");
+    }
+
+    /// Log lines written while a test runs, for asserting on them.
+    #[derive(Clone, Default)]
+    struct Captured(Arc<Mutex<Vec<u8>>>);
+
+    impl Write for Captured {
+        fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+            self.0.lock().unwrap().extend_from_slice(bytes);
+            Ok(bytes.len())
+        }
+        fn flush(&mut self) -> io::Result<()> {
+            Ok(())
+        }
+    }
+
+    impl Captured {
+        fn subscriber(&self) -> impl tracing::Subscriber + Send + Sync {
+            let writer = self.clone();
+            tracing_subscriber::fmt()
+                .with_writer(move || writer.clone())
+                .with_ansi(false)
+                .with_max_level(tracing::Level::INFO)
+                .finish()
+        }
+
+        fn text(&self) -> String {
+            String::from_utf8_lossy(&self.0.lock().unwrap()).into_owned()
+        }
+    }
+
+    // A write that failed used to be dropped with no log line, so a data
+    // directory nobody could write left every store in memory only.
+    #[test]
+    fn a_failing_write_is_logged_once_by_path_and_so_is_its_recovery() {
+        let blocker = temp_path("log-blocker");
+        let _ = fs::remove_dir_all(&blocker);
+        // A plain file where the directory should be: every write fails.
+        fs::write(&blocker, b"").unwrap();
+        let path = blocker.join("store.json");
+        let logs = Captured::default();
+        tracing::subscriber::with_default(logs.subscriber(), || {
+            for _ in 0..3 {
+                assert!(write_json(&path, &1).is_err());
+            }
+            assert!(failing_files().contains(&path));
+            assert!(!persistence_ok());
+            fs::remove_file(&blocker).unwrap();
+            write_json(&path, &2).unwrap();
+        });
+        assert!(!failing_files().contains(&path), "a write that works clears the failure");
+        let text = logs.text();
+        let errors: Vec<&str> = text.lines().filter(|line| line.contains("ERROR")).collect();
+        assert_eq!(errors.len(), 1, "three failures in a row must log once: {text}");
+        assert!(errors[0].contains(&format!("cannot save {}", path.display())), "{text}");
+        assert!(
+            text.lines().any(|line| line.contains("INFO") && line.contains("saved again, after 3 failed writes")),
+            "{text}",
+        );
+        fs::remove_dir_all(&blocker).unwrap();
     }
 
     // Two files on the same path (or any two writers to one target) used to

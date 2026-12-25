@@ -25,7 +25,7 @@ Contents:
 | `GET /api/worker-release` | none | Worker release manifest (auto-generated from the releases directory) |
 | `GET /releases/{filename}` | none | Download a published worker binary listed in the manifest |
 | `GET /download` | none | Human-readable worker download page (buttons for every published platform) |
-| `GET /healthz` | none | Liveness probe |
+| `GET /healthz` | none | Liveness probe. `persistence_ok` is false while a store file cannot be saved (the log names the file) |
 | `GET /` + `/static/*` | none (login page) | Embedded dashboard |
 | `POST /api/login` / `POST /api/logout` | — | Dashboard session |
 | `GET /api/status` | dashboard session | Workers, speeds, counters, recent activity, owners |

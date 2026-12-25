@@ -97,7 +97,7 @@ Point machines at it with [HOW-TO-ADD-A-WORKER.md](HOW-TO-ADD-A-WORKER.md).
 Then verify:
 
 ```bash
-curl https://your-server/healthz                      # {"status":"ok"}
+curl https://your-server/healthz                      # {"status":"ok","persistence_ok":true}
 curl https://your-server/v1/models -H "Authorization: Bearer ***"
 ```
 

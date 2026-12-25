@@ -1336,6 +1336,30 @@ mod tests {
         }
     }
 
+    // A ledger that could not be saved used to fail with no log line, so a
+    // restart lost every credit earned since. The failure is now recorded
+    // (and logged by crate::persist), and the credits are written once the
+    // directory can be written again.
+    #[test]
+    fn a_ledger_that_cannot_be_saved_is_reported_and_saved_later() {
+        let blocker = std::env::temp_dir().join(format!("ledger-unwritable-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&blocker);
+        fs::write(&blocker, b"").unwrap();
+        let path = blocker.join("ledger.json");
+        let store = LedgerStore::open(&path).unwrap();
+        store.record_job("alice", 1000, 20.0, 50.0, None);
+        assert!(store.flush().is_err());
+        assert!(crate::persist::failing_files().contains(&path), "the failed save must be recorded");
+        fs::remove_file(&blocker).unwrap();
+        store.flush().expect("the next flush retries the save");
+        assert!(!crate::persist::failing_files().contains(&path));
+        drop(store);
+        let reopened = LedgerStore::open(&path).unwrap();
+        assert!(reopened.owner("alice").unwrap().credits > 0.0, "credits lost");
+        drop(reopened);
+        fs::remove_dir_all(&blocker).unwrap();
+    }
+
     #[test]
     fn persistence_roundtrip() {
         let path = std::env::temp_dir()
