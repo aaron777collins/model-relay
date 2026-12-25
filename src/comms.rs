@@ -864,8 +864,13 @@ mod tests {
         let store = std::sync::Arc::new(CommsStore::new(10, 4096, Some(path.clone())));
         store.record(entry("l1", "w1", "m", 1));
         let saver = crate::persist::spawn_saver("comms log", store.clone(), std::time::Duration::from_millis(20));
-        // Give the loop a few ticks.
-        tokio::time::sleep(std::time::Duration::from_millis(150)).await;
+        // Wait for the first flush. A fixed 150ms sleep failed about 1 run
+        // in 5 when several test binaries ran at once: the blocking pool
+        // had not run the write yet. Poll instead, with a generous limit.
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(20);
+        while !path.exists() && std::time::Instant::now() < deadline {
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
         saver.abort();
         let _ = saver.await;
         // The flush landed and no tmp file is left behind.
