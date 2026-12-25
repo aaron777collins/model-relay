@@ -109,7 +109,10 @@ curl -s https://openmytoken.com/api/worker-release | python3 -m json.tool
   with `--version`. If it does not exit within 10 seconds or does not report
   the advertised version (for example a build that needs a newer glibc or a
   missing shared library), the staged file is deleted and the current binary
-  keeps running.
+  keeps running. A build that runs but reports another version than its label
+  (the file is named 0.9.0 but was built from a 0.8.7 tree) is recorded by
+  SHA-256 in `<exe>.mislabeled` and skipped from then on, so it is not
+  downloaded again at every check; publishing a different build clears the way.
 - **Swap + restart**: current binary → `<exe>.prev` (rollback copy), staged →
   `<exe>`, then on Linux/macOS the worker `exec()`s the new binary with its
   original argv (same PID). On **Windows** a running `.exe` cannot be replaced:

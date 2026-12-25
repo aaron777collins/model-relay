@@ -14,7 +14,9 @@
 //!    a mismatch deletes only the staged file and keeps the running binary;
 //! 4. runs the staged file with `--version` and checks that it starts and
 //!    reports the advertised version; a build that cannot run on this
-//!    machine is deleted and the running binary is kept;
+//!    machine is deleted and the running binary is kept, and a build that
+//!    reports another version than its label is remembered in
+//!    `<exe>.mislabeled` so it is not downloaded again;
 //! 5. re-checks the idle gate (a job may have arrived during the download)
 //!    and, in the same atomic step, holds off new jobs until the restart
 //!    (a job that arrives then waits, and runs if the restart fails);
@@ -222,6 +224,23 @@ pub fn confirm_installed(exe: &Path) -> bool {
     fs::remove_file(unconfirmed_marker_path(exe)).is_ok()
 }
 
+/// Marker holding the SHA-256 of a published build that ran but reported
+/// another version than its label (an operator named the file 0.9.0 but
+/// built it from a 0.8.7 tree). That build can never pass the smoke test,
+/// so the worker skips it instead of downloading it again at every check.
+/// A different build under any label is tried as usual.
+pub fn mislabeled_marker_path(exe: &Path) -> PathBuf {
+    let mut os = exe.as_os_str().to_os_string();
+    os.push(".mislabeled");
+    PathBuf::from(os)
+}
+
+/// True when the build with this SHA-256 was already rejected as mislabeled.
+fn is_known_mislabeled(exe: &Path, sha256: &str) -> bool {
+    fs::read_to_string(mislabeled_marker_path(exe))
+        .is_ok_and(|marker| marker.trim().eq_ignore_ascii_case(sha256.trim()))
+}
+
 /// Promotes a staged binary when the worker was launched from `<exe>.new`
 /// (the Windows update path): renames the current binary to `<exe>.prev`
 /// and `<exe>.new` to `<exe>`. Returns the promoted path on success. If the
@@ -411,6 +430,24 @@ pub async fn download_and_verify(client: &reqwest::Client, url: &str, dest: &Pat
 /// is abandoned.
 pub const SMOKE_TEST_TIMEOUT: Duration = Duration::from_secs(10);
 
+/// Why a staged build failed its smoke test.
+#[derive(Debug)]
+pub enum SmokeFailure {
+    /// It could not be run here, crashed or hung.
+    CannotRun(String),
+    /// It ran and exited cleanly but reported another version than the
+    /// manifest's label. Downloading it again will not change that.
+    WrongVersion(String),
+}
+
+impl std::fmt::Display for SmokeFailure {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::CannotRun(reason) | Self::WrongVersion(reason) => f.write_str(reason),
+        }
+    }
+}
+
 /// Runs a staged build with `--version` before it replaces anything. A
 /// matching hash only proves the download is the published file, not that
 /// it starts here: a build linked against a newer glibc, missing a shared
@@ -418,7 +455,7 @@ pub const SMOKE_TEST_TIMEOUT: Duration = Duration::from_secs(10);
 /// in, exec'd, die at once and leave the machine offline. On any failure the
 /// staged file is deleted and the running binary is left alone.
 pub async fn smoke_test_staged(staged: &Path, expected_version: &str,
-                               timeout: Duration) -> Result<(), String> {
+                               timeout: Duration) -> Result<(), SmokeFailure> {
     let result = run_version_check(staged, expected_version, timeout).await;
     if result.is_err() {
         let _ = fs::remove_file(staged);
@@ -427,36 +464,37 @@ pub async fn smoke_test_staged(staged: &Path, expected_version: &str,
 }
 
 async fn run_version_check(binary: &Path, expected_version: &str,
-                           timeout: Duration) -> Result<(), String> {
+                           timeout: Duration) -> Result<(), SmokeFailure> {
+    use SmokeFailure::{CannotRun, WrongVersion};
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
         fs::set_permissions(binary, fs::Permissions::from_mode(0o755))
-            .map_err(|err| format!("cannot mark {} executable: {err}", binary.display()))?;
+            .map_err(|err| CannotRun(format!("cannot mark {} executable: {err}", binary.display())))?;
     }
     let output = tokio::time::timeout(timeout, version_output(binary))
         .await
-        .map_err(|_| format!(
-            "{} --version did not exit within {}s", binary.display(), timeout.as_secs()))?
-        .map_err(|err| format!("cannot run {} --version: {err}", binary.display()))?;
+        .map_err(|_| CannotRun(format!(
+            "{} --version did not exit within {}s", binary.display(), timeout.as_secs())))?
+        .map_err(|err| CannotRun(format!("cannot run {} --version: {err}", binary.display())))?;
     if !output.status.success() {
-        return Err(format!(
+        return Err(CannotRun(format!(
             "{} --version failed ({}): {}",
             binary.display(),
             output.status,
             String::from_utf8_lossy(&output.stderr).trim()
-        ));
+        )));
     }
     let stdout = String::from_utf8_lossy(&output.stdout);
     let reports_expected = stdout
         .split_whitespace()
         .any(|word| compare_versions(word, expected_version) == Some(Ordering::Equal));
     if !reports_expected {
-        return Err(format!(
+        return Err(WrongVersion(format!(
             "{} --version printed {:?}, expected version {expected_version}",
             binary.display(),
             stdout.trim()
-        ));
+        )));
     }
     Ok(())
 }
@@ -622,6 +660,9 @@ pub enum CheckOutcome {
     NoTarget,
     IncompatibleProtocol { required: u32 },
     Deferred { available: String, busy_jobs: usize },
+    /// The published build reports another version than its label, and it
+    /// was already downloaded and rejected once (see [`mislabeled_marker_path`]).
+    Mislabeled { version: String },
 }
 
 /// One manifest check + (when eligible) download, verify, swap, restart.
@@ -664,6 +705,15 @@ pub async fn check_once(client: &reqwest::Client, cfg: &UpdateConfig,
         UpdateDecision::Available(target) => target,
     };
 
+    if is_known_mislabeled(&cfg.exe, &target.sha256) {
+        tracing::warn!(
+            "release check: the {} build labeled {} reports another version; \
+             skipping it until a different build is published",
+            target.platform, target.version
+        );
+        return Ok(CheckOutcome::Mislabeled { version: target.version });
+    }
+
     if let Err(busy_jobs) = idle_gate(busy.load()) {
         tracing::info!(
             "release check: {} {} available but {busy_jobs} job(s) in flight; retrying in {} min",
@@ -700,9 +750,23 @@ pub async fn check_once(client: &reqwest::Client, cfg: &UpdateConfig,
         tracing::info!("release check: downloaded {} bytes; sha256 verified ({})", bytes, target.sha256);
     }
 
-    smoke_test_staged(&staged, &target.version, SMOKE_TEST_TIMEOUT)
-        .await
-        .map_err(|err| format!("downloaded build does not run here, keeping the current binary: {err}"))?;
+    match smoke_test_staged(&staged, &target.version, SMOKE_TEST_TIMEOUT).await {
+        Ok(()) => {}
+        Err(SmokeFailure::WrongVersion(reason)) => {
+            let marker = mislabeled_marker_path(&cfg.exe);
+            if let Err(err) = fs::write(&marker, &target.sha256) {
+                tracing::warn!("release check: cannot write {}: {err}", marker.display());
+            }
+            return Err(format!(
+                "release {} is mislabeled, keeping the current binary and skipping this build: {reason}",
+                target.version
+            ));
+        }
+        Err(SmokeFailure::CannotRun(reason)) => {
+            return Err(format!(
+                "downloaded build does not run here, keeping the current binary: {reason}"));
+        }
+    }
     tracing::info!("release check: {} answers --version", staged.display());
 
     // A job may have arrived while we were downloading: never swap under
@@ -1213,7 +1277,8 @@ mod tests {
         let staged = stage_script(
             &dir, "echo 'GLIBC_2.39 not found (required by relay-worker)' >&2; exit 1");
         let err = smoke_test_staged(&staged, "9.9.9", SMOKE_TEST_TIMEOUT).await.unwrap_err();
-        assert!(err.contains("GLIBC_2.39"), "the reason names the loader error: {err}");
+        assert!(matches!(err, SmokeFailure::CannotRun(_)), "{err:?}");
+        assert!(err.to_string().contains("GLIBC_2.39"), "the reason names the loader error: {err}");
         assert!(!staged.exists(), "a build that cannot start is deleted");
         let _ = fs::remove_dir_all(&dir);
     }
@@ -1224,7 +1289,8 @@ mod tests {
         let dir = temp_dir("smoke-version");
         let staged = stage_script(&dir, "echo 'relay-worker 9.9.8'");
         let err = smoke_test_staged(&staged, "9.9.9", SMOKE_TEST_TIMEOUT).await.unwrap_err();
-        assert!(err.contains("expected version 9.9.9"), "{err}");
+        assert!(matches!(err, SmokeFailure::WrongVersion(_)), "{err:?}");
+        assert!(err.to_string().contains("expected version 9.9.9"), "{err}");
         assert!(!staged.exists());
         let _ = fs::remove_dir_all(&dir);
     }
@@ -1236,7 +1302,7 @@ mod tests {
         let staged = stage_script(&dir, "exec sleep 30");
         let started = std::time::Instant::now();
         let err = smoke_test_staged(&staged, "9.9.9", Duration::from_millis(300)).await.unwrap_err();
-        assert!(err.contains("did not exit"), "{err}");
+        assert!(err.to_string().contains("did not exit"), "{err}");
         assert!(started.elapsed() < Duration::from_secs(5));
         assert!(!staged.exists());
         let _ = fs::remove_dir_all(&dir);
@@ -1256,7 +1322,7 @@ mod tests {
         fs::write(&running, b"running-build").unwrap();
         let payload = b"#!/bin/sh\necho 'error while loading shared libraries' >&2\nexit 127\n";
         let cfg = UpdateConfig {
-            manifest_url: serve_release("99.0.0", payload.to_vec()).await,
+            manifest_url: serve_release("99.0.0", payload.to_vec()).await.0,
             interval: Duration::from_secs(3600),
             exe: exe.clone(),
             running_exe: running.clone(),
@@ -1274,7 +1340,7 @@ mod tests {
 
     /// Serves a one-target manifest for this platform and the build itself,
     /// and returns the manifest URL.
-    async fn serve_release(version: &str, payload: Vec<u8>) -> url::Url {
+    async fn serve_release(version: &str, payload: Vec<u8>) -> (url::Url, Arc<AtomicUsize>) {
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let port = listener.local_addr().unwrap().port();
         let platform = platform_key();
@@ -1292,17 +1358,22 @@ mod tests {
                 min_protocol: PROTOCOL,
             }],
         };
+        let downloads = Arc::new(AtomicUsize::new(0));
         let app = axum::Router::new()
             .route(MANIFEST_PATH, axum::routing::get(move || {
                 let manifest = manifest.clone();
                 async move { axum::Json(manifest) }
             }))
-            .route(&path, axum::routing::get(move || {
-                let payload = payload.clone();
-                async move { payload }
+            .route(&path, axum::routing::get({
+                let downloads = downloads.clone();
+                move || {
+                    downloads.fetch_add(1, AtomicOrdering::SeqCst);
+                    let payload = payload.clone();
+                    async move { payload }
+                }
             }));
         tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
-        url::Url::parse(&format!("http://127.0.0.1:{port}{MANIFEST_PATH}")).unwrap()
+        (url::Url::parse(&format!("http://127.0.0.1:{port}{MANIFEST_PATH}")).unwrap(), downloads)
     }
 
     /// W12: a release the fleet cannot run (here a loader error) used to be
@@ -1317,7 +1388,7 @@ mod tests {
         fs::write(prev_path(&exe), b"older-good-build").unwrap();
         let payload = b"#!/bin/sh\necho 'error while loading shared libraries' >&2\nexit 127\n";
         let cfg = UpdateConfig {
-            manifest_url: serve_release("99.0.0", payload.to_vec()).await,
+            manifest_url: serve_release("99.0.0", payload.to_vec()).await.0,
             interval: Duration::from_secs(3600),
             exe: exe.clone(),
             running_exe: exe.clone(),
@@ -1331,6 +1402,50 @@ mod tests {
         assert!(!staged_path(&exe).exists(), "the bad build is deleted");
         assert_eq!(fs::read(&exe).unwrap(), b"good-build");
         assert_eq!(fs::read(prev_path(&exe)).unwrap(), b"older-good-build");
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// ST-19: a release labeled with a higher version than the one built
+    /// into it (the file is named 9.9.9, the binary says 0.1.0) fails the
+    /// smoke test, but every later check downloaded the same build again,
+    /// about 30 MB each time, forever. It is now rejected once and skipped
+    /// until a different build is published.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_mislabeled_release_is_downloaded_only_once() {
+        let dir = temp_dir("check-once-mislabeled");
+        let exe = dir.join("relay-worker");
+        fs::write(&exe, b"good-build").unwrap();
+        let mislabeled = b"#!/bin/sh\necho 'relay-worker 0.1.0'\n";
+        let (manifest_url, downloads) = serve_release("9.9.9", mislabeled.to_vec()).await;
+        let mut cfg = UpdateConfig {
+            manifest_url,
+            interval: Duration::from_secs(3600),
+            exe: exe.clone(),
+            running_exe: exe.clone(),
+            args: Vec::new(),
+            current_version: "0.1.0".to_string(),
+        };
+        let client = reqwest::Client::new();
+        let busy = BusyCounter::new();
+
+        let err = check_once(&client, &cfg, &busy).await.unwrap_err();
+        assert!(err.contains("expected version 9.9.9"), "{err}");
+        for check in 0..2 {
+            let outcome = check_once(&client, &cfg, &busy).await;
+            assert!(matches!(&outcome, Ok(CheckOutcome::Mislabeled { version }) if version == "9.9.9"),
+                    "check {check}: {outcome:?}");
+        }
+        assert_eq!(downloads.load(AtomicOrdering::SeqCst), 1, "the bad build is fetched once");
+        assert_eq!(fs::read(&exe).unwrap(), b"good-build");
+
+        // A different build under the same label is tried again.
+        let other = b"#!/bin/sh\nexit 127\n";
+        let (manifest_url, downloads) = serve_release("9.9.9", other.to_vec()).await;
+        cfg.manifest_url = manifest_url;
+        let err = check_once(&client, &cfg, &busy).await.unwrap_err();
+        assert!(err.contains("does not run here"), "{err}");
+        assert_eq!(downloads.load(AtomicOrdering::SeqCst), 1);
         let _ = fs::remove_dir_all(&dir);
     }
 }
