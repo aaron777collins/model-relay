@@ -19,17 +19,26 @@ pub struct Mailer {
 }
 
 impl Mailer {
-    /// Build from environment. Returns None when the SMTP credentials are
-    /// not configured (mail features degrade to no-ops).
-    pub fn from_env() -> Option<Self> {
-        let user = std::env::var("RELAY_SMTP_USER").ok().filter(|v| !v.trim().is_empty())?;
-        let password = std::env::var("RELAY_SMTP_PASSWORD").ok().filter(|v| !v.trim().is_empty())?;
-        let from = std::env::var("RELAY_MAIL_FROM")
-            .unwrap_or_else(|_| "noreply@openmytoken.com".to_string());
-        let from = from.parse::<Mailbox>().ok()?;
-        let public_url = std::env::var("RELAY_PUBLIC_URL")
-            .unwrap_or_else(|_| "https://openmytoken.com".to_string());
-        Some(Self { from, credentials: Credentials::new(user, password), public_url })
+    /// Build from the process environment. See [`Mailer::from_vars`].
+    pub fn from_env() -> Result<Option<Self>, String> {
+        Self::from_vars(|name| std::env::var(name).ok())
+    }
+
+    /// Build from settings looked up by name. Ok(None) means mail is off
+    /// because the SMTP user or password is blank, and mail features then
+    /// degrade to no-ops. Err means a setting is present but unusable, and
+    /// says which one.
+    pub fn from_vars(get: impl Fn(&str) -> Option<String>) -> Result<Option<Self>, String> {
+        let set = |name: &str| get(name).filter(|value| !value.trim().is_empty());
+        let (Some(user), Some(password)) = (set("RELAY_SMTP_USER"), set("RELAY_SMTP_PASSWORD")) else {
+            return Ok(None);
+        };
+        let from = set("RELAY_MAIL_FROM").unwrap_or_else(|| "noreply@openmytoken.com".to_string());
+        let from = from
+            .parse::<Mailbox>()
+            .map_err(|err| format!("RELAY_MAIL_FROM {from:?} is not a valid address: {err}"))?;
+        let public_url = set("RELAY_PUBLIC_URL").unwrap_or_else(|| "https://openmytoken.com".to_string());
+        Ok(Some(Self { from, credentials: Credentials::new(user, password), public_url }))
     }
 
     /// Base URL for email links (no trailing slash).
@@ -77,5 +86,48 @@ impl Mailer {
             "You (or someone) asked to reset your OpenMyToken password.\n\nSet a new password here:\n\n{link}\n\n\\\n             This link expires in 24 hours. If you did not request this, you can ignore this email — your password stays unchanged.\n"
         );
         self.send(to, "Reset your OpenMyToken password", &text).await
+    }
+}
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::collections::HashMap;
+
+    fn vars(pairs: &[(&str, &str)]) -> impl Fn(&str) -> Option<String> {
+        let map: HashMap<String, String> =
+            pairs.iter().map(|(k, v)| (k.to_string(), v.to_string())).collect();
+        move |name| map.get(name).cloned()
+    }
+
+    #[test]
+    fn mail_is_off_without_credentials() {
+        assert!(Mailer::from_vars(vars(&[])).unwrap().is_none());
+        let only_user = vars(&[("RELAY_SMTP_USER", "resend")]);
+        assert!(Mailer::from_vars(only_user).unwrap().is_none());
+    }
+
+    #[test]
+    fn valid_settings_turn_mail_on() {
+        let mailer = Mailer::from_vars(vars(&[
+            ("RELAY_SMTP_USER", "resend"),
+            ("RELAY_SMTP_PASSWORD", "secret"),
+            ("RELAY_MAIL_FROM", "Relay <noreply@example.org>"),
+        ]))
+        .unwrap()
+        .expect("mail on");
+        assert_eq!(mailer.from.email.to_string(), "noreply@example.org");
+    }
+
+    #[test]
+    fn bad_from_address_is_reported_not_treated_as_missing_credentials() {
+        let err = Mailer::from_vars(vars(&[
+            ("RELAY_SMTP_USER", "resend"),
+            ("RELAY_SMTP_PASSWORD", "secret"),
+            ("RELAY_MAIL_FROM", "not an email"),
+        ]))
+        .err()
+        .expect("a bad RELAY_MAIL_FROM is an error");
+        assert!(err.contains("RELAY_MAIL_FROM"), "{err}");
+        assert!(err.contains("not an email"), "{err}");
     }
 }

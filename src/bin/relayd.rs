@@ -198,12 +198,16 @@ async fn run() -> Result<()> {
     let public_url = std::env::var("RELAY_PUBLIC_URL")
         .unwrap_or_else(|_| "https://openmytoken.com".to_string());
     let mail = match relay::mail::Mailer::from_env() {
-        Some(mailer) => {
+        Ok(Some(mailer)) => {
             tracing::info!("transactional mail enabled (verification + reset emails)");
             Some(mailer)
         }
-        None => {
-            tracing::warn!("RELAY_SMTP_USER/RELAY_SMTP_PASSWORD not set — verification and reset emails are DISABLED");
+        Ok(None) => {
+            tracing::warn!("RELAY_SMTP_USER/RELAY_SMTP_PASSWORD not set, so verification and reset emails are DISABLED");
+            None
+        }
+        Err(err) => {
+            tracing::warn!("{err}, so verification and reset emails are DISABLED");
             None
         }
     };
