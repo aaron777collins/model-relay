@@ -3795,6 +3795,90 @@ async fn failover_attributes_the_replacement_worker() {
     let _ = std::fs::remove_file(&server.path);
 }
 
+/// T4: the X-Relay-Worker id on a response is the same value a client sends
+/// to pin, so it round-trips: sending it back lands on that worker every
+/// time, and pinning the other worker lands there instead.
+#[tokio::test]
+async fn returned_worker_id_pins_the_next_request() {
+    let server = start_server("visibility-roundtrip", &[("alice", "alice-password-1")]).await;
+    server.ledger.credit_owner_for_test("alice", 100_000.0);
+    let key = owner_api_key(server.port, "alice", "alice-password-1").await;
+    let url = format!("ws://127.0.0.1:{}/worker", server.port);
+    let (a_tx, mut a_rx) = mpsc::channel::<()>(1);
+    let (b_tx, mut b_rx) = mpsc::channel::<()>(1);
+    let wa = tokio::spawn(fake_worker(url.clone(), key.clone(), "alice".to_string(),
+        "pin-a".to_string(), vec!["pin-model".to_string()], HashMap::new(),
+        "from pin-a".to_string(), a_tx));
+    let wb = tokio::spawn(fake_worker(url, key.clone(), "alice".to_string(),
+        "pin-b".to_string(), vec!["pin-model".to_string()], HashMap::new(),
+        "from pin-b".to_string(), b_tx));
+    a_rx.recv().await.unwrap();
+    b_rx.recv().await.unwrap();
+    wait_for_free_workers(&server, 2).await;
+
+    let first = post_chat(server.port, &key, "pin-model", None).await;
+    assert_eq!(first.status(), 200);
+    let id = header(&first, "x-relay-worker").expect("the response names its worker");
+    let name = header(&first, "x-relay-worker-name").expect("the response names its worker");
+    let body: Value = first.json().await.unwrap();
+    assert_eq!(body["choices"][0]["message"]["content"], format!("from {name}"),
+               "the headers name the worker that wrote the reply");
+    assert_eq!(id, worker_id(&server, &name));
+
+    let other = if name == "pin-a" { "pin-b" } else { "pin-a" };
+    let other_id = worker_id(&server, other);
+    for (pin, pin_name) in [(&id, name.as_str()), (&other_id, other), (&id, name.as_str())] {
+        let response = post_chat(server.port, &key, "pin-model", Some(pin)).await;
+        assert_eq!(response.status(), 200, "pinned to {pin_name}");
+        assert_eq!(header(&response, "x-relay-worker").as_ref(), Some(pin), "pinned to {pin_name}");
+        assert_eq!(header(&response, "x-relay-worker-name").as_deref(), Some(pin_name));
+        let body: Value = response.json().await.unwrap();
+        assert_eq!(body["choices"][0]["message"]["content"], format!("from {pin_name}"));
+    }
+
+    wa.abort();
+    wb.abort();
+    let _ = std::fs::remove_file(&server.path);
+}
+
+/// T4: a worker name with non-ASCII or control characters still gives a
+/// valid 200 that names the worker: non-ASCII as its UTF-8 bytes, control
+/// characters as '?'.
+#[tokio::test]
+async fn odd_worker_names_still_give_a_valid_response() {
+    let server = start_server("visibility-odd-names", &[("alice", "alice-password-1")]).await;
+    server.ledger.credit_owner_for_test("alice", 100_000.0);
+    let key = owner_api_key(server.port, "alice", "alice-password-1").await;
+    let url = format!("ws://127.0.0.1:{}/worker", server.port);
+    let mut workers = Vec::new();
+    let cases = [("Gérard's PC", "Gérard's PC"), ("gpu\tbox\u{7}", "gpu?box?")];
+    for (name, _) in cases {
+        let (tx, mut rx) = mpsc::channel::<()>(1);
+        workers.push(tokio::spawn(fake_worker(url.clone(), key.clone(), "alice".to_string(),
+            name.to_string(), vec!["odd-model".to_string()], HashMap::new(),
+            "hello".to_string(), tx)));
+        rx.recv().await.unwrap();
+    }
+    wait_for_free_workers(&server, cases.len()).await;
+
+    for (name, sent) in cases {
+        let id = worker_id(&server, name);
+        let response = post_chat(server.port, &key, "odd-model", Some(&id)).await;
+        assert_eq!(response.status(), 200, "{name:?}");
+        assert_eq!(header(&response, "x-relay-worker"), Some(id), "{name:?}");
+        let value = response.headers().get("x-relay-worker-name")
+            .unwrap_or_else(|| panic!("{name:?}: no name header"));
+        assert_eq!(value.as_bytes(), sent.as_bytes(), "{name:?}");
+        let body: Value = response.json().await.unwrap();
+        assert_eq!(body["choices"][0]["message"]["content"], "hello", "{name:?}");
+    }
+
+    for worker in workers {
+        worker.abort();
+    }
+    let _ = std::fs::remove_file(&server.path);
+}
+
 /// How `cancel_counting_worker` treats a real chat job.
 #[derive(Clone, Copy)]
 enum JobMode {

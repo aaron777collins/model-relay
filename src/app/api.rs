@@ -127,9 +127,13 @@ fn with_worker(mut response: Response, lease: &Lease) -> Response {
     if let Ok(value) = HeaderValue::from_str(&lease.worker) {
         headers.insert("x-relay-worker", value);
     }
-    // from_bytes allows non-ASCII names (sent as raw UTF-8 bytes) and only
-    // rejects control characters, in which case the header is left out.
-    if let Ok(value) = HeaderValue::from_bytes(lease.worker_name.as_bytes()) {
+    // A worker name may hold any character. Non-ASCII goes out as raw UTF-8
+    // bytes; control characters cannot go in a header at all, so they become
+    // '?' and the machine can still be found by name.
+    let name: String = lease.worker_name.chars()
+        .map(|c| if c.is_control() { '?' } else { c })
+        .collect();
+    if let Ok(value) = HeaderValue::from_bytes(name.as_bytes()) {
         headers.insert("x-relay-worker-name", value);
     }
     if lease.attempt > 1 {
@@ -582,5 +586,36 @@ mod tests {
     fn derived_key_empty_without_messages() {
         let no_messages = json!({"model": "m"});
         assert!(derive_cache_key("m", &no_messages).is_empty());
+    }
+
+    /// The worker headers for a lease on a worker with this name.
+    fn worker_headers(name: &str, attempt: u32) -> HeaderMap {
+        let (session, _rx) = Session::new(None, None, 0, SPEED_FASTEST.to_string(), None,
+                                          false, "m".to_string(), json!({}), JobKind::Chat);
+        let mut lease = Lease::new(session, "worker-id-1".to_string());
+        lease.worker_name = name.to_string();
+        lease.attempt = attempt;
+        with_worker(StatusCode::OK.into_response(), &lease).headers().clone()
+    }
+
+    #[test]
+    fn worker_headers_name_the_worker() {
+        let headers = worker_headers("gpu-box", 1);
+        assert_eq!(headers["x-relay-worker"], "worker-id-1");
+        assert_eq!(headers["x-relay-worker-name"], "gpu-box");
+        assert!(headers.get("x-relay-attempts").is_none(), "one attempt: no header");
+        assert_eq!(worker_headers("gpu-box", 3)["x-relay-attempts"], "3");
+    }
+
+    #[test]
+    fn worker_name_header_survives_odd_names() {
+        // Non-ASCII goes out as its UTF-8 bytes.
+        let headers = worker_headers("Gérard's PC", 1);
+        assert_eq!(headers["x-relay-worker-name"].as_bytes(), "Gérard's PC".as_bytes());
+        // Control characters cannot go in a header. They become '?' so the
+        // machine can still be found by name.
+        let headers = worker_headers("gpu\tbox\u{7}\u{7f}\u{85}", 1);
+        assert_eq!(headers["x-relay-worker"], "worker-id-1");
+        assert_eq!(headers["x-relay-worker-name"], "gpu?box???");
     }
 }
