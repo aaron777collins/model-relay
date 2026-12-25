@@ -4,8 +4,8 @@
 //!
 //! - [`CommsStore`]: a persisted, in-memory ring of per-attempt
 //!   [`CommsEntry`] records (one per backend job attempt), flushed to disk
-//!   atomically by an optional background saver task. Powers an admin-only
-//!   dashboard view.
+//!   atomically by relayd's saver ([`crate::persist::spawn_saver`]) and at
+//!   shutdown. Powers an admin-only dashboard view.
 //! - [`FailureTracker`]: a plain struct the caller guards with their own
 //!   mutex; it accumulates failed attempts per query signature and flags a
 //!   query as CRITICAL when it failed on two or more distinct backend
@@ -18,6 +18,8 @@ use std::sync::Mutex;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use sha2::{Digest, Sha256};
+
+use crate::persist::{self, IfUnreadable};
 
 /// Window (seconds) after which a signature with no fresh failure attempts
 /// stops being reported as critical.
@@ -72,6 +74,9 @@ struct CommsFile {
 #[derive(Debug)]
 pub struct CommsStore {
     inner: Mutex<CommsStoreInner>,
+    /// Held for a whole flush so two flushes (the saver and the one at
+    /// shutdown) can never land an older snapshot last.
+    write_lock: Mutex<()>,
     keep: usize,
     cap: usize,
     path: Option<PathBuf>,
@@ -81,7 +86,10 @@ pub struct CommsStore {
 struct CommsStoreInner {
     /// Oldest -> newest.
     entries: Vec<CommsEntry>,
-    dirty: bool,
+    /// Bumped by every `record`.
+    version: u64,
+    /// The version the file holds. Behind `version` means unsaved entries.
+    saved: u64,
 }
 
 impl CommsStore {
@@ -90,7 +98,8 @@ impl CommsStore {
     /// enables persistence.
     pub fn new(keep: usize, cap: usize, path: Option<PathBuf>) -> Self {
         CommsStore {
-            inner: Mutex::new(CommsStoreInner { entries: Vec::new(), dirty: false }),
+            inner: Mutex::new(CommsStoreInner { entries: Vec::new(), version: 0, saved: 0 }),
+            write_lock: Mutex::new(()),
             keep,
             cap,
             path,
@@ -104,18 +113,18 @@ impl CommsStore {
 
     /// Parse an existing persistence file, replacing in-memory state, and
     /// return the entry count. A missing file (or no path configured) is
-    /// `Ok(0)`; a corrupt file is `Err` — the caller decides how to react.
+    /// `Ok(0)`. A corrupt file is moved aside and its backup used, or the
+    /// log starts empty (see `crate::persist::load`). `Err` means the file
+    /// could not be read at all.
     pub fn load(&self) -> Result<usize, String> {
         let Some(path) = self.path.as_deref() else {
             return Ok(0);
         };
-        let raw = match std::fs::read(path) {
-            Ok(raw) => raw,
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(0),
-            Err(e) => return Err(format!("comms log read failed: {e}")),
+        let parsed = persist::load_json::<CommsFile>(path, IfUnreadable::StartEmpty)
+            .map_err(|e| format!("comms log read failed: {e}"))?;
+        let Some(parsed) = parsed else {
+            return Ok(0);
         };
-        let parsed: CommsFile = serde_json::from_slice(&raw)
-            .map_err(|e| format!("comms log is corrupt: {e}"))?;
         let mut inner = self.lock();
         let mut entries = parsed.entries;
         if entries.len() > self.keep {
@@ -124,7 +133,7 @@ impl CommsStore {
         }
         let count = entries.len();
         inner.entries = entries;
-        inner.dirty = false;
+        inner.saved = inner.version;
         Ok(count)
     }
 
@@ -136,7 +145,7 @@ impl CommsStore {
             let drop = inner.entries.len() - self.keep;
             inner.entries.drain(0..drop);
         }
-        inner.dirty = true;
+        inner.version += 1;
     }
 
     /// New entries first; optional worker-name filter.
@@ -155,53 +164,47 @@ impl CommsStore {
         self.lock().entries.len()
     }
 
-    /// Persist to `path` atomically (tmp file + rename). No-op `Ok(())`
-    /// when no path is configured. Skips the write when nothing changed
+    /// Persist to `path` atomically and durably (`crate::persist::write_json`).
+    /// No-op `Ok(())` when no path is configured. Skips the write when nothing changed
     /// since the last flush.
     pub fn flush(&self) -> std::io::Result<()> {
         let Some(path) = self.path.as_deref() else {
             return Ok(());
         };
-        let (entries, dirty) = {
-            let inner = self.lock();
-            (inner.entries.clone(), inner.dirty)
-        };
-        if !dirty {
+        let _writing = self.write_lock.lock().unwrap_or_else(|p| p.into_inner());
+        let Some((entries, version)) = self.unsaved() else {
             return Ok(());
-        }
-        let raw = serde_json::to_vec(&CommsFile { entries })
-            .map_err(|e| std::io::Error::other(e))?;
-        let mut tmp_name = path.as_os_str().to_os_string();
-        tmp_name.push(".tmp");
-        let tmp = PathBuf::from(tmp_name);
-        std::fs::write(&tmp, raw)?;
-        std::fs::rename(&tmp, path)?;
-        self.lock().dirty = false;
+        };
+        persist::write_json(path, &CommsFile { entries })?;
+        self.mark_saved(version);
         Ok(())
     }
 
-    /// Spawn a background task that flushes every `every`. The handle is
-    /// abort-safe: dropping/aborting it never leaves a partial write (the
-    /// flush itself is atomic). Flush errors are logged and the loop keeps
-    /// going.
-    pub fn spawn_saver(self: &std::sync::Arc<Self>, every: std::time::Duration) -> tokio::task::JoinHandle<()> {
-        let store = std::sync::Arc::clone(self);
-        tokio::spawn(async move {
-            let mut tick = tokio::time::interval(every);
-            tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
-            loop {
-                tick.tick().await;
-                if let Err(e) = store.flush() {
-                    tracing::warn!("comms log flush failed: {e}");
-                }
-            }
-        })
+    /// A copy of the entries and their version, if the file is behind.
+    fn unsaved(&self) -> Option<(Vec<CommsEntry>, u64)> {
+        let inner = self.lock();
+        (inner.saved != inner.version).then(|| (inner.entries.clone(), inner.version))
+    }
+
+    /// The file now holds `version`. An entry recorded since the copy was
+    /// taken keeps the store unsaved, so the next flush writes it. This used
+    /// to clear a dirty flag outright, and such an entry stayed off disk
+    /// until another one arrived.
+    fn mark_saved(&self, version: u64) {
+        let mut inner = self.lock();
+        inner.saved = inner.saved.max(version);
     }
 
     fn lock(&self) -> std::sync::MutexGuard<'_, CommsStoreInner> {
         // Internal invariants only; a poisoned lock means a panic while
         // mutating plain Vec state — safe to continue from.
         self.inner.lock().unwrap_or_else(|p| p.into_inner())
+    }
+}
+
+impl persist::Flush for CommsStore {
+    fn flush(&self) -> std::io::Result<()> {
+        CommsStore::flush(self)
     }
 }
 
@@ -373,6 +376,7 @@ impl FailureTracker {
     }
 
     /// Record a failed attempt for `sig` (timestamped internally).
+    #[allow(clippy::too_many_arguments)]
     pub fn note_failure(
         &mut self,
         sig: &str,
@@ -457,6 +461,7 @@ fn now_ts() -> f64 {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::test_support::TempDir;
 
     fn entry(lease: &str, worker: &str, model: &str, attempt: u32) -> CommsEntry {
         CommsEntry {
@@ -473,14 +478,6 @@ mod tests {
             reply: "reply text".to_string(),
             ms: 12,
         }
-    }
-
-    fn temp_path(tag: &str) -> PathBuf {
-        std::env::temp_dir().join(format!(
-            "relay-comms-test-{}-{}.json",
-            tag,
-            std::process::id()
-        ))
     }
 
     #[test]
@@ -527,8 +524,8 @@ mod tests {
 
     #[test]
     fn persistence_roundtrip_and_atomic_file() {
-        let path = temp_path("roundtrip");
-        let _ = std::fs::remove_file(&path);
+        let dir = TempDir::new("comms-roundtrip");
+        let path = dir.file("comms");
 
         let store = CommsStore::new(50, 4096, Some(path.clone()));
         store.record(entry("l1", "w1", "m", 1));
@@ -551,32 +548,35 @@ mod tests {
         assert_eq!(snap[0].reply, "reply text");
         assert_eq!(snap[0].client, Some(7));
 
-        let _ = std::fs::remove_file(&path);
     }
 
     #[test]
     fn load_missing_file_is_ok_zero() {
-        let path = temp_path("missing");
-        let _ = std::fs::remove_file(&path);
+        let dir = TempDir::new("comms-missing");
+        let path = dir.file("comms");
         let store = CommsStore::new(10, 4096, Some(path));
         assert_eq!(store.load().unwrap(), 0);
         assert_eq!(store.kept(), 0);
     }
 
     #[test]
-    fn load_corrupt_file_is_err() {
-        let path = temp_path("corrupt");
+    fn load_corrupt_file_starts_empty_and_moves_it_aside() {
+        let dir = TempDir::new("comms-corrupt");
+        let path = dir.file("comms");
         std::fs::write(&path, b"{ definitely not json").unwrap();
         let store = CommsStore::new(10, 4096, Some(path.clone()));
-        let err = store.load().unwrap_err();
-        assert!(err.contains("corrupt"), "unexpected error: {err}");
-        let _ = std::fs::remove_file(&path);
+        assert_eq!(store.load().unwrap(), 0);
+        assert!(!path.exists(), "the bad file must be moved aside");
+        // The next flush writes a fresh file.
+        store.record(entry("l1", "w1", "m", 1));
+        store.flush().unwrap();
+        assert_eq!(CommsStore::new(10, 4096, Some(path.clone())).load().unwrap(), 1);
     }
 
     #[test]
     fn flush_skips_when_clean_and_reload_uses_file_not_memory() {
-        let path = temp_path("clean");
-        let _ = std::fs::remove_file(&path);
+        let dir = TempDir::new("comms-clean");
+        let path = dir.file("comms");
         let store = CommsStore::new(50, 4096, Some(path.clone()));
         // Nothing recorded: load from missing file, then flush (no-op, clean).
         store.load().unwrap();
@@ -586,7 +586,28 @@ mod tests {
         store.record(entry("l1", "w", "m", 1));
         store.flush().unwrap();
         assert!(path.exists());
-        let _ = std::fs::remove_file(&path);
+    }
+
+    // The flush used to clear its dirty flag after the write, so an entry
+    // recorded while the file was being written stayed off disk until
+    // another entry arrived.
+    #[test]
+    fn an_entry_recorded_during_a_flush_is_written_by_the_next_one() {
+        let dir = TempDir::new("comms-during-flush");
+        let path = dir.file("comms");
+        let store = CommsStore::new(50, 4096, Some(path.clone()));
+        store.record(entry("l1", "w", "m", 1));
+        // A flush in progress: the copy is taken, the write is under way.
+        let (entries, version) = store.unsaved().expect("one entry to save");
+        store.record(entry("l2", "w", "m", 2));
+        crate::persist::write_json(&path, &CommsFile { entries }).unwrap();
+        store.mark_saved(version);
+
+        assert!(store.unsaved().is_some(), "the second entry is not on disk yet");
+        store.flush().unwrap();
+        let reloaded = CommsStore::new(50, 4096, Some(path.clone()));
+        assert_eq!(reloaded.load().unwrap(), 2);
+        assert!(store.unsaved().is_none());
     }
 
     #[test]
@@ -838,19 +859,23 @@ mod tests {
 
     #[tokio::test]
     async fn spawn_saver_flushes_periodically_and_is_abort_safe() {
-        let path = temp_path("saver");
-        let _ = std::fs::remove_file(&path);
+        let dir = TempDir::new("comms-saver");
+        let path = dir.file("comms");
         let store = std::sync::Arc::new(CommsStore::new(10, 4096, Some(path.clone())));
         store.record(entry("l1", "w1", "m", 1));
-        let saver = store.spawn_saver(std::time::Duration::from_millis(20));
-        // Give the loop a few ticks.
-        tokio::time::sleep(std::time::Duration::from_millis(150)).await;
+        let saver = crate::persist::spawn_saver("comms log", store.clone(), std::time::Duration::from_millis(20));
+        // Wait for the first flush. A fixed 150ms sleep failed about 1 run
+        // in 5 when several test binaries ran at once: the blocking pool
+        // had not run the write yet. Poll instead, with a generous limit.
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(20);
+        while !path.exists() && std::time::Instant::now() < deadline {
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
         saver.abort();
         let _ = saver.await;
         // The flush landed and no tmp file is left behind.
         assert!(path.exists());
         let reloaded = CommsStore::new(10, 4096, Some(path.clone()));
         assert_eq!(reloaded.load().unwrap(), 1);
-        let _ = std::fs::remove_file(&path);
     }
 }

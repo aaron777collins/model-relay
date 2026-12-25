@@ -1,5 +1,4 @@
 use std::collections::HashMap;
-use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 use std::time::{Instant, SystemTime, UNIX_EPOCH};
@@ -8,6 +7,7 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use uuid::Uuid;
 
+use crate::persist::{self, IfUnreadable};
 use crate::protocol::{MAX_KEYS, MAX_KEYS_PER_OWNER, MAX_KEY_LABEL};
 
 #[derive(Debug, Clone, Serialize)]
@@ -79,6 +79,20 @@ fn valid_label(raw: Option<&str>) -> Option<String> {
 struct Inner {
     records: HashMap<String, Record>,
     last_save: Option<Instant>,
+    /// A `last_used_at` changed since the last save. Lookups save at most
+    /// once a minute, so this is written by the saver and at shutdown.
+    unsaved: bool,
+}
+
+/// The key file's records. Any malformed entry rejects the whole file.
+fn parse_records(raw: &[u8]) -> Result<HashMap<String, Record>, String> {
+    let records: HashMap<String, Record> = serde_json::from_slice(raw).map_err(|e| e.to_string())?;
+    let malformed = records.iter()
+        .any(|(key_id, record)| !key_id.chars().all(|c| c.is_ascii_hexdigit()) || record.secret_hash.is_empty());
+    if malformed {
+        return Err("it has a malformed entry".to_string());
+    }
+    Ok(records)
 }
 
 pub struct KeyRegistry {
@@ -97,45 +111,22 @@ impl KeyRegistry {
         self.inner.lock().unwrap_or_else(|e| e.into_inner())
     }
 
+    /// A corrupt file falls back to its backup; if that is unreadable too
+    /// the registry refuses to open (see `crate::persist::load`).
     fn load(&self) -> Result<(), KeysError> {
-        if !self.path.exists() {
-            return Ok(());
-        }
-        let text = fs::read_to_string(&self.path)
-            .map_err(|e| KeysError::Io(format!("cannot read {}: {e}", self.path.display())))?;
-        let data: HashMap<String, Record> = serde_json::from_str(&text).map_err(|_| {
-            KeysError::Io(format!("the key registry at {} is corrupt", self.path.display()))
-        })?;
-        let mut inner = self.lock();
-        for (key_id, record) in data {
-            if !key_id.chars().all(|c| c.is_ascii_hexdigit()) || record.secret_hash.is_empty() {
-                return Err(KeysError::Io(format!(
-                    "the key registry at {} has a malformed entry", self.path.display())));
-            }
-            inner.records.insert(key_id, record);
-        }
+        let records = persist::load(&self.path, IfUnreadable::Fail, parse_records)
+            .map_err(|e| KeysError::Io(format!("cannot open the key registry: {e}")))?;
+        self.lock().records = records.unwrap_or_default();
         Ok(())
     }
 
     fn save(&self, inner: &mut Inner) -> Result<(), KeysError> {
-        if let Some(parent) = self.path.parent() {
-            fs::create_dir_all(parent)
-                .map_err(|e| KeysError::Io(format!("cannot create {}: {e}", parent.display())))?;
-        }
         let text = serde_json::to_string_pretty(&inner.records)
             .map_err(|e| KeysError::Io(e.to_string()))?;
-        let temporary = self.path.with_extension("tmp");
-        fs::write(&temporary, text.as_bytes())
-            .map_err(|e| KeysError::Io(format!("cannot write {}: {e}", temporary.display())))?;
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            fs::set_permissions(&temporary, fs::Permissions::from_mode(0o600))
-                .map_err(|e| KeysError::Io(format!("cannot secure {}: {e}", temporary.display())))?;
-        }
-        fs::rename(&temporary, &self.path)
+        persist::write_bytes(&self.path, text.as_bytes())
             .map_err(|e| KeysError::Io(format!("cannot replace {}: {e}", self.path.display())))?;
         inner.last_save = Some(Instant::now());
+        inner.unsaved = false;
         Ok(())
     }
 
@@ -210,6 +201,7 @@ impl KeyRegistry {
         if let Some((key_id, _)) = &found {
             if let Some(record) = inner.records.get_mut(key_id) {
                 record.last_used_at = Some(now());
+                inner.unsaved = true;
             }
             let _ = self.save_if_stale(&mut inner);
         }
@@ -235,5 +227,16 @@ impl KeyRegistry {
             let _ = self.save(&mut inner);
         }
         removed
+    }
+}
+
+impl persist::Flush for KeyRegistry {
+    /// Write `last_used_at` times that lookups have not saved yet.
+    fn flush(&self) -> std::io::Result<()> {
+        let mut inner = self.lock();
+        if !inner.unsaved {
+            return Ok(());
+        }
+        self.save(&mut inner).map_err(|e| std::io::Error::other(e.message()))
     }
 }

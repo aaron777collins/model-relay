@@ -12,7 +12,10 @@ pub const MAX_REQUEST: usize = 16 * 1024 * 1024;
 /// one serialized request body plus envelope, so it must exceed MAX_REQUEST.
 pub const MAX_WS_MESSAGE: usize = 2 * MAX_REQUEST;
 pub const MAX_RESPONSE: usize = 8 * 1024 * 1024;
+/// Largest decoded Chunk the hub accepts. Old workers send a whole
+/// non-streaming reply as one Chunk, so this is well above CHUNK_SIZE.
 pub const MAX_FRAME: usize = 3 * 1024 * 1024;
+/// Size workers split response bytes into before sending them as Chunks.
 pub const CHUNK_SIZE: usize = 64 * 1024;
 pub const MAX_SLOTS: u32 = 16;
 pub const MAX_MODELS: usize = 128;
@@ -93,11 +96,18 @@ pub struct RelayError {
     pub status: u16,
     pub code: &'static str,
     pub message: String,
+    /// Seconds the caller should wait before retrying, sent as Retry-After.
+    pub retry_after: Option<u64>,
 }
 
 impl RelayError {
     pub fn new(status: u16, code: &'static str, message: impl Into<String>) -> Self {
-        Self { status, code, message: message.into() }
+        Self { status, code, message: message.into(), retry_after: None }
+    }
+
+    pub fn with_retry_after(mut self, secs: u64) -> Self {
+        self.retry_after = Some(secs);
+        self
     }
 
     pub fn payload(&self) -> serde_json::Value {
@@ -112,6 +122,17 @@ pub enum ServerFrame {
     Registered { id: String },
     Job { id: String, body: serde_json::Value },
     Cancel { id: String },
+}
+
+/// A backend's HTTP error reply, carried on a worker Error frame.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ErrorReply {
+    pub status: u16,
+    #[serde(default)]
+    pub content_type: String,
+    /// The start of the body as text (the worker reads at most 8 KiB).
+    #[serde(default)]
+    pub body: String,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -157,11 +178,20 @@ pub enum WorkerFrame {
     /// - "timeout" — job ran out of time while the backend stayed responsive
     /// - "connect" — backend unreachable / request could not be sent
     /// - "stall"  — response stream broke mid-body
+    ///
     /// Old workers omit the field: absent = unknown, strikes as before.
     Error {
         id: String,
         #[serde(default)]
         reason: Option<String>,
+        /// The backend's own error reply, when the job failed because the
+        /// backend answered with an HTTP error the worker judged to be its
+        /// own fault (out of GPU memory, engine not ready). The hub hands
+        /// it to the caller when no other worker can take the job, so the
+        /// caller still sees the real status and message. Additive: old
+        /// workers omit it and old hubs ignore it.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        reply: Option<ErrorReply>,
     },
     Cancelled { id: String },
 }

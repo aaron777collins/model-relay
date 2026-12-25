@@ -1,11 +1,9 @@
-use std::convert::Infallible;
 use std::sync::Arc;
-use std::sync::atomic::Ordering;
 use std::time::Instant;
 
-use axum::body::{to_bytes, Body};
+use axum::body::{to_bytes, Body, Bytes};
 use axum::extract::{Request, State};
-use axum::http::{HeaderMap, StatusCode};
+use axum::http::{HeaderMap, HeaderValue, StatusCode};
 use axum::response::{IntoResponse, Response};
 use axum::Json;
 use futures::Stream;
@@ -19,37 +17,47 @@ use crate::protocol::{
 };
 use crate::scheduling::{Activity, Downstream, JobKind, Lease, RelayCore, Session};
 
-pub struct LeaseGuard {
-    core: Option<Arc<RelayCore>>,
-    lease: Option<Arc<Lease>>,
+/// Cancels a chat request's job on the worker if the client goes away.
+///
+/// Created as soon as the job is dispatched and kept until the answer ends,
+/// so it covers the whole request: the prefill window (Headers are held
+/// until the first content byte, so nothing reaches the client yet), the
+/// streamed body, and any failover in between. It holds the session rather
+/// than one lease, so on drop it cancels whichever attempt is live, not a
+/// lease that a failover already gave up.
+struct SessionGuard {
+    core: Arc<RelayCore>,
+    session: Option<Arc<Session>>,
 }
 
-impl LeaseGuard {
-    fn new(core: Arc<RelayCore>, lease: Arc<Lease>) -> Self {
-        Self { core: Some(core), lease: Some(lease) }
+impl SessionGuard {
+    fn new(core: Arc<RelayCore>, session: Arc<Session>) -> Self {
+        Self { core, session: Some(session) }
     }
+
+    /// The answer is over (finished or failed): nothing to cancel.
     fn release(mut self) {
-        self.core = None;
-        self.lease = None;
+        self.session = None;
     }
 }
 
-impl Drop for LeaseGuard {
+impl Drop for SessionGuard {
     fn drop(&mut self) {
-        if let (Some(core), Some(lease)) = (self.core.take(), self.lease.take()) {
-            core.abandon(&lease);
+        if let Some(session) = self.session.take() {
+            self.core.client_gone(&session);
         }
     }
 }
 
+/// The `x-relay-preference` header overrides the `/fast/` or `/slow/` path
+/// prefix. It takes the prefix words (`fast`, `slow`) or the long forms
+/// (`fastest`, `slowest`); any other value is ignored.
 fn preference_for(headers: &HeaderMap, options: RouteOptions) -> String {
     if let Some(value) = headers.get("x-relay-preference").and_then(|v| v.to_str().ok()) {
-        let value = value.trim().to_ascii_lowercase();
-        if value == SPEED_SLOWEST {
-            return SPEED_SLOWEST.to_string();
-        }
-        if value == SPEED_FASTEST {
-            return SPEED_FASTEST.to_string();
+        match value.trim().to_ascii_lowercase().as_str() {
+            "slow" | SPEED_SLOWEST => return SPEED_SLOWEST.to_string(),
+            "fast" | SPEED_FASTEST => return SPEED_FASTEST.to_string(),
+            _ => {}
         }
     }
     if options.slowest {
@@ -76,7 +84,9 @@ fn not_found() -> axum::response::Response {
     error_response(RelayError::new(404, "not_found", "No such endpoint."))
 }
 
-fn record(state: &AppState, session: &Session, worker: &str, started: Instant, status: u16,
+/// Add the finished request to the dashboard's activity ring. `lease` is the
+/// attempt that served (or failed) it, None when no worker was ever assigned.
+fn record(state: &AppState, session: &Session, started: Instant, status: u16,
           lease: Option<&Arc<Lease>>) {
     let (client, cache_key) = match session.cache_key.as_deref() {
         Some(key) => (Some(state.core.client_number(key)), Some(key.to_string())),
@@ -90,7 +100,8 @@ fn record(state: &AppState, session: &Session, worker: &str, started: Instant, s
         client,
         cache_key,
         status,
-        worker: worker.to_string(),
+        worker: lease.map(|lease| lease.worker.clone()).unwrap_or_default(),
+        worker_name: lease.map(|lease| lease.worker_name.clone()).unwrap_or_default(),
         ms: started.elapsed().as_millis() as u64,
         id: 0,
         tokens: None,
@@ -100,38 +111,96 @@ fn record(state: &AppState, session: &Session, worker: &str, started: Instant, s
         select_ms: None,
         cache_ms: None,
     }, status);
-    // Feature B: remember the activity entry's id on the lease so the
-    // Stats frame can enrich that entry when it arrives.
+    // Feature B: tie the activity entry to the lease so its Stats frame
+    // enriches it, whichever of the two arrives first.
     if let Some(lease) = lease {
-        lease.activity_id.store(id, Ordering::Relaxed);
+        state.core.link_activity(lease, id);
     }
 }
 
-fn downstream_stream(rx: mpsc::Receiver<Downstream>, guard: LeaseGuard)
-    -> impl Stream<Item = Result<axum::body::Bytes, Infallible>> {
-    use axum::body::Bytes;
-    futures::stream::unfold((rx, Some(guard)), |(mut rx, guard)| async move {
-        loop {
+/// Name the worker that served (or failed) this request, so a client or an
+/// operator can find a misbehaving machine from the response alone:
+/// `X-Relay-Worker` (id), `X-Relay-Worker-Name`, and `X-Relay-Attempts`
+/// when failover needed more than one try.
+fn with_worker(mut response: Response, lease: &Lease) -> Response {
+    let headers = response.headers_mut();
+    if let Ok(value) = HeaderValue::from_str(&lease.worker) {
+        headers.insert("x-relay-worker", value);
+    }
+    // A worker name may hold any character. Non-ASCII goes out as raw UTF-8
+    // bytes; control characters cannot go in a header at all, so they become
+    // '?' and the machine can still be found by name.
+    let name: String = lease.worker_name.chars()
+        .map(|c| if c.is_control() { '?' } else { c })
+        .collect();
+    if let Ok(value) = HeaderValue::from_bytes(name.as_bytes()) {
+        headers.insert("x-relay-worker-name", value);
+    }
+    if lease.attempt > 1 {
+        headers.insert("x-relay-attempts", HeaderValue::from(lease.attempt));
+    }
+    response
+}
+
+/// The body of an answer whose headers have already gone out.
+///
+/// A failure from here on (a worker Error frame, a worker disconnect, the
+/// reaper, a preempt) can no longer change the status, so it must not end
+/// the body cleanly: a client would take the partial answer for the whole
+/// one. The stream yields an error instead, which makes hyper abort the
+/// response (no final chunk), and an SSE answer first gets an OpenAI-style
+/// `data: {"error":...}` event saying why.
+fn downstream_stream(rx: mpsc::Receiver<Downstream>, guard: SessionGuard, sse: bool)
+    -> impl Stream<Item = Result<Bytes, std::io::Error>> {
+    enum Step {
+        Open(mpsc::Receiver<Downstream>, SessionGuard),
+        Abort(String),
+        Done,
+    }
+    futures::stream::unfold(Step::Open(rx, guard), move |step| async move {
+        let (mut rx, guard) = match step {
+            Step::Open(rx, guard) => (rx, guard),
+            Step::Abort(message) => {
+                // Yield once first, so hyper flushes what it has buffered
+                // (the headers, the last chunks, the error event) before
+                // the error drops the connection.
+                tokio::task::yield_now().await;
+                return Some((Err(std::io::Error::other(message)), Step::Done));
+            }
+            Step::Done => return None,
+        };
+        let err = loop {
             match rx.recv().await {
                 Some(Downstream::Chunk(chunk)) => {
-                    return Some((Ok(Bytes::from(chunk)), (rx, guard)));
+                    return Some((Ok(Bytes::from(chunk)), Step::Open(rx, guard)));
                 }
                 Some(Downstream::End) => {
-                    if let Some(guard) = guard {
-                        guard.release();
-                    }
+                    guard.release();
                     return None;
                 }
-                Some(Downstream::Failed(_)) => return None,
-                Some(Downstream::Moved) | Some(Downstream::Headers { .. }) => continue,
-                None => return None,
+                Some(Downstream::Failed(err)) => {
+                    guard.release();
+                    break err;
+                }
+                Some(Downstream::Moved(_)) | Some(Downstream::Headers { .. }) => continue,
+                // The session holds the sender, so this is not expected;
+                // if it happens the answer is still incomplete.
+                None => break RelayError::new(502, "backend_error",
+                    "The answer ended before it was complete."),
             }
-        }
+        };
+        tracing::warn!(code = err.code, "answer failed after it began; aborting the response");
+        let event = if sse { format!("data: {}\n\n", err.payload()) } else { String::new() };
+        // An empty chunk is skipped by hyper, so a JSON answer goes straight
+        // to the abort.
+        Some((Ok(Bytes::from(event)), Step::Abort(err.message)))
     })
 }
 
+/// Liveness. `persistence_ok` is false while a store file cannot be saved
+/// (see `crate::persist::persistence_ok`); the hub still serves meanwhile.
 pub async fn healthz() -> Response {
-    Json(json!({"status": "ok"})).into_response()
+    Json(json!({"status": "ok", "persistence_ok": crate::persist::persistence_ok()})).into_response()
 }
 
 pub async fn list_models(State(state): State<AppState>, request: Request) -> Response {
@@ -258,9 +327,23 @@ pub async fn chat_completions(State(state): State<AppState>, request: Request) -
     };
     // Oversized inline images are downscaled (JPEG, long side capped) before
     // routing so the prompt fits the body budget and the worker frame cheaply.
-    let downscaled = crate::images::downscale_images(&mut parsed);
-    if downscaled > 0 {
-        tracing::debug!(images = downscaled, "downscaled inline images in chat request");
+    // Decoding and resizing a photo is long CPU work, so it runs on the
+    // blocking pool: inline, it would stall this runtime thread and every
+    // stream, ping and frame routed through it.
+    if request_needs_vision(&parsed) {
+        let job = tokio::task::spawn_blocking(move || {
+            let downscaled = crate::images::downscale_images(&mut parsed);
+            (parsed, downscaled)
+        });
+        let downscaled;
+        (parsed, downscaled) = match job.await {
+            Ok(done) => done,
+            Err(_) => return error_response(
+                RelayError::new(500, "image_processing", "Failed to process the request's images.")),
+        };
+        if downscaled > 0 {
+            tracing::debug!(images = downscaled, "downscaled inline images in chat request");
+        }
     }
     let model = match parsed.get("model").and_then(Value::as_str) {
         Some(model) => model.to_string(),
@@ -284,31 +367,18 @@ pub async fn chat_completions(State(state): State<AppState>, request: Request) -
         .map(str::trim)
         .filter(|id| !id.is_empty())
         .map(str::to_string);
-    if let Some(pin) = pinned.as_deref() {
-        let known = {
-            let status = state.core.status();
-            status.get("workers").and_then(Value::as_array).is_some_and(|workers| {
-                workers.iter().any(|w| w.get("id").and_then(Value::as_str) == Some(pin))
-            })
-        };
-        if !known {
-            return error_response(RelayError::new(404, "no_such_worker",
-                "No such worker is connected to the relay."));
-        }
+    if let Some(pin) = pinned.as_deref()
+        && !state.core.has_worker(pin)
+    {
+        return error_response(RelayError::new(404, "no_such_worker",
+            "No such worker is connected to the relay."));
     }
     // Own-server exemption (Doug, Dec 16): an owner's own connected workers
     // are always theirs to use — no credit, freshness, or utilization gate
     // applies when the request would be served by their own machine. The
     // surplus gate only governs drawing on OTHER people's capacity.
-    let own_capacity_online = {
-        let status = state.core.status();
-        status.get("workers").and_then(Value::as_array).is_some_and(|workers| {
-            workers.iter().any(|w| {
-                w.get("owner").and_then(Value::as_str) == caller.as_deref()
-                    && !w.get("paused").and_then(Value::as_bool).unwrap_or(false)
-            })
-        })
-    };
+    let own_capacity_online = caller.as_deref()
+        .is_some_and(|caller| state.core.has_unpaused_worker_for(caller));
     // Contribution gate (spec Dec 18 2026 §13; unified Dec 21 2026 §5.4):
     // a member drawing on NETWORK capacity must either have a verified
     // contributing node online (within the disconnect grace period) OR hold
@@ -317,14 +387,14 @@ pub async fn chat_completions(State(state): State<AppState>, request: Request) -
     // online are always exempt (Doug's Dec 16 rule, kept). Availability-based
     // admission is bounded by the scheduler's availability share; the credit
     // class claims capacity first there.
-    if let Some(caller) = caller.as_deref() {
-        if !own_capacity_online {
-            let contributing = state.core.availability.is_online(caller);
-            let has_credits = state.core.earned_credits(caller) > 0.0;
-            if !contributing && !has_credits {
-                return error_response(RelayError::new(403, "no_contribution_access",
-                    "Contribution required: connect a verified node or earn credits to use network capacity."));
-            }
+    if let Some(caller) = caller.as_deref()
+        && !own_capacity_online
+    {
+        let contributing = state.core.availability.is_online(caller);
+        let has_credits = state.core.earned_credits(caller) > 0.0;
+        if !contributing && !has_credits {
+            return error_response(RelayError::new(403, "no_contribution_access",
+                "Contribution required: connect a verified node or earn credits to use network capacity."));
         }
     }
     // Opt-in per-request relay_stats SSE event: only the explicit
@@ -341,60 +411,93 @@ pub async fn chat_completions(State(state): State<AppState>, request: Request) -
                                          crate::scheduling::WAIT, None).await {
         Ok(lease) => lease,
         Err(err) => {
-            record(&state, &session, "", started, err.status, None);
+            record(&state, &session, started, err.status, None);
             return error_response(err);
         }
     };
     if let Err(err) = state.core.dispatch(&lease) {
-        record(&state, &session, &lease.worker, started, err.status, Some(&lease));
-        return error_response(err);
+        record(&state, &session, started, err.status, Some(&lease));
+        return with_worker(error_response(err), &lease);
     }
-    decision_response(&state, &session, &lease, rx, started).await
+    let guard = SessionGuard::new(state.core.clone(), session.clone());
+    decision_response(&state, &session, lease, rx, guard, started).await
 }
 
-async fn decision_response(state: &AppState, session: &Session, lease: &Arc<Lease>,
-                           mut rx: mpsc::Receiver<Downstream>, started: Instant) -> Response {
-    let (status, content_type, stream) = loop {
-        match tokio::time::timeout(crate::scheduling::JOB, rx.recv()).await {
-            Ok(Some(Downstream::Headers { status, content_type })) => {
-                record(state, session, &lease.worker, started, status, Some(lease));
-                let guard = LeaseGuard::new(state.core.clone(), lease.clone());
-                break (status, content_type, downstream_stream(rx, guard));
+/// Wait for the worker's answer and turn it into the HTTP response. `lease`
+/// is the current attempt: a failover hands over the replacement lease
+/// (`Downstream::Moved`), and everything after that (the activity entry,
+/// its stats, the worker headers, cancelling on client disconnect) belongs
+/// to the replacement. `guard` cancels the live job if the client goes
+/// away, from here until the answer ends.
+async fn decision_response(state: &AppState, session: &Session, mut lease: Arc<Lease>,
+                           mut rx: mpsc::Receiver<Downstream>, guard: SessionGuard,
+                           started: Instant) -> Response {
+    let (status, content_type) = loop {
+        let err = match tokio::time::timeout(crate::scheduling::JOB, rx.recv()).await {
+            Ok(Some(Downstream::Headers { status, content_type })) => break (status, content_type),
+            Ok(Some(Downstream::Moved(next))) => {
+                lease = next;
+                continue;
             }
             Ok(Some(Downstream::Failed(err))) => {
-                record(state, session, &lease.worker, started, err.status, Some(lease));
-                return error_response(err);
+                guard.release();
+                err
             }
-            Ok(Some(Downstream::Moved)) => continue,
-            Ok(Some(Downstream::Chunk(_))) | Ok(Some(Downstream::End)) => {
-                let err = state.core.backend_failed();
-                record(state, session, &lease.worker, started, err.status, Some(lease));
-                return error_response(err);
-            }
-            Ok(None) | Err(_) => {
-                let err = RelayError::new(504, "timeout", "The worker did not respond in time.");
-                record(state, session, &lease.worker, started, err.status, Some(lease));
-                return error_response(err);
-            }
-        }
+            Ok(Some(Downstream::Chunk(_))) | Ok(Some(Downstream::End)) => state.core.backend_failed(),
+            Ok(None) | Err(_) => RelayError::new(504, "timeout", "The worker did not respond in time."),
+        };
+        record(state, session, started, err.status, Some(&lease));
+        return with_worker(error_response(err), &lease);
     };
+    record(state, session, started, status, Some(&lease));
+    let sse = content_type.trim_start().to_ascii_lowercase().starts_with("text/event-stream");
+    let stream = downstream_stream(rx, guard, sse);
     let status = StatusCode::from_u16(status).unwrap_or(StatusCode::BAD_GATEWAY);
-    let content_type = axum::http::HeaderValue::from_str(&content_type)
-        .unwrap_or_else(|_| axum::http::HeaderValue::from_static("application/octet-stream"));
-    let mut builder = Response::builder().status(status);
-    if let Some(map) = builder.headers_mut() {
-        map.insert(axum::http::header::CONTENT_TYPE, content_type);
+    let content_type = HeaderValue::from_str(&content_type)
+        .unwrap_or_else(|_| HeaderValue::from_static("application/octet-stream"));
+    let mut builder = Response::builder()
+        .status(status)
+        .header(axum::http::header::CONTENT_TYPE, content_type);
+    if sse {
+        // A buffering reverse proxy (nginx and friends) would otherwise hold
+        // the stream until it ends.
+        builder = builder
+            .header(axum::http::header::CACHE_CONTROL, "no-cache")
+            .header("x-accel-buffering", "no");
     }
     match builder.body(Body::from_stream(stream)) {
-        Ok(response) => response,
+        Ok(response) => with_worker(response, &lease),
         Err(_) => error_response(
             RelayError::new(500, "response_build", "Failed to build the response.")),
     }
 }
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use serde_json::json;
+
+    fn preference_with_header(value: &str, options: RouteOptions) -> String {
+        let mut headers = HeaderMap::new();
+        headers.insert("x-relay-preference", value.parse().unwrap());
+        preference_for(&headers, options)
+    }
+
+    #[test]
+    fn preference_header_accepts_the_path_prefix_words() {
+        let default = RouteOptions::default();
+        assert_eq!(preference_with_header("slow", default), SPEED_SLOWEST);
+        assert_eq!(preference_with_header("fast", default), SPEED_FASTEST);
+        assert_eq!(preference_with_header("slowest", default), SPEED_SLOWEST);
+        assert_eq!(preference_with_header("fastest", default), SPEED_FASTEST);
+        assert_eq!(preference_with_header(" SLOW ", default), SPEED_SLOWEST);
+        // The header overrides the path prefix.
+        let slow_path = RouteOptions { slowest: true, ..default };
+        assert_eq!(preference_with_header("fast", slow_path), SPEED_FASTEST);
+        // An unknown value falls back to the path prefix.
+        assert_eq!(preference_with_header("medium", slow_path), SPEED_SLOWEST);
+        assert_eq!(preference_with_header("medium", default), SPEED_FASTEST);
+    }
 
     #[test]
     fn derived_key_is_stable_for_appends() {
@@ -483,5 +586,36 @@ mod tests {
     fn derived_key_empty_without_messages() {
         let no_messages = json!({"model": "m"});
         assert!(derive_cache_key("m", &no_messages).is_empty());
+    }
+
+    /// The worker headers for a lease on a worker with this name.
+    fn worker_headers(name: &str, attempt: u32) -> HeaderMap {
+        let (session, _rx) = Session::new(None, None, 0, SPEED_FASTEST.to_string(), None,
+                                          false, "m".to_string(), json!({}), JobKind::Chat);
+        let mut lease = Lease::new(session, "worker-id-1".to_string());
+        lease.worker_name = name.to_string();
+        lease.attempt = attempt;
+        with_worker(StatusCode::OK.into_response(), &lease).headers().clone()
+    }
+
+    #[test]
+    fn worker_headers_name_the_worker() {
+        let headers = worker_headers("gpu-box", 1);
+        assert_eq!(headers["x-relay-worker"], "worker-id-1");
+        assert_eq!(headers["x-relay-worker-name"], "gpu-box");
+        assert!(headers.get("x-relay-attempts").is_none(), "one attempt: no header");
+        assert_eq!(worker_headers("gpu-box", 3)["x-relay-attempts"], "3");
+    }
+
+    #[test]
+    fn worker_name_header_survives_odd_names() {
+        // Non-ASCII goes out as its UTF-8 bytes.
+        let headers = worker_headers("Gérard's PC", 1);
+        assert_eq!(headers["x-relay-worker-name"].as_bytes(), "Gérard's PC".as_bytes());
+        // Control characters cannot go in a header. They become '?' so the
+        // machine can still be found by name.
+        let headers = worker_headers("gpu\tbox\u{7}\u{7f}\u{85}", 1);
+        assert_eq!(headers["x-relay-worker"], "worker-id-1");
+        assert_eq!(headers["x-relay-worker-name"], "gpu?box???");
     }
 }

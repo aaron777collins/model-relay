@@ -1,21 +1,51 @@
 use std::sync::Arc;
+use std::time::Duration;
 
 use anyhow::{Context, Result};
 
 use relay::app::{build_router, AppState, Config};
 use relay::keys::KeyRegistry;
 use relay::owners::Registry;
+use relay::persist::{self, Flush};
 use relay::scheduling::RelayCore;
 use relay::usage::UsageStore;
 
-#[tokio::main]
-async fn main() -> Result<()> {
+fn main() -> Result<()> {
+    // Read ./.env before the runtime starts any threads, so the quick start
+    // (`cp .env.example .env`, then run relayd) works without a service
+    // manager. A variable already in the environment wins.
+    let env_file = relay::envfile::load(std::path::Path::new(".env"));
     tracing_subscriber::fmt()
         .with_env_filter(
             tracing_subscriber::EnvFilter::try_from_default_env()
                 .unwrap_or_else(|_| tracing_subscriber::EnvFilter::new("info,relay=debug")),
         )
         .init();
+    match env_file {
+        Ok(Some(loaded)) => {
+            tracing::info!("read {} setting(s) from .env", loaded.set);
+            if !loaded.skipped_lines.is_empty() {
+                tracing::warn!("ignored .env lines that are not NAME=value: {:?}", loaded.skipped_lines);
+            }
+        }
+        Ok(None) => {}
+        Err(err) => tracing::warn!("cannot read .env, using the environment only: {err}"),
+    }
+    let runtime = tokio::runtime::Builder::new_multi_thread()
+        .enable_all()
+        .build()
+        .context("cannot start the async runtime")?;
+    let result = runtime.block_on(run());
+    // Every store is saved by now. Worker sockets and other tasks still
+    // running are dropped rather than waited for.
+    runtime.shutdown_timeout(Duration::from_secs(1));
+    result
+}
+
+/// How long a stopping hub waits for requests in flight to finish.
+const DRAIN_TIMEOUT: Duration = Duration::from_secs(10);
+
+async fn run() -> Result<()> {
 
     let dashboard_password = std::env::var("RELAY_DASHBOARD_PASSWORD")
         .context("RELAY_DASHBOARD_PASSWORD must be set to run the relay")?;
@@ -74,6 +104,26 @@ async fn main() -> Result<()> {
         Ok(monitor) => Arc::new(monitor),
         Err(err) => anyhow::bail!("cannot open abuse file {abuse_file}: {err}"),
     };
+    let worker_state_file = std::env::var("RELAY_WORKER_STATE_FILE")
+        .unwrap_or_else(|_| "data/worker-state.json".to_string());
+    let worker_state = match relay::worker_state::WorkerStateStore::open(&worker_state_file) {
+        Ok(store) => Arc::new(store),
+        Err(err) => anyhow::bail!("cannot open worker state file {worker_state_file}: {err}"),
+    };
+    // These stores change memory only; the savers write them every few
+    // seconds off the runtime, and once more when the process is told to
+    // stop. Availability is the largest file and changes least, so it is
+    // written less often.
+    let mut stores: Vec<(&'static str, Arc<dyn Flush>, Duration)> = vec![
+        ("usage", usage.clone(), Duration::from_secs(5)),
+        ("worker state", worker_state.clone(), Duration::from_secs(5)),
+        ("ledger", ledger.clone(), Duration::from_secs(5)),
+        ("exchange ledger", exchange.clone(), Duration::from_secs(5)),
+        ("abuse monitor", abuse.clone(), Duration::from_secs(5)),
+        ("availability", availability.clone(), Duration::from_secs(15)),
+        // Lookups save last-used times at most once a minute themselves.
+        ("API keys", keys.clone(), Duration::from_secs(60)),
+    ];
     // Comms capture + failover (Dec 22 2026). RELAY_COMMS_LOG=0 disables the
     // capture log entirely (entries are still counted in memory by the core,
     // but nobody consumes them). Defaults mirror the ledger's path pattern.
@@ -113,15 +163,18 @@ async fn main() -> Result<()> {
                 }
             }
         });
-        store.clone().spawn_saver(std::time::Duration::from_secs(60));
+        stores.push(("comms log", store.clone(), Duration::from_secs(60)));
         store
     } else {
         // Disabled: the receiver is dropped, so the core's sends are no-ops.
         drop(comms_rx);
         Arc::new(relay::comms::CommsStore::new(0, 0, None))
     };
+    for (name, store, every) in &stores {
+        persist::spawn_saver(name, store.clone(), *every);
+    }
     let core = RelayCore::new(usage.clone(), ledger.clone(), exchange, availability, abuse,
-                              comms_tx, failover_attempts);
+                              worker_state, comms_tx, failover_attempts);
     let releases_dir = std::env::var("RELAY_RELEASES_DIR")
         .unwrap_or_else(|_| "data/releases".to_string());
     let releases = match relay::releases::ReleaseStore::open(&releases_dir) {
@@ -144,15 +197,19 @@ async fn main() -> Result<()> {
         .map(|name| name.trim().to_lowercase())
         .filter(|name| !name.is_empty())
         .collect();
-    let public_url = std::env::var("RELAY_PUBLIC_URL")
-        .unwrap_or_else(|_| "https://openmytoken.com".to_string());
+    let public_url = relay::app::public_url_from_vars(|name| std::env::var(name).ok());
+    tracing::info!("public URL for emailed links and agent instructions: {public_url}");
     let mail = match relay::mail::Mailer::from_env() {
-        Some(mailer) => {
-            tracing::info!("transactional mail enabled (verification + reset emails)");
+        Ok(Some(mailer)) => {
+            tracing::info!("transactional mail enabled (verification + reset emails) via {}", mailer.server());
             Some(mailer)
         }
-        None => {
-            tracing::warn!("RELAY_SMTP_USER/RELAY_SMTP_PASSWORD not set — verification and reset emails are DISABLED");
+        Ok(None) => {
+            tracing::warn!("RELAY_SMTP_USER/RELAY_SMTP_PASSWORD not set, so verification and reset emails are DISABLED");
+            None
+        }
+        Err(err) => {
+            tracing::warn!("{err}, so verification and reset emails are DISABLED");
             None
         }
     };
@@ -171,6 +228,58 @@ async fn main() -> Result<()> {
     let listener = tokio::net::TcpListener::bind(&bind).await
         .with_context(|| format!("cannot bind to {bind}"))?;
     tracing::info!("model-relay listening on {bind}");
-    axum::serve(listener, build_router(state)).await.context("server error")?;
-    Ok(())
+    // Watch for the signal from the start, so one that comes early is kept.
+    let (stop_tx, stop_rx) = tokio::sync::watch::channel(false);
+    tokio::spawn(async move {
+        stop_signal().await;
+        let _ = stop_tx.send(true);
+    });
+    let stopping = || {
+        let mut stop_rx = stop_rx.clone();
+        async move {
+            let _ = stop_rx.wait_for(|stop| *stop).await;
+        }
+    };
+    // On a stop signal the server takes no new connections and waits for
+    // requests in flight. A worker's websocket does not hold it open, but a
+    // long streamed reply could, so the wait is capped.
+    let server = axum::serve(listener, build_router(state)).with_graceful_shutdown(stopping());
+    let served = tokio::select! {
+        served = server => served.context("server error"),
+        _ = async { stopping().await; tokio::time::sleep(DRAIN_TIMEOUT).await } => {
+            tracing::warn!("requests still running after {}s are cut off", DRAIN_TIMEOUT.as_secs());
+            Ok(())
+        }
+    };
+    tracing::info!("stopping: saving every store");
+    for (name, store, _) in stores {
+        persist::flush_off_runtime(name, store).await;
+    }
+    served
+}
+
+/// Resolves on Ctrl-C, or on SIGTERM where there is one (service managers
+/// stop the hub with SIGTERM). A signal that cannot be watched never fires.
+async fn stop_signal() {
+    let ctrl_c = async {
+        if tokio::signal::ctrl_c().await.is_err() {
+            std::future::pending::<()>().await;
+        }
+    };
+    #[cfg(unix)]
+    let terminate = async {
+        use tokio::signal::unix::{signal, SignalKind};
+        match signal(SignalKind::terminate()) {
+            Ok(mut terminate) => {
+                terminate.recv().await;
+            }
+            Err(_) => std::future::pending::<()>().await,
+        }
+    };
+    #[cfg(not(unix))]
+    let terminate = std::future::pending::<()>();
+    tokio::select! {
+        _ = ctrl_c => {}
+        _ = terminate => {}
+    }
 }

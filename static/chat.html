@@ -72,11 +72,18 @@
       byId('cache-strip').hidden = false;
     }
 
+    // The text of a failed hub answer: {"error": {"message": ...}}, or a bare
+    // string in "error" from an older hub. Falls back when there is neither.
+    function errorMessage(body, fallback) {
+      const error = body?.error;
+      return (typeof error === 'string' ? error : error?.message) || fallback;
+    }
+
     async function api(path, options) {
       const response = await fetch(path, options);
       if (!response.ok) {
         const body = await response.json().catch(() => null);
-        const error = new Error(body?.error?.message || `Request failed (${response.status}).`);
+        const error = new Error(errorMessage(body, `Request failed (${response.status}).`));
         error.status = response.status;
         throw error;
       }
@@ -196,7 +203,7 @@
         if (pinned) {
           // Restrict to models the pinned worker actually serves.
           try {
-            const status = await api('/api/status');
+            const status = await (await api('/api/status')).json();
             const worker = (status.workers || []).find(w => w.id === workerId);
             if (worker) {
               const served = new Set(worker.models || []);
@@ -214,6 +221,41 @@
         if (!select.options.length) select.append(new Option('No models online', ''));
       } catch {
         byId('model').append(new Option('Models unavailable', ''));
+      }
+    }
+
+    // Read a streamed chat answer and call onEvent for each JSON event.
+    // An answer that fails partway (the hub sends a data: {"error":...}
+    // event, or the connection drops) throws, so a cut-off reply is never
+    // kept as a finished turn. A Stop click still throws AbortError.
+    async function readAnswer(reader, onEvent) {
+      const decoder = new TextDecoder();
+      let buffer = '';
+      for (;;) {
+        let chunk;
+        try {
+          chunk = await reader.read();
+        } catch (error) {
+          if (error.name === 'AbortError') throw error;
+          throw new Error('The connection dropped before the answer finished.');
+        }
+        if (chunk.done) return;
+        buffer += decoder.decode(chunk.value, { stream: true });
+        let index;
+        while ((index = buffer.indexOf('\n')) >= 0) {
+          const line = buffer.slice(0, index).trim();
+          buffer = buffer.slice(index + 1);
+          if (!line.startsWith('data:')) continue;
+          const payload = line.slice(5).trim();
+          if (payload === '[DONE]') continue;
+          let event;
+          try { event = JSON.parse(payload); } catch { continue; }
+          if (event.error) {
+            reader.cancel().catch(() => {});
+            throw new Error(event.error.message || 'The answer failed before it finished.');
+          }
+          onEvent(event);
+        }
       }
     }
 
@@ -249,38 +291,29 @@
         });
         if (!response.ok) {
           const body = await response.json().catch(() => null);
-          throw new Error(body?.error?.message || `Request failed (${response.status}).`);
+          throw new Error(errorMessage(body, `Request failed (${response.status}).`));
         }
         lastTurn = { status: response.status, ms: 0 };
-        const reader = response.body.getReader();
-        const decoder = new TextDecoder();
-        let buffer = '';
-        for (;;) {
-          const { done, value } = await reader.read();
-          if (done) break;
-          buffer += decoder.decode(value, { stream: true });
-          let index;
-          while ((index = buffer.indexOf('\n')) >= 0) {
-            const line = buffer.slice(0, index).trim();
-            buffer = buffer.slice(index + 1);
-            if (!line.startsWith('data:')) continue;
-            const payload = line.slice(5).trim();
-            if (payload === '[DONE]') continue;
-            let event;
-            try { event = JSON.parse(payload); } catch { continue; }
-            if (event.usage) usage = event.usage;
-            if (event.relay_stats) relayStats = event.relay_stats;
-            const delta = event.choices?.[0]?.delta?.content;
-            if (delta) {
-              reply += delta;
-              bubble.textContent = reply;
-              byId('log').scrollTop = byId('log').scrollHeight;
-            }
+        await readAnswer(response.body.getReader(), event => {
+          if (event.usage) usage = event.usage;
+          if (event.relay_stats) relayStats = event.relay_stats;
+          const delta = event.choices?.[0]?.delta?.content;
+          if (delta) {
+            reply += delta;
+            bubble.textContent = reply;
+            byId('log').scrollTop = byId('log').scrollHeight;
           }
-        }
+        });
         lastTurn.ms = Math.round(performance.now() - started);
-        if (!reply) bubble.textContent = '(Empty response)';
-        history.push({ role: 'assistant', content: reply });
+        if (reply) {
+          history.push({ role: 'assistant', content: reply });
+        } else {
+          // Nothing to keep (a reasoning-only answer, say). An empty
+          // assistant message would be resent every turn, and many backends
+          // reject it, so drop the whole turn as the error path does.
+          bubble.textContent = '(Empty response)';
+          history.pop();
+        }
         const meta = document.createElement('span');
         meta.className = 'meta';
         const promptTokens = usage?.prompt_tokens;
@@ -323,8 +356,16 @@
       window.visualViewport.addEventListener('scroll', pinBody);
       pinBody();
     }
-    // Keep the stats live while the window sits idle, too.
-    setInterval(refreshCacheStrip, 3000);
+    // Keep the stats live while the window sits idle, too. Each status build
+    // costs the hub lock time, so poll every 10 seconds, not at all while the
+    // window is hidden (it catches up the moment it is shown), and only in a
+    // window pinned to a worker, the only kind with a cache strip.
+    if (pinned) {
+      setInterval(() => { if (!document.hidden) refreshCacheStrip(); }, 10000);
+      document.addEventListener('visibilitychange', () => {
+        if (!document.hidden) refreshCacheStrip();
+      });
+    }
 
     loadModels().then(refreshCacheStrip);
   </script>

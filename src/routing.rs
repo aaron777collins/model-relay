@@ -37,19 +37,20 @@ impl WorkerRecord {
 /// appended to the record's messages before comparison, so a follow-up
 /// request that includes the previous assistant turn matches it.
 pub fn matching_prefix(record: Option<&WorkerRecord>, messages: &[Value]) -> usize {
+    #[cfg(test)]
+    MATCH_CALLS.with(|calls| calls.set(calls.get() + 1));
     let Some(record) = record else { return 0 };
-    let mut stored: Vec<&Value> = record.messages.iter().collect();
-    if let Some(reply) = &record.reply {
-        stored.push(reply);
-    }
-    let mut count = 0;
-    for (a, b) in stored.iter().zip(messages.iter()) {
-        if a != &b {
-            break;
-        }
-        count += 1;
-    }
-    count
+    record.messages.iter().chain(record.reply.as_ref())
+        .zip(messages)
+        .take_while(|(stored, incoming)| stored == incoming)
+        .count()
+}
+
+#[cfg(test)]
+thread_local! {
+    /// How many times this thread ran `matching_prefix`. Tests use it to
+    /// check the scheduler matches each worker once, not once per compare.
+    pub static MATCH_CALLS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
 /// Scope equality: same authenticated caller and same model. Model revision,

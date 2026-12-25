@@ -1,10 +1,11 @@
 use std::collections::HashMap;
-use std::fs;
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::sync::Mutex;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use serde::{Deserialize, Serialize};
+
+use crate::persist::{self, Flush, IfUnreadable, JsonFile};
 
 #[derive(Debug, Clone, Copy, Default, Serialize, Deserialize)]
 pub struct KeyUsage {
@@ -26,8 +27,10 @@ struct Inner {
     records: HashMap<String, KeyUsage>,
 }
 
+/// Per-key usage counters. Mutations stay in memory; the shared saver
+/// (`crate::persist`) writes the file every few seconds.
 pub struct UsageStore {
-    path: PathBuf,
+    file: JsonFile,
     inner: Mutex<Inner>,
 }
 
@@ -38,11 +41,9 @@ fn now() -> f64 {
 impl UsageStore {
     pub fn open(path: impl AsRef<Path>) -> Result<Self, std::io::Error> {
         let path = path.as_ref().to_path_buf();
-        let store = Self { path: path.clone(), inner: Mutex::new(Inner::default()) };
-        if path.exists() {
-            let text = fs::read_to_string(&path)?;
-            let data: HashMap<String, KeyUsage> = serde_json::from_str(&text)?;
-            *store.lock() = Inner { records: data };
+        let store = Self { file: JsonFile::new(&path), inner: Mutex::new(Inner::default()) };
+        if let Some(records) = persist::load_json(&path, IfUnreadable::StartEmpty)? {
+            *store.lock() = Inner { records };
         }
         Ok(store)
     }
@@ -51,20 +52,14 @@ impl UsageStore {
         self.inner.lock().unwrap_or_else(|e| e.into_inner())
     }
 
-    fn save(&self, inner: &Inner) -> Result<(), std::io::Error> {
-        if let Some(parent) = self.path.parent() {
-            fs::create_dir_all(parent)?;
-        }
-        let text = serde_json::to_string_pretty(&inner.records)?;
-        let temporary = self.path.with_extension("tmp");
-        fs::write(&temporary, text.as_bytes())?;
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            fs::set_permissions(&temporary, fs::Permissions::from_mode(0o600))?;
-        }
-        fs::rename(&temporary, &self.path)?;
-        Ok(())
+    /// Write pending changes to disk (blocking). See `crate::persist`.
+    pub fn flush(&self) -> Result<(), std::io::Error> {
+        self.file.flush(|| self.lock().records.clone())
+    }
+
+    /// Completed file writes since open.
+    pub fn disk_writes(&self) -> u64 {
+        self.file.writes()
     }
 
     pub fn record(&self, key_id: &str, prompt: Option<u64>, completion: u64, cached: Option<u64>) {
@@ -75,7 +70,7 @@ impl UsageStore {
         entry.completion_tokens = entry.completion_tokens.saturating_add(completion);
         entry.cached_tokens = entry.cached_tokens.saturating_add(cached.unwrap_or(0));
         entry.last_used_at = now();
-        let _ = self.save(&inner);
+        self.file.mark_dirty();
     }
 
     pub fn forget(&self, key_ids: &[String]) {
@@ -83,11 +78,26 @@ impl UsageStore {
         let before = inner.records.len();
         inner.records.retain(|id, _| !key_ids.iter().any(|k| k == id));
         if inner.records.len() != before {
-            let _ = self.save(&inner);
+            self.file.mark_dirty();
         }
     }
 
     pub fn snapshot(&self) -> HashMap<String, KeyUsage> {
         self.lock().records.clone()
+    }
+}
+
+impl Flush for UsageStore {
+    fn flush(&self) -> std::io::Result<()> {
+        UsageStore::flush(self)
+    }
+}
+
+impl Drop for UsageStore {
+    /// Write what the saver has not written yet.
+    fn drop(&mut self) {
+        if let Err(e) = UsageStore::flush(self) {
+            tracing::warn!("usage flush on drop failed: {e}");
+        }
     }
 }

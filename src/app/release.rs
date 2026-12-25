@@ -1,8 +1,9 @@
 use axum::extract::{Path, State};
-use axum::http::header::{CONTENT_DISPOSITION, CONTENT_TYPE};
+use axum::http::header::{CONTENT_DISPOSITION, CONTENT_LENGTH, CONTENT_TYPE};
 use axum::http::HeaderValue;
 use axum::response::{IntoResponse, Response};
 use axum::{body::Body, Json};
+use tokio_util::io::ReaderStream;
 
 use super::{error_response, AppState};
 use crate::protocol::RelayError;
@@ -23,9 +24,9 @@ pub async fn worker_release_manifest(State(state): State<AppState>) -> Response 
     }
 }
 
-/// `GET /releases/{name}` — download a published worker binary. Only files
-/// present in the releases directory's scan result are servable (the scan is
-/// the allowlist), which rules out path traversal and arbitrary file reads.
+/// `GET /releases/{name}` — download a published worker binary. Only names the
+/// release store would publish are servable (`ReleaseStore::find_file` is the
+/// allowlist), which rules out path traversal and arbitrary file reads.
 pub async fn release_binary(State(state): State<AppState>, Path(name): Path<String>) -> Response {
     let store = state.releases.clone();
     let lookup = name.clone();
@@ -38,8 +39,12 @@ pub async fn release_binary(State(state): State<AppState>, Path(name): Path<Stri
             return error_response(RelayError::new(500, "release_store", "release lookup failed"));
         }
     };
-    let bytes = match tokio::fs::read(&path).await {
-        Ok(bytes) => bytes,
+    // Stream from disk rather than reading the whole binary into memory: when
+    // many workers update at once, each download would otherwise hold a full
+    // copy. The open handle keeps serving the same file if an operator renames
+    // a new build over it mid-download.
+    let (file, len) = match open_with_len(&path).await {
+        Ok(opened) => opened,
         Err(err) => {
             return error_response(RelayError::new(
                 500,
@@ -48,7 +53,8 @@ pub async fn release_binary(State(state): State<AppState>, Path(name): Path<Stri
             ));
         }
     };
-    let mut response = Response::new(Body::from(bytes));
+    let mut response = Response::new(Body::from_stream(ReaderStream::new(file)));
+    response.headers_mut().insert(CONTENT_LENGTH, HeaderValue::from(len));
     response
         .headers_mut()
         .insert(CONTENT_TYPE, HeaderValue::from_static("application/octet-stream"));
@@ -57,4 +63,10 @@ pub async fn release_binary(State(state): State<AppState>, Path(name): Path<Stri
         response.headers_mut().insert(CONTENT_DISPOSITION, value);
     }
     response
+}
+
+async fn open_with_len(path: &std::path::Path) -> std::io::Result<(tokio::fs::File, u64)> {
+    let file = tokio::fs::File::open(path).await?;
+    let len = file.metadata().await?.len();
+    Ok((file, len))
 }

@@ -1,5 +1,4 @@
 use std::collections::HashMap;
-use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -9,6 +8,7 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use uuid::Uuid;
 
+use crate::persist::{self, IfUnreadable};
 use crate::protocol::{constant_time_eq, MAX_OWNERS, MAX_OWNER_NAME, MAX_PASSWORD, MIN_PASSWORD};
 
 /// PBKDF2 work factor for NEW and lazily-upgraded hashes. Doug, Dec 23:
@@ -16,10 +16,13 @@ use crate::protocol::{constant_time_eq, MAX_OWNERS, MAX_OWNER_NAME, MAX_PASSWORD
 /// per login under load; 100k keeps a real work factor (OWASP's long-time
 /// recommendation) at a sub-second login.
 const ROUNDS: u32 = 100_000;
-/// Legacy records (no `rounds` field) were hashed at this work factor and
-/// verify at it until their next successful login re-hashes them.
+/// Legacy records (no `rounds` field) were hashed at this work factor. Their
+/// first successful login adds an `upgraded_digest` at ROUNDS beside it.
 const LEGACY_ROUNDS: u32 = 600_000;
 const DIGEST_LEN: usize = 32;
+/// Dashboard sessions kept per owner (one per device). A sign-in past this
+/// ends the oldest one.
+const MAX_SESSIONS: usize = 8;
 /// How long an email-verification or password-reset token stays valid.
 pub const TOKEN_TTL_SECS: f64 = 24.0 * 60.0 * 60.0;
 /// How long a 6-digit verification CODE stays valid (agent-first flow).
@@ -47,7 +50,7 @@ pub struct Owner {
     pub email_verified: Option<bool>,
 }
 
-#[derive(Debug, Serialize, Deserialize)]
+#[derive(Debug, Default, Serialize, Deserialize)]
 struct Record {
     salt: String,
     digest: String,
@@ -56,12 +59,24 @@ struct Record {
     /// and lazily upgraded on the next successful login.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     rounds: Option<u32>,
+    /// A legacy record's password hashed again at ROUNDS with the same salt,
+    /// added on its first successful login. `digest` keeps the 600k hash, so
+    /// a hub built before the work-factor change (it reads only `salt` and
+    /// `digest`, at 600k) still signs the account in after a rollback. A
+    /// later release can move this into `digest` and `rounds` and drop it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    upgraded_digest: Option<String>,
     created_at: f64,
-    /// SHA-256 of the current dashboard session token (set on owner login,
-    /// cleared on logout / password reset / deletion). None = no active
-    /// session. Persisted, so sessions survive server restarts.
-    #[serde(default)]
+    /// The single-session field older hubs wrote. Read only: load() folds
+    /// it into `sessions`, and it is never written back.
+    #[serde(default, skip_serializing)]
     session_hash: Option<String>,
+    /// SHA-256 of each live dashboard session token, oldest first, so each
+    /// device keeps its own sign-in. Added on owner login (at most
+    /// MAX_SESSIONS, the oldest goes first), removed on logout, cleared on
+    /// password reset. Persisted, so sessions survive server restarts.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    sessions: Vec<String>,
     /// Account email, captured at signup. Optional — older records and
     /// admin-created accounts may not have one.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -99,21 +114,61 @@ struct Record {
 impl Record {
     fn valid(&self) -> bool {
         !self.salt.is_empty()
-            && self.digest.len() == DIGEST_LEN * 2
-            && self.digest.chars().all(|c| c.is_ascii_hexdigit())
+            && is_hex_digest(&self.digest)
+            && self.upgraded_digest.as_deref().is_none_or(is_hex_digest)
             && self.created_at.is_finite()
             && self.created_at > 0.0
     }
 
-    fn verify(&self, password: &str) -> bool {
-        let rounds = self.rounds.unwrap_or(LEGACY_ROUNDS);
-        hex::decode(&self.digest)
-            .is_ok_and(|stored| constant_time_eq(&hash_with_rounds(password, &self.salt, rounds), &stored))
+    fn credentials(&self) -> Credentials {
+        Credentials {
+            salt: self.salt.clone(),
+            digest: self.digest.clone(),
+            rounds: self.rounds,
+            upgraded_digest: self.upgraded_digest.clone(),
+        }
     }
 
     /// Copy the display fields out before the record is consumed by save().
     fn snapshot(&self) -> (f64, Option<String>) {
         (self.created_at, self.email.clone())
+    }
+}
+
+/// The parts of a record a password check needs. They are copied out so
+/// PBKDF2 can run with the registry lock released: a hash takes tens of
+/// milliseconds (far more for a legacy record), and every session check,
+/// worker registration and status call waits on that lock.
+#[derive(PartialEq)]
+struct Credentials {
+    salt: String,
+    digest: String,
+    rounds: Option<u32>,
+    upgraded_digest: Option<String>,
+}
+
+impl Credentials {
+    /// A new random salt and the password's hash at the current ROUNDS.
+    /// Slow: call it with the registry lock released.
+    fn new(password: &str) -> Self {
+        let salt = Uuid::new_v4().simple().to_string();
+        let digest = hex::encode(hash(password, &salt));
+        Self { salt, digest, rounds: Some(ROUNDS), upgraded_digest: None }
+    }
+
+    /// Slow: call it with the registry lock released.
+    fn verify(&self, password: &str) -> bool {
+        let (digest, rounds) = match &self.upgraded_digest {
+            Some(upgraded) => (upgraded, ROUNDS),
+            None => (&self.digest, self.rounds.unwrap_or(LEGACY_ROUNDS)),
+        };
+        hex::decode(digest)
+            .is_ok_and(|stored| constant_time_eq(&hash_with_rounds(password, &self.salt, rounds), &stored))
+    }
+
+    /// Whether a login should add an `upgraded_digest` (see Record).
+    fn needs_upgrade(&self) -> bool {
+        self.rounds != Some(ROUNDS) && self.upgraded_digest.is_none()
     }
 }
 
@@ -156,6 +211,10 @@ fn hash_with_rounds(password: &str, salt: &str, rounds: u32) -> [u8; DIGEST_LEN]
     let mut out = [0u8; DIGEST_LEN];
     pbkdf2_hmac::<Sha256>(password.as_bytes(), salt.as_bytes(), rounds, &mut out);
     out
+}
+
+fn is_hex_digest(text: &str) -> bool {
+    text.len() == DIGEST_LEN * 2 && text.chars().all(|c| c.is_ascii_hexdigit())
 }
 
 fn sha256_hex(text: &str) -> String {
@@ -206,6 +265,20 @@ fn valid_email(raw: &str) -> Option<String> {
     Some(email)
 }
 
+fn checked_email(raw: &str) -> Result<String, RegistryError> {
+    valid_email(raw).ok_or_else(|| RegistryError::Invalid("that email address does not look right".into()))
+}
+
+/// Sign-in finds an account by email, so no two accounts may share one.
+fn email_free(inner: &Inner, email: &str, name: &str) -> Result<(), RegistryError> {
+    let taken = inner.records.iter()
+        .any(|(other, record)| other != name && record.email.as_deref() == Some(email));
+    if taken {
+        return Err(RegistryError::Conflict("an account with that email already exists".into()));
+    }
+    Ok(())
+}
+
 /// Generate a random 6-digit verification code. Uses a fresh UUID as the
 /// entropy source (uuid v4 is 122 random bits) — 48 bits of it are plenty
 /// for a short-lived code that is attempt-limited.
@@ -218,6 +291,25 @@ fn generate_code() -> String {
 #[derive(Default)]
 struct Inner {
     records: HashMap<String, Record>,
+}
+
+/// The owner file's records, with legacy fields upgraded. Any malformed
+/// entry rejects the whole file.
+fn parse_records(raw: &[u8]) -> Result<HashMap<String, Record>, String> {
+    let data: HashMap<String, Record> = serde_json::from_slice(raw).map_err(|e| e.to_string())?;
+    let mut records = HashMap::with_capacity(data.len());
+    for (name, mut record) in data {
+        if let Some(hash) = record.session_hash.take() {
+            record.sessions.push(hash);
+        }
+        match valid_name(&name) {
+            Some(normalized) if record.valid() => {
+                records.insert(normalized, record);
+            }
+            _ => return Err("it has a malformed entry".to_string()),
+        }
+    }
+    Ok(records)
 }
 
 pub struct Registry {
@@ -236,45 +328,19 @@ impl Registry {
         self.inner.lock().unwrap_or_else(|e| e.into_inner())
     }
 
+    /// A corrupt file falls back to its backup; if that is unreadable too
+    /// the registry refuses to open (see `crate::persist::load`).
     fn load(&self) -> Result<(), RegistryError> {
-        if !self.path.exists() {
-            return Ok(());
-        }
-        let text = fs::read_to_string(&self.path)
-            .map_err(|e| RegistryError::Io(format!("cannot read {}: {e}", self.path.display())))?;
-        let data: HashMap<String, Record> = serde_json::from_str(&text).map_err(|_| {
-            RegistryError::Io(format!("the owner registry at {} is corrupt", self.path.display()))
-        })?;
-        let mut inner = self.lock();
-        for (name, record) in data {
-            let normalized = valid_name(&name);
-            if normalized.is_none() || !record.valid() {
-                return Err(RegistryError::Io(format!(
-                    "the owner registry at {} has a malformed entry", self.path.display())));
-            }
-            inner.records.insert(normalized.unwrap(), record);
-        }
+        let records = persist::load(&self.path, IfUnreadable::Fail, parse_records)
+            .map_err(|e| RegistryError::Io(format!("cannot open the owner registry: {e}")))?;
+        self.lock().records = records.unwrap_or_default();
         Ok(())
     }
 
     fn save(&self, inner: &Inner) -> Result<(), RegistryError> {
-        if let Some(parent) = self.path.parent() {
-            fs::create_dir_all(parent)
-                .map_err(|e| RegistryError::Io(format!("cannot create {}: {e}", parent.display())))?;
-        }
         let text = serde_json::to_string_pretty(&inner.records).map_err(|e| RegistryError::Io(e.to_string()))?;
-        let temporary = self.path.with_extension("tmp");
-        fs::write(&temporary, text.as_bytes())
-            .map_err(|e| RegistryError::Io(format!("cannot write {}: {e}", temporary.display())))?;
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            fs::set_permissions(&temporary, fs::Permissions::from_mode(0o600))
-                .map_err(|e| RegistryError::Io(format!("cannot secure {}: {e}", temporary.display())))?;
-        }
-        fs::rename(&temporary, &self.path)
-            .map_err(|e| RegistryError::Io(format!("cannot replace {}: {e}", self.path.display())))?;
-        Ok(())
+        persist::write_bytes(&self.path, text.as_bytes())
+            .map_err(|e| RegistryError::Io(format!("cannot replace {}: {e}", self.path.display())))
     }
 
     pub fn list(&self) -> Vec<Owner> {
@@ -312,33 +378,42 @@ impl Registry {
     }
 
     pub fn create(&self, raw_name: &str, password: &str) -> Result<Owner, RegistryError> {
+        self.create_with_email(raw_name, password, None)
+    }
+
+    /// Admin-created account. Sign-in is by email, so an owner made without
+    /// one cannot sign in to the dashboard until an admin adds one (see
+    /// `reset_password_with_email`). The admin vouches for the address, so it
+    /// is not sent a verification code.
+    pub fn create_with_email(&self, raw_name: &str, password: &str, raw_email: Option<&str>)
+        -> Result<Owner, RegistryError> {
         let name = valid_name(raw_name).ok_or_else(|| RegistryError::Invalid(format!(
             "owner names use 1-{MAX_OWNER_NAME} characters, starting alphanumeric, then lowercase letters, digits, dot, dash or underscore")))?;
         let password = valid_password(password).ok_or_else(|| RegistryError::Invalid(format!(
             "passwords must be {MIN_PASSWORD}-{MAX_PASSWORD} printable ASCII characters")))?;
-        self.create_internal(name, password, None)
+        let email = raw_email.map(checked_email).transpose()?;
+        self.create_internal(name, password, email)
     }
 
     /// Shared creation path for admin-created and self-signup accounts.
     /// Self-signups count against MAX_OWNERS; founding accounts (doug,
     /// aaron) are exempt so a full registry never locks out the owners.
     fn create_internal(&self, name: String, password: &str, email: Option<String>) -> Result<Owner, RegistryError> {
+        let Credentials { salt, digest, rounds, upgraded_digest } = Credentials::new(password);
         let mut inner = self.lock();
         if inner.records.contains_key(&name) {
             return Err(RegistryError::Conflict("that owner name is already registered".into()));
+        }
+        if let Some(email) = &email {
+            email_free(&inner, email, &name)?;
         }
         let is_founding = ADMIN_NAMES.contains(&name.as_str());
         if inner.records.len() >= MAX_OWNERS && !is_founding {
             return Err(RegistryError::Invalid(format!("at most {MAX_OWNERS} owners are registered")));
         }
-        let salt = Uuid::new_v4().simple().to_string();
-        let digest = hex::encode(hash(password, &salt));
         let created_at = now();
         inner.records.insert(name.clone(), Record {
-            salt, digest, rounds: Some(ROUNDS), created_at, session_hash: None, email: email.clone(),
-            email_verified: None, verify_token_hash: None, verify_token_expire: None,
-            reset_token_hash: None, reset_token_expire: None,
-            verify_code_hash: None, verify_code_expire: None, verify_code_attempts: None,
+            salt, digest, rounds, upgraded_digest, created_at, email: email.clone(), ..Record::default()
         });
         self.save(&inner)?;
         Ok(Owner { name, created_at, email, email_verified: None })
@@ -359,6 +434,7 @@ impl Registry {
         // Derive an owner name from the email local part; collisions get -2, -3...
         let base = email.split('@').next().unwrap_or("user");
         let mut name = valid_name(base).unwrap_or_else(|| "user".to_string());
+        let Credentials { salt, digest, rounds, upgraded_digest } = Credentials::new(password);
         let mut inner = self.lock();
         if inner.records.values().any(|r| r.email.as_deref() == Some(email.as_str())) {
             return Err(RegistryError::Conflict("an account with that email already exists".into()));
@@ -373,19 +449,17 @@ impl Registry {
             }
         }
         name = candidate;
-        let salt = Uuid::new_v4().simple().to_string();
-        let digest = hex::encode(hash(password, &salt));
         let created_at = now();
         let token = Uuid::new_v4().simple().to_string();
         let verify_token_hash = sha256_hex(&token);
         let code = generate_code();
         inner.records.insert(name.clone(), Record {
-            salt, digest, rounds: Some(ROUNDS), created_at, session_hash: None, email: Some(email.clone()),
+            salt, digest, rounds, upgraded_digest, created_at, email: Some(email.clone()),
             email_verified: Some(false), verify_token_hash: Some(verify_token_hash),
             verify_token_expire: Some(now() + TOKEN_TTL_SECS),
-            reset_token_hash: None, reset_token_expire: None,
             verify_code_hash: Some(sha256_hex(&code)), verify_code_expire: Some(now() + CODE_TTL_SECS),
             verify_code_attempts: Some(0),
+            ..Record::default()
         });
         self.save(&inner)?;
         Ok((Owner { name, created_at, email: Some(email), email_verified: Some(false) }, token, code))
@@ -513,6 +587,7 @@ impl Registry {
         let password = valid_password(new_password).ok_or_else(|| RegistryError::Invalid(format!(
             "passwords must be {MIN_PASSWORD}-{MAX_PASSWORD} printable ASCII characters")))?;
         let token_hash = sha256_hex(token);
+        let Credentials { salt, digest, rounds, upgraded_digest } = Credentials::new(password);
         let mut inner = self.lock();
         let found = inner.records.iter_mut()
             .find(|(_, record)| record.reset_token_hash.as_deref() == Some(token_hash.as_str())
@@ -521,13 +596,13 @@ impl Registry {
             Some((name, record)) => (name.clone(), record),
             None => return Err(RegistryError::Invalid("that reset link is not valid or has expired".into())),
         };
-        let salt = Uuid::new_v4().simple().to_string();
-        record.salt = salt.clone();
-        record.digest = hex::encode(hash(password, &salt));
-        record.rounds = Some(ROUNDS);
+        record.salt = salt;
+        record.digest = digest;
+        record.rounds = rounds;
+        record.upgraded_digest = upgraded_digest;
         record.reset_token_hash = None;
         record.reset_token_expire = None;
-        record.session_hash = None;
+        record.sessions.clear();
         let created_at = record.created_at;
         let email = record.email.clone();
         let email_verified = record.email_verified;
@@ -544,22 +619,34 @@ impl Registry {
     }
 
     pub fn reset_password(&self, name: &str, password: &str) -> Result<(), RegistryError> {
+        self.reset_password_with_email(name, password, None)
+    }
+
+    /// Admin password reset. With `raw_email`, the owner's sign-in email is
+    /// set too (the admin vouches for it, as in `create_with_email`), which
+    /// is how an owner created without an email gets a way to sign in.
+    /// Nothing changes unless every check passes.
+    pub fn reset_password_with_email(&self, name: &str, password: &str, raw_email: Option<&str>)
+        -> Result<(), RegistryError> {
         let password = valid_password(password).ok_or_else(|| RegistryError::Invalid(format!(
             "passwords must be {MIN_PASSWORD}-{MAX_PASSWORD} printable ASCII characters")))?;
+        let new_email = raw_email.map(checked_email).transpose()?;
+        let Credentials { salt, digest, rounds, upgraded_digest } = Credentials::new(password);
         let mut inner = self.lock();
-        if !inner.records.contains_key(name) {
+        let Some(record) = inner.records.get(name) else {
             return Err(RegistryError::Invalid("no such owner".into()));
-        }
-        let salt = Uuid::new_v4().simple().to_string();
-        let digest = hex::encode(hash(password, &salt));
-        let created_at = inner.records[name].created_at;
-        let email = inner.records[name].email.clone();
-        let email_verified = inner.records[name].email_verified;
+        };
+        let created_at = record.created_at;
+        let (email, email_verified) = match new_email {
+            Some(email) if record.email.as_deref() != Some(email.as_str()) => {
+                email_free(&inner, &email, name)?;
+                (Some(email), None)
+            }
+            _ => (record.email.clone(), record.email_verified),
+        };
+        // A fresh record: every pending token and every session ends.
         inner.records.insert(name.to_string(), Record {
-            salt, digest, rounds: Some(ROUNDS), created_at, session_hash: None, email, email_verified,
-            verify_token_hash: None, verify_token_expire: None,
-            reset_token_hash: None, reset_token_expire: None,
-            verify_code_hash: None, verify_code_expire: None, verify_code_attempts: None,
+            salt, digest, rounds, upgraded_digest, created_at, email, email_verified, ..Record::default()
         });
         self.save(&inner)
     }
@@ -567,22 +654,35 @@ impl Registry {
     /// Owner dashboard login: email + password (the login identity is the
     /// email; the name is derived and stored). Unverified accounts cannot
     /// log in (Doug: verify-email flow). The token is returned once (only
-    /// its SHA-256 hash is stored); a new login replaces any previous
-    /// session for this owner. None = bad email or password.
+    /// its SHA-256 hash is stored). Each login adds a session, so signing in
+    /// on a second device leaves the first signed in. None = bad email or
+    /// password.
     pub fn login(&self, raw_email: &str, password: &str) -> Option<(Owner, String)> {
         let email = valid_email(raw_email)?;
-        let mut inner = self.lock();
-        let (name, record) = inner.records.iter_mut()
-            .find(|(_, record)| record.email.as_deref() == Some(email.as_str()))?;
-        if !record.verify(password) {
+        let (name, credentials) = {
+            let inner = self.lock();
+            let (name, record) = inner.records.iter()
+                .find(|(_, record)| record.email.as_deref() == Some(email.as_str()))?;
+            (name.clone(), record.credentials())
+        };
+        // The hashes run with the lock released (see Credentials).
+        if !credentials.verify(password) {
             return None;
         }
-        // Lazy work-factor upgrade: legacy records (hashed at 600k) are
-        // re-hashed at the current ROUNDS on this successful login, so the
-        // slow verify happens at most once per account.
-        if record.rounds != Some(ROUNDS) {
-            record.digest = hex::encode(hash(password, &record.salt));
-            record.rounds = Some(ROUNDS);
+        // Lazy work-factor upgrade: legacy records (hashed at 600k) get a
+        // second digest at the current ROUNDS on this successful login, so
+        // the slow verify happens at most once per account.
+        let upgrade = credentials.needs_upgrade()
+            .then(|| hex::encode(hash(password, &credentials.salt)));
+        let mut inner = self.lock();
+        // The password was checked against `credentials`. If the record was
+        // reset, deleted or given another email meanwhile, that check no
+        // longer stands.
+        let record = inner.records.get_mut(&name)
+            .filter(|record| record.credentials() == credentials
+                && record.email.as_deref() == Some(email.as_str()))?;
+        if upgrade.is_some() {
+            record.upgraded_digest = upgrade;
         }
         // Only explicitly-unverified accounts (Some(false), i.e. created
         // through self-signup) are blocked. Legacy accounts (None) predate
@@ -592,22 +692,30 @@ impl Registry {
             return None;
         }
         let token = format!("{}{}", Uuid::new_v4().simple(), Uuid::new_v4().simple());
-        record.session_hash = Some(sha256_hex(&token));
+        record.sessions.push(sha256_hex(&token));
+        if record.sessions.len() > MAX_SESSIONS {
+            let extra = record.sessions.len() - MAX_SESSIONS;
+            record.sessions.drain(..extra);
+        }
         let created_at = record.created_at;
         let email = record.email.clone();
         let email_verified = record.email_verified;
-        let name = name.clone();
         self.save(&inner).ok()?;
         Some((Owner { name, created_at, email, email_verified }, token))
     }
 
-    /// Clear the owner's active dashboard session (logout).
-    pub fn clear_session(&self, name: &str) {
+    /// End one dashboard session (logout on one device). The owner's other
+    /// devices stay signed in. An unknown token does nothing.
+    pub fn end_session(&self, token: &str) {
+        let hash = sha256_hex(token);
         let mut inner = self.lock();
-        if let Some(record) = inner.records.get_mut(name) {
-            if record.session_hash.take().is_some() {
-                let _ = self.save(&inner);
-            }
+        let ended = inner.records.values_mut().any(|record| {
+            let before = record.sessions.len();
+            record.sessions.retain(|session| *session != hash);
+            record.sessions.len() != before
+        });
+        if ended {
+            let _ = self.save(&inner);
         }
     }
 
@@ -634,7 +742,7 @@ impl Registry {
         let hash = sha256_hex(token);
         let inner = self.lock();
         inner.records.iter()
-            .find(|(_, record)| record.session_hash.as_deref() == Some(hash.as_str()))
+            .find(|(_, record)| record.sessions.contains(&hash))
             .map(|(name, record)| Owner {
                 name: name.clone(), created_at: record.created_at, email: record.email.clone(),
                 email_verified: record.email_verified,

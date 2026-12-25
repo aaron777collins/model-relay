@@ -94,8 +94,68 @@ fn usage_records_totals_forget_and_persist() {
     assert!(!snapshot.contains_key("key-a"));
     assert_eq!(snapshot.len(), 1);
 
+    // Records stay in memory until the saver flushes them.
+    assert!(!path.exists(), "record wrote the usage file inline");
+    store.flush().unwrap();
+    assert_eq!(store.disk_writes(), 1);
     let reopened = UsageStore::open(&path).unwrap();
     let snapshot = reopened.snapshot();
     assert_eq!(snapshot["key-b"].completion_tokens, 7);
+    let _ = std::fs::remove_file(&path);
+}
+
+// An empty usage file, as a power cut can leave, used to stop relayd from
+// starting. Usage is statistics: it starts empty and the file is kept aside.
+#[test]
+fn a_corrupt_usage_file_starts_empty() {
+    let path = temp_path("usage-corrupt", "json");
+    let _ = std::fs::remove_file(relay::persist::backup_path(&path));
+    std::fs::write(&path, b"").unwrap();
+    let usage = UsageStore::open(&path).expect("a corrupt usage file must not block startup");
+    assert!(usage.snapshot().is_empty());
+    assert!(!path.exists(), "the bad file must be moved aside");
+}
+
+// Keys are authoritative: a corrupt file falls back to the copy kept by the
+// previous write, and fails only when that is unreadable too.
+#[test]
+fn a_corrupt_key_file_opens_from_its_backup() {
+    let path = temp_path("keys-backup", "json");
+    let backup = relay::persist::backup_path(&path);
+    let _ = std::fs::remove_file(&backup);
+    let registry = KeyRegistry::open(&path).unwrap();
+    let (_, first) = registry.create("alice", Some("first")).unwrap();
+    let (_, second) = registry.create("alice", Some("second")).unwrap();
+    drop(registry);
+    std::fs::write(&path, b"{\"ab").unwrap();
+    let reopened = KeyRegistry::open(&path).expect("the backup must be used");
+    assert!(reopened.resolve(&first).is_some(), "the backup holds the first key");
+    assert!(reopened.resolve(&second).is_none(), "the second key came after the backup");
+    drop(reopened);
+
+    std::fs::write(&path, b"{").unwrap();
+    std::fs::write(&backup, b"{").unwrap();
+    assert!(KeyRegistry::open(&path).is_err(), "with no good copy the registry must refuse to open");
+    let _ = std::fs::remove_file(&path);
+    let _ = std::fs::remove_file(&backup);
+}
+
+// A lookup saves `last_used_at` at most once a minute, and nothing wrote the
+// rest, so a restart lost the last minute of "last used" times. The saver and
+// relayd's shutdown now flush them.
+#[test]
+fn a_flush_saves_last_used_times_a_lookup_held_back() {
+    use relay::persist::Flush;
+    let path = temp_path("keys-last-used", "json");
+    let registry = KeyRegistry::open(&path).unwrap();
+    let (key, secret) = registry.create("alice", Some("laptop")).unwrap();
+    // Just saved by `create`, so this lookup does not write the file.
+    registry.resolve(&secret).unwrap();
+    let on_disk = || KeyRegistry::open(&path).unwrap().list()[0].last_used_at;
+    assert_eq!(on_disk(), None);
+
+    registry.flush().unwrap();
+    let saved = on_disk().expect("the flush must save the lookup time");
+    assert_eq!(Some(saved), registry.list().iter().find(|k| k.key_id == key.key_id).unwrap().last_used_at);
     let _ = std::fs::remove_file(&path);
 }

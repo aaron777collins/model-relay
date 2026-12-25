@@ -66,6 +66,12 @@
     button.setAttribute('aria-pressed', String(reveal));
     button.setAttribute('aria-label', reveal ? 'Hide password' : 'Show password');
   });
+  // The text of a failed hub answer: {"error": {"message": ...}}, or a bare
+  // string in "error" from an older hub. Falls back when there is neither.
+  function errorMessage(body, fallback) {
+    const error = body?.error;
+    return (typeof error === 'string' ? error : error?.message) || fallback;
+  }
   if (!token) {
     feedback.textContent = 'This reset link is missing its token. Request a new one from the sign-in page.';
     feedback.className = 'feedback err';
@@ -89,7 +95,7 @@
         body: JSON.stringify({ token, password }),
       });
       const body = await response.json().catch(() => null);
-      if (!response.ok) throw new Error(body?.error?.message || 'Reset failed.');
+      if (!response.ok) throw new Error(errorMessage(body, 'Reset failed.'));
       feedback.textContent = body.message || 'Password updated.';
       feedback.className = 'feedback ok';
       form.querySelectorAll('input, button').forEach(el => { el.disabled = true; });

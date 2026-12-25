@@ -1,0 +1,67 @@
+# Builds, tests and lints every push and pull request.
+#
+# A plain cargo build works on both runners: the zig cross-compile settings
+# live in a separate cross-build script, not in .cargo/config.toml.
+name: CI
+
+on:
+  push:
+  pull_request:
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+  # rustc warnings fail the build. Clippy is reported but does not block yet.
+  RUSTFLAGS: -D warnings
+
+jobs:
+  test:
+    name: Build and test (${{ matrix.os }})
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-latest]
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy
+      - uses: Swatinem/rust-cache@v2
+      # The dashboard tests run static/*.js under node and skip without it.
+      - uses: actions/setup-node@v4
+        with:
+          node-version: lts/*
+      - name: Check dashboard script syntax
+        run: node --check static/relay.js
+      - name: Build
+        run: cargo build --all-targets --locked
+      - name: Test
+        run: cargo test --no-fail-fast --locked
+      - name: Clippy (not blocking yet)
+        continue-on-error: true
+        env:
+          RUSTFLAGS: ""
+        run: cargo clippy --all-targets --locked
+
+  stress:
+    # The scheduling tests used to flake only under heavy parallelism (T3).
+    # Run the library tests that way several times so a new race shows up.
+    name: Library tests under load
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - name: Library tests, 5 runs, 64 threads
+        run: |
+          for run in 1 2 3 4 5; do
+            echo "run $run"
+            cargo test --lib --locked -- --test-threads=64
+          done

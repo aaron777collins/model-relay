@@ -35,12 +35,13 @@
 //! RAW measured speeds — normalization is an accounting concept only.
 
 use std::collections::HashMap;
-use std::fs;
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::sync::Mutex;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use serde::{Deserialize, Serialize};
+
+use crate::persist::{self, Flush, IfUnreadable, JsonFile};
 
 /// Minimum accepted speed: jobs slower than this are credited at this floor.
 pub const MIN_CREDIT_TPS: f64 = 10.0;
@@ -214,7 +215,7 @@ struct DayBucket {
     eff_seconds: f64,
 }
 
-#[derive(Debug, Default, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
 struct LedgerData {
     owners: HashMap<String, OwnerCredits>,
     /// Daily network-wide buckets, keyed "YYYY-MM-DD", kept newest-last.
@@ -225,7 +226,8 @@ struct LedgerData {
     #[serde(default)]
     owner_days: HashMap<String, HashMap<String, OwnerDayBucket>>,
     /// Per-owner daily consumption buckets: owner -> day -> completion tokens
-    /// consumed (demand side of the dual-bound allowance).
+    /// consumed (demand side of the dual-bound allowance). Trimmed to
+    /// KEEP_DAYS calendar days by `trim_consumption`.
     #[serde(default)]
     consumption_days: HashMap<String, HashMap<String, OwnerDayBucket>>,
     /// Same as consumption_days but ONLY for requests served by the owner's
@@ -261,15 +263,16 @@ struct LedgerData {
 #[derive(Default)]
 struct Inner {
     data: LedgerData,
-    dirty: bool,
     /// Per-owner surplus tokens drawn today (rate-limit + daily-cap window).
     surplus_today: HashMap<String, f64>,
     /// UTC day the surplus_today counters belong to (resets on day change).
     surplus_day: String,
 }
 
+/// Mutations stay in memory; the shared saver (`crate::persist`) writes
+/// the file every few seconds.
 pub struct LedgerStore {
-    path: PathBuf,
+    file: JsonFile,
     reserve_ratio: f64,
     freshness_secs: f64,
     demand_pct: f64,
@@ -286,64 +289,111 @@ pub struct LedgerStore {
     inner: Mutex<Inner>,
 }
 
+/// The tunable settings of a ledger. `from_env` reads them from the
+/// RELAY_* variables relayd is configured with; tests build one directly so
+/// they never change the process environment.
+#[derive(Debug, Clone, PartialEq)]
+pub struct LedgerConfig {
+    /// RELAY_RESERVE_RATIO, in [0, 1).
+    pub reserve_ratio: f64,
+    /// RELAY_SURPLUS_FRESHNESS_SECS, above 0.
+    pub freshness_secs: f64,
+    /// RELAY_SURPLUS_DEMAND_PCT, 0 or more.
+    pub demand_pct: f64,
+    /// RELAY_SURPLUS_SUPPLY_PCT, 0 or more.
+    pub supply_pct: f64,
+    /// RELAY_SURPLUS_UTIL_THRESHOLD, in [0, 1].
+    pub util_threshold: f64,
+    /// RELAY_MAX_SURPLUS_TPS, above 0.
+    pub max_surplus_tps: f64,
+    /// RELAY_MAX_SURPLUS_DAILY, above 0.
+    pub max_surplus_daily: f64,
+    /// RELAY_RESERVE_TRIAL_SLICE, in [0, 1).
+    pub trial_slice: f64,
+    /// RELAY_SURPLUS_TRIAL_CREDITS, 0 or more.
+    pub trial_credits: f64,
+    /// RELAY_BASELINE_MODEL: the model credits are normalized to (Dec 20
+    /// 2026). Model ids change, so this is configurable; an empty value
+    /// falls back to the default rather than disabling normalization.
+    pub baseline_model: String,
+}
+
+impl Default for LedgerConfig {
+    fn default() -> Self {
+        Self {
+            reserve_ratio: DEFAULT_RESERVE_RATIO,
+            freshness_secs: SURPLUS_FRESHNESS_SECS_DEFAULT,
+            demand_pct: SURPLUS_DEMAND_PCT_DEFAULT,
+            supply_pct: SURPLUS_SUPPLY_PCT_DEFAULT,
+            util_threshold: SURPLUS_UTIL_THRESHOLD_DEFAULT,
+            max_surplus_tps: MAX_SURPLUS_TPS_DEFAULT,
+            max_surplus_daily: MAX_SURPLUS_DAILY_DEFAULT,
+            trial_slice: RESERVE_TRIAL_SLICE_DEFAULT,
+            trial_credits: SURPLUS_TRIAL_CREDITS_DEFAULT,
+            baseline_model: DEFAULT_BASELINE_MODEL.to_string(),
+        }
+    }
+}
+
+impl LedgerConfig {
+    /// Read every setting from the process environment.
+    pub fn from_env() -> Self {
+        Self::from_vars(|name| std::env::var(name).ok())
+    }
+
+    /// Read every setting through `get`. A missing, unparseable or out of
+    /// range value keeps its default.
+    pub fn from_vars(get: impl Fn(&str) -> Option<String>) -> Self {
+        let num = |name: &str, valid: fn(f64) -> bool, default: f64| {
+            get(name)
+                .and_then(|v| v.trim().parse::<f64>().ok())
+                .filter(|v| valid(*v))
+                .unwrap_or(default)
+        };
+        let d = Self::default();
+        Self {
+            reserve_ratio: num("RELAY_RESERVE_RATIO", |v| (0.0..1.0).contains(&v), d.reserve_ratio),
+            freshness_secs: num("RELAY_SURPLUS_FRESHNESS_SECS", |v| v > 0.0, d.freshness_secs),
+            demand_pct: num("RELAY_SURPLUS_DEMAND_PCT", |v| v >= 0.0, d.demand_pct),
+            supply_pct: num("RELAY_SURPLUS_SUPPLY_PCT", |v| v >= 0.0, d.supply_pct),
+            util_threshold: num("RELAY_SURPLUS_UTIL_THRESHOLD", |v| (0.0..=1.0).contains(&v),
+                                d.util_threshold),
+            max_surplus_tps: num("RELAY_MAX_SURPLUS_TPS", |v| v > 0.0, d.max_surplus_tps),
+            max_surplus_daily: num("RELAY_MAX_SURPLUS_DAILY", |v| v > 0.0, d.max_surplus_daily),
+            trial_slice: num("RELAY_RESERVE_TRIAL_SLICE", |v| (0.0..1.0).contains(&v), d.trial_slice),
+            trial_credits: num("RELAY_SURPLUS_TRIAL_CREDITS", |v| v >= 0.0, d.trial_credits),
+            baseline_model: get("RELAY_BASELINE_MODEL")
+                .map(|v| v.trim().to_string())
+                .filter(|v| !v.is_empty())
+                .unwrap_or(d.baseline_model),
+        }
+    }
+}
+
 impl LedgerStore {
+    /// Open with the settings in the process environment (see
+    /// `LedgerConfig::from_env`).
     pub fn open(path: impl AsRef<Path>) -> Result<Self, std::io::Error> {
+        Self::open_with(path, LedgerConfig::from_env())
+    }
+
+    /// Open with explicit settings; reads no environment variables.
+    pub fn open_with(path: impl AsRef<Path>, config: LedgerConfig) -> Result<Self, std::io::Error> {
         let path = path.as_ref().to_path_buf();
-        let reserve_ratio = std::env::var("RELAY_RESERVE_RATIO")
-            .ok()
-            .and_then(|v| v.trim().parse::<f64>().ok())
-            .filter(|v| (0.0..1.0).contains(v))
-            .unwrap_or(DEFAULT_RESERVE_RATIO);
-        let freshness_secs = std::env::var("RELAY_SURPLUS_FRESHNESS_SECS")
-            .ok()
-            .and_then(|v| v.trim().parse::<f64>().ok())
-            .filter(|v| *v > 0.0)
-            .unwrap_or(SURPLUS_FRESHNESS_SECS_DEFAULT);
-        let demand_pct = std::env::var("RELAY_SURPLUS_DEMAND_PCT")
-            .ok()
-            .and_then(|v| v.trim().parse::<f64>().ok())
-            .filter(|v| *v >= 0.0)
-            .unwrap_or(SURPLUS_DEMAND_PCT_DEFAULT);
-        let supply_pct = std::env::var("RELAY_SURPLUS_SUPPLY_PCT")
-            .ok()
-            .and_then(|v| v.trim().parse::<f64>().ok())
-            .filter(|v| *v >= 0.0)
-            .unwrap_or(SURPLUS_SUPPLY_PCT_DEFAULT);
-        let util_threshold = std::env::var("RELAY_SURPLUS_UTIL_THRESHOLD")
-            .ok()
-            .and_then(|v| v.trim().parse::<f64>().ok())
-            .filter(|v| (0.0..=1.0).contains(v))
-            .unwrap_or(SURPLUS_UTIL_THRESHOLD_DEFAULT);
-        let max_surplus_tps = std::env::var("RELAY_MAX_SURPLUS_TPS")
-            .ok()
-            .and_then(|v| v.trim().parse::<f64>().ok())
-            .filter(|v| *v > 0.0)
-            .unwrap_or(MAX_SURPLUS_TPS_DEFAULT);
-        let max_surplus_daily = std::env::var("RELAY_MAX_SURPLUS_DAILY")
-            .ok()
-            .and_then(|v| v.trim().parse::<f64>().ok())
-            .filter(|v| *v > 0.0)
-            .unwrap_or(MAX_SURPLUS_DAILY_DEFAULT);
-        let trial_slice = std::env::var("RELAY_RESERVE_TRIAL_SLICE")
-            .ok()
-            .and_then(|v| v.trim().parse::<f64>().ok())
-            .filter(|v| (0.0..1.0).contains(v))
-            .unwrap_or(RESERVE_TRIAL_SLICE_DEFAULT);
-        let trial_credits = std::env::var("RELAY_SURPLUS_TRIAL_CREDITS")
-            .ok()
-            .and_then(|v| v.trim().parse::<f64>().ok())
-            .filter(|v| *v >= 0.0)
-            .unwrap_or(SURPLUS_TRIAL_CREDITS_DEFAULT);
-        // Baseline model for credit normalization (Dec 20 2026). Model ids
-        // change, so this is configurable; empty/whitespace falls back to
-        // the default rather than disabling normalization.
-        let baseline_model = std::env::var("RELAY_BASELINE_MODEL")
-            .ok()
-            .map(|v| v.trim().to_string())
-            .filter(|v| !v.is_empty())
-            .unwrap_or_else(|| DEFAULT_BASELINE_MODEL.to_string());
+        let LedgerConfig {
+            reserve_ratio,
+            freshness_secs,
+            demand_pct,
+            supply_pct,
+            util_threshold,
+            max_surplus_tps,
+            max_surplus_daily,
+            trial_slice,
+            trial_credits,
+            baseline_model,
+        } = config;
         let store = Self {
-            path: path.clone(),
+            file: JsonFile::new(&path),
             reserve_ratio,
             freshness_secs,
             demand_pct,
@@ -356,10 +406,9 @@ impl LedgerStore {
             baseline_model,
             inner: Mutex::new(Inner::default()),
         };
-        if path.exists() {
-            let text = fs::read_to_string(&path)?;
-            let data: LedgerData = serde_json::from_str(&text)?;
-            *store.lock() = Inner { data, dirty: false, ..Inner::default() };
+        if let Some(mut data) = persist::load_json(&path, IfUnreadable::Fail)? {
+            Self::trim_consumption(&mut data);
+            *store.lock() = Inner { data, ..Inner::default() };
         }
         Ok(store)
     }
@@ -368,20 +417,14 @@ impl LedgerStore {
         self.inner.lock().unwrap_or_else(|e| e.into_inner())
     }
 
-    fn save(&self, inner: &Inner) -> Result<(), std::io::Error> {
-        if let Some(parent) = self.path.parent() {
-            fs::create_dir_all(parent)?;
-        }
-        let text = serde_json::to_string_pretty(&inner.data)?;
-        let temporary = self.path.with_extension("tmp");
-        fs::write(&temporary, text.as_bytes())?;
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            fs::set_permissions(&temporary, fs::Permissions::from_mode(0o600))?;
-        }
-        fs::rename(&temporary, &self.path)?;
-        Ok(())
+    /// Write pending changes to disk (blocking). See `crate::persist`.
+    pub fn flush(&self) -> Result<(), std::io::Error> {
+        self.file.flush(|| self.lock().data.clone())
+    }
+
+    /// Completed file writes since open.
+    pub fn disk_writes(&self) -> u64 {
+        self.file.writes()
     }
 
     /// Current bar: token-weighted mean of daily EFFECTIVE network speeds
@@ -526,8 +569,7 @@ impl LedgerStore {
             }
         }
 
-        inner.dirty = true;
-        let _ = self.save(&inner);
+        self.file.mark_dirty();
         credits
     }
 
@@ -584,8 +626,7 @@ impl LedgerStore {
                 }
             }
         }
-        inner.dirty = true;
-        let _ = self.save(&inner);
+        self.file.mark_dirty();
     }
 
     /// Windowed (tokens, seconds, jobs) sums for one model over the trailing
@@ -713,7 +754,8 @@ impl LedgerStore {
 
     /// Total credits across all owners (dashboard sanity check).
     pub fn total_credits(&self) -> f64 {
-        self.lock().data.owners.values().map(|o| o.credits).sum()
+        // An empty f64 sum is -0.0; + 0.0 makes it a plain 0 (UI-09).
+        self.lock().data.owners.values().map(|o| o.credits).sum::<f64>() + 0.0
     }
 
     /// Freshness window for surplus rights (seconds since last contribution).
@@ -788,14 +830,15 @@ impl LedgerStore {
             return;
         }
         let mut inner = self.lock();
-        let bucket = inner.data.consumption_days
-            .entry(entry_key_of(owner))
-            .or_default()
-            .entry(day_key(now()))
-            .or_default();
+        let today = day_key(now());
+        let days = inner.data.consumption_days.entry(entry_key_of(owner)).or_default();
+        let new_day = !days.contains_key(&today);
+        let bucket = days.entry(today).or_default();
         bucket.tokens = bucket.tokens.saturating_add(tokens);
-        inner.dirty = true;
-        let _ = self.save(&inner);
+        if new_day {
+            Self::trim_consumption(&mut inner.data);
+        }
+        self.file.mark_dirty();
     }
 
     /// Completion tokens the owner consumed on OTHER people's workers over
@@ -822,14 +865,15 @@ impl LedgerStore {
             return;
         }
         let mut inner = self.lock();
-        let bucket = inner.data.own_consumption_days
-            .entry(entry_key_of(owner))
-            .or_default()
-            .entry(day_key(now()))
-            .or_default();
+        let today = day_key(now());
+        let days = inner.data.own_consumption_days.entry(entry_key_of(owner)).or_default();
+        let new_day = !days.contains_key(&today);
+        let bucket = days.entry(today).or_default();
         bucket.tokens = bucket.tokens.saturating_add(tokens);
-        inner.dirty = true;
-        let _ = self.save(&inner);
+        if new_day {
+            Self::trim_consumption(&mut inner.data);
+        }
+        self.file.mark_dirty();
     }
 
     /// Completion tokens the owner consumed on their OWN workers over the
@@ -906,8 +950,7 @@ impl LedgerStore {
         }
         *inner.surplus_today.entry(owner.to_string()).or_default() += tokens as f64;
         inner.data.surplus_drawn += tokens as f64;
-        inner.dirty = true;
-        let _ = self.save(&inner);
+        self.file.mark_dirty();
         Ok(())
     }
 
@@ -946,8 +989,7 @@ impl LedgerStore {
         // They are NOT reserve-locked (they are a grant, not earnings).
         let entry = inner.data.owners.entry(owner.to_string()).or_default();
         entry.credits += grant;
-        inner.dirty = true;
-        let _ = self.save(&inner);
+        self.file.mark_dirty();
         Ok(grant)
     }
 
@@ -985,8 +1027,7 @@ impl LedgerStore {
         entry.credits += credits;
         entry.locked += owner_lock;
         inner.data.trial_pool += trial_accrual;
-        inner.dirty = true;
-        let _ = self.save(&inner);
+        self.file.mark_dirty();
     }
 
     /// Full surplus eligibility verdict for the request path.
@@ -994,6 +1035,21 @@ impl LedgerStore {
         let fresh = self.is_fresh(owner);
         let allowance = self.surplus_allowance(owner);
         SurplusVerdict { fresh, allowance }
+    }
+
+    /// Drop consumption buckets older than KEEP_DAYS calendar days, and
+    /// owners left with none. Readers only look back WINDOW_DAYS, so this
+    /// changes no figure; it stops the file growing by a bucket per owner
+    /// per day forever. Runs on open and when a new day bucket appears.
+    fn trim_consumption(data: &mut LedgerData) {
+        let days_ago = (now() / 86400.0).floor() as i64 - (KEEP_DAYS as i64 - 1);
+        let oldest = day_key(days_ago as f64 * 86400.0);
+        for map in [&mut data.consumption_days, &mut data.own_consumption_days] {
+            for days in map.values_mut() {
+                days.retain(|day, _| day.as_str() >= oldest.as_str());
+            }
+            map.retain(|_, days| !days.is_empty());
+        }
     }
 
     /// Sum tokens over the trailing WINDOW_DAYS of a per-owner day map.
@@ -1013,23 +1069,63 @@ impl LedgerStore {
     }
 }
 
+impl Flush for LedgerStore {
+    fn flush(&self) -> std::io::Result<()> {
+        LedgerStore::flush(self)
+    }
+}
+
+impl Drop for LedgerStore {
+    /// Write what the saver has not written yet.
+    fn drop(&mut self) {
+        if let Err(e) = LedgerStore::flush(self) {
+            tracing::warn!("ledger flush on drop failed: {e}");
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::sync::{Mutex, OnceLock};
+    use crate::test_support::{InTempDir, TempDir};
+    use std::fs;
 
-    /// Serializes the tests that mutate process-wide env vars so they cannot
-    /// race each other (cargo test runs tests in parallel threads).
-    fn env_lock() -> std::sync::MutexGuard<'static, ()> {
-        static LOCK: OnceLock<Mutex<()>> = OnceLock::new();
-        LOCK.get_or_init(|| Mutex::new(()))
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
+    fn temp_store(name: &str) -> InTempDir<LedgerStore> {
+        InTempDir::open(&format!("ledger-{name}"), "ledger", |p| LedgerStore::open(p).unwrap())
     }
 
-    fn temp_store(name: &str) -> LedgerStore {
-        let path = std::env::temp_dir().join(format!("ledger-test-{name}-{}.json", now() as u64));
-        LedgerStore::open(path).unwrap()
+    /// A ledger opened with `config` instead of the process environment.
+    fn temp_store_with(name: &str, config: LedgerConfig) -> InTempDir<LedgerStore> {
+        InTempDir::open(&format!("ledger-{name}"), "ledger",
+                        |p| LedgerStore::open_with(p, config).unwrap())
+    }
+
+    /// Settings read from `vars` instead of the process environment.
+    fn config_from(vars: &[(&str, &str)]) -> LedgerConfig {
+        LedgerConfig::from_vars(|name| {
+            vars.iter().find(|(key, _)| *key == name).map(|(_, value)| value.to_string())
+        })
+    }
+
+    /// Two tests that pick the same name must not share a ledger file. The
+    /// name used to be the name plus the time in whole seconds.
+    #[test]
+    fn temp_stores_with_the_same_name_do_not_share_a_file() {
+        let first = temp_store("same-name");
+        first.record_job("alice", 1000, 20.0, 50.0, None);
+        first.flush().unwrap();
+        let second = temp_store("same-name");
+        assert!(second.owner("alice").is_none(), "the second store read the first one's file");
+    }
+
+    /// An empty f64 sum in Rust is -0.0; the dashboard total must be a
+    /// plain 0 before anyone has contributed (UI-09).
+    #[test]
+    fn total_credits_with_no_owners_is_positive_zero() {
+        let store = temp_store("no-owners");
+        let total = store.total_credits();
+        assert_eq!(total, 0.0);
+        assert!(!total.is_sign_negative(), "total={total:?}");
     }
 
     #[test]
@@ -1186,8 +1282,8 @@ mod tests {
     fn legacy_day_buckets_fall_back_to_raw_seconds() {
         // A ledger written before eff_seconds existed must still produce a
         // bar (from raw tokens/seconds), and new records blend on top.
-        let path = std::env::temp_dir()
-            .join(format!("ledger-legacy-{}.json", now() as u64));
+        let dir = TempDir::new("ledger-legacy");
+        let path = dir.file("ledger");
         let legacy = serde_json::json!({
             "owners": {},
             "days": {
@@ -1203,7 +1299,6 @@ mod tests {
         store.record_job("alice", 500, 10.0, 50.0, None);
         let bar = store.bar().unwrap();
         assert!((bar - 50.0).abs() < 0.01, "blended bar={bar}");
-        let _ = std::fs::remove_file(&path);
     }
 
     #[test]
@@ -1246,20 +1341,37 @@ mod tests {
 
     #[test]
     fn reserve_ratio_env_override() {
-        // SAFETY note: guarded by env_lock() so no other test mutates env vars
-        // concurrently; set, read, restore.
-        let _guard = env_lock();
-        unsafe { std::env::set_var("RELAY_RESERVE_RATIO", "0.5") };
-        let path = std::env::temp_dir()
-            .join(format!("ledger-reserve-env-{}.json", now() as u64));
-        let store = LedgerStore::open(&path).unwrap();
+        let config = config_from(&[("RELAY_RESERVE_RATIO", "0.5")]);
+        assert!((config.reserve_ratio - 0.5).abs() < 0.001);
+        let store = temp_store_with("reserve-env", config);
         assert!((store.reserve_ratio() - 0.5).abs() < 0.001);
         store.record_job("alice", 1000, 20.0, 50.0, None);
         let alice = store.owner("alice").unwrap();
         // 50% reserve, 5% trial slice: locked = 1000 * 0.5 * 0.95 = 475.
         assert!((alice.locked - 475.0).abs() < 1.0, "locked={}", alice.locked);
-        unsafe { std::env::remove_var("RELAY_RESERVE_RATIO") };
-        let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn config_keeps_defaults_for_missing_or_bad_values() {
+        assert_eq!(config_from(&[]), LedgerConfig::default());
+        let bad = config_from(&[
+            ("RELAY_RESERVE_RATIO", "1.5"),
+            ("RELAY_SURPLUS_FRESHNESS_SECS", "0"),
+            ("RELAY_SURPLUS_DEMAND_PCT", "-1"),
+            ("RELAY_SURPLUS_UTIL_THRESHOLD", "2"),
+            ("RELAY_MAX_SURPLUS_TPS", "abc"),
+            ("RELAY_RESERVE_TRIAL_SLICE", "1"),
+            ("RELAY_SURPLUS_TRIAL_CREDITS", "-5"),
+        ]);
+        assert_eq!(bad, LedgerConfig::default());
+        let good = config_from(&[
+            ("RELAY_SURPLUS_FRESHNESS_SECS", " 60 "),
+            ("RELAY_SURPLUS_SUPPLY_PCT", "0.75"),
+            ("RELAY_MAX_SURPLUS_DAILY", "10"),
+        ]);
+        assert_eq!(good.freshness_secs, 60.0);
+        assert_eq!(good.supply_pct, 0.75);
+        assert_eq!(good.max_surplus_daily, 10.0);
     }
 
     #[test]
@@ -1274,10 +1386,77 @@ mod tests {
         }
     }
 
+    /// Every ledger mutation used to rewrite the file inline, on the
+    /// worker socket loop. They now change memory only until a flush.
+    #[test]
+    fn mutations_stay_in_memory_until_flush() {
+        let dir = TempDir::new("ledger-deferred");
+        let path = dir.file("ledger");
+        let store = LedgerStore::open(&path).unwrap();
+        store.record_job("alice", 1000, 20.0, 50.0, None);
+        store.record_model_stats("m", 1000, 20.0);
+        store.record_consumption("bob", 1000);
+        store.record_own_consumption("alice", 10);
+        assert!(!path.exists(), "a mutation wrote the ledger file inline");
+        store.flush().unwrap();
+        store.flush().unwrap();
+        assert_eq!(store.disk_writes(), 1);
+        let reopened = LedgerStore::open(&path).unwrap();
+        assert!(reopened.owner("alice").is_some());
+        assert_eq!(reopened.consumption_30d("bob"), 1000);
+        drop(reopened);
+    }
+
+    // A ledger cut short by a power cut used to stop relayd from starting.
+    // It now falls back to the copy kept by the previous write.
+    #[test]
+    fn a_corrupt_ledger_opens_from_its_backup() {
+        let dir = TempDir::new("ledger-backup");
+        let path = dir.file("ledger");
+        let store = LedgerStore::open(&path).unwrap();
+        store.record_job("alice", 1000, 20.0, 50.0, None);
+        store.flush().unwrap();
+        store.record_job("bob", 1000, 20.0, 50.0, None);
+        store.flush().unwrap();
+        drop(store);
+        fs::write(&path, b"").unwrap();
+        let store = LedgerStore::open(&path).expect("the backup must be used");
+        assert!(store.owner("alice").is_some(), "the backup holds alice");
+        assert!(store.owner("bob").is_none(), "bob came after the backup");
+
+        // With no good copy left, the ledger refuses to open.
+        fs::write(&path, b"{").unwrap();
+        fs::write(crate::persist::backup_path(&path), b"{").unwrap();
+        assert!(LedgerStore::open(&path).is_err());
+    }
+
+    // A ledger that could not be saved used to fail with no log line, so a
+    // restart lost every credit earned since. The failure is now recorded
+    // (and logged by crate::persist), and the credits are written once the
+    // directory can be written again.
+    #[test]
+    fn a_ledger_that_cannot_be_saved_is_reported_and_saved_later() {
+        let dir = TempDir::new("ledger-unwritable");
+        let blocker = dir.path().join("blocker");
+        fs::write(&blocker, b"").unwrap();
+        let path = blocker.join("ledger.json");
+        let store = LedgerStore::open(&path).unwrap();
+        store.record_job("alice", 1000, 20.0, 50.0, None);
+        assert!(store.flush().is_err());
+        assert!(crate::persist::failing_files().contains(&path), "the failed save must be recorded");
+        fs::remove_file(&blocker).unwrap();
+        store.flush().expect("the next flush retries the save");
+        assert!(!crate::persist::failing_files().contains(&path));
+        drop(store);
+        let reopened = LedgerStore::open(&path).unwrap();
+        assert!(reopened.owner("alice").unwrap().credits > 0.0, "credits lost");
+        drop(reopened);
+    }
+
     #[test]
     fn persistence_roundtrip() {
-        let path = std::env::temp_dir()
-            .join(format!("ledger-persist-{}.json", now() as u64));
+        let dir = TempDir::new("ledger-persist");
+        let path = dir.file("ledger");
         {
             let store = LedgerStore::open(&path).unwrap();
             store.record_job("alice", 1000, 20.0, 50.0, None);
@@ -1286,7 +1465,6 @@ mod tests {
         let alice = store.owner("alice").unwrap();
         assert!(alice.credits > 0.0, "credits lost across reload");
         assert!(store.bar().is_some());
-        let _ = fs::remove_file(&path);
     }
 
     #[test]
@@ -1320,25 +1498,20 @@ mod tests {
 
     #[test]
     fn freshness_expiry_after_window() {
-        // Shorten the window via env so the expiry is observable.
-        let _guard = env_lock();
-        unsafe { std::env::set_var("RELAY_SURPLUS_FRESHNESS_SECS", "1") };
-        let path = std::env::temp_dir()
-            .join(format!("ledger-fresh-env-{}.json", now() as u64));
-        let store = LedgerStore::open(&path).unwrap();
+        // A one-second window so the expiry is observable.
+        let store = temp_store_with("fresh-window",
+            LedgerConfig { freshness_secs: 1.0, ..LedgerConfig::default() });
         assert!((store.freshness_secs() - 1.0).abs() < 0.001);
         store.record_job("alice", 100, 5.0, 20.0, None);
         assert!(store.is_fresh("alice"));
         std::thread::sleep(std::time::Duration::from_millis(1200));
         assert!(!store.is_fresh("alice"), "rights must expire after the window");
-        unsafe { std::env::remove_var("RELAY_SURPLUS_FRESHNESS_SECS") };
-        let _ = std::fs::remove_file(&path);
     }
 
     #[test]
     fn owner_day_buckets_persist_across_reload() {
-        let path = std::env::temp_dir()
-            .join(format!("ledger-ownerdays-{}.json", now() as u64));
+        let dir = TempDir::new("ledger-ownerdays");
+        let path = dir.file("ledger");
         {
             let store = LedgerStore::open(&path).unwrap();
             store.record_job("alice", 700, 14.0, 50.0, None);
@@ -1346,7 +1519,6 @@ mod tests {
         let store = LedgerStore::open(&path).unwrap();
         assert_eq!(store.contribution_30d("alice"), 700);
         assert!(store.is_fresh("alice"));
-        let _ = fs::remove_file(&path);
     }
     #[test]
     fn consumption_sums_per_owner() {
@@ -1623,8 +1795,8 @@ mod tests {
 
     #[test]
     fn model_stats_persist_across_reload() {
-        let path = std::env::temp_dir()
-            .join(format!("ledger-modeldays-{}.json", now() as u64));
+        let dir = TempDir::new("ledger-modeldays");
+        let path = dir.file("ledger");
         {
             let store = LedgerStore::open(&path).unwrap();
             seed_model(&store, "m", 6, 1000, 80.0);
@@ -1635,15 +1807,14 @@ mod tests {
         assert!((avg - 80.0).abs() < 1e-9, "avg={avg}");
         let ratio = store.normalization_ratio("m");
         assert!((ratio - 1.25).abs() < 1e-9, "ratio={ratio}");
-        let _ = fs::remove_file(&path);
     }
 
     #[test]
     fn old_ledger_without_model_days_opens_fine() {
         // A ledger written before model_days existed must open (serde
         // default = empty map) and behave as a no-op.
-        let path = std::env::temp_dir()
-            .join(format!("ledger-oldmodel-{}.json", now() as u64));
+        let dir = TempDir::new("ledger-oldmodel");
+        let path = dir.file("ledger");
         let legacy = serde_json::json!({
             "owners": {},
             "days": { "2026-12-15": { "tokens": 1000, "seconds": 20.0 } }
@@ -1653,7 +1824,6 @@ mod tests {
         assert!(store.model_avg_speed("anything").is_none());
         assert_eq!(store.normalization_ratio("anything"), 1.0);
         assert!(store.models_snapshot().is_empty());
-        let _ = fs::remove_file(&path);
     }
 
     #[test]
@@ -1721,18 +1891,81 @@ mod tests {
 
     #[test]
     fn baseline_model_env_override() {
-        let _guard = env_lock();
-        unsafe { std::env::set_var("RELAY_BASELINE_MODEL", "custom-baseline") };
-        let path = std::env::temp_dir()
-            .join(format!("ledger-baseline-env-{}.json", now() as u64));
-        let store = LedgerStore::open(&path).unwrap();
+        let store = temp_store_with("baseline-env",
+            config_from(&[("RELAY_BASELINE_MODEL", "custom-baseline")]));
         assert_eq!(store.baseline_model(), "custom-baseline");
-        // Empty env falls back to the default, never disables normalization.
-        unsafe { std::env::set_var("RELAY_BASELINE_MODEL", "  ") };
-        let store2 = LedgerStore::open(&path).unwrap();
-        assert_eq!(store2.baseline_model(), DEFAULT_BASELINE_MODEL);
-        unsafe { std::env::remove_var("RELAY_BASELINE_MODEL") };
-        let _ = fs::remove_file(&path);
+        // An empty value falls back to the default, never disables
+        // normalization.
+        assert_eq!(config_from(&[("RELAY_BASELINE_MODEL", "  ")]).baseline_model,
+                   DEFAULT_BASELINE_MODEL);
+    }
+
+    /// Fill both consumption maps for `owner` with one bucket per day for
+    /// `ages` days ago, the way months of daily use would leave them (ST-14).
+    fn seed_consumption_history(store: &LedgerStore, owner: &str, ages: std::ops::Range<u64>) {
+        let mut inner = store.lock();
+        let data = &mut inner.data;
+        for age in ages {
+            let day = day_key(now() - age as f64 * 86400.0);
+            for map in [&mut data.consumption_days, &mut data.own_consumption_days] {
+                map.entry(owner.to_string()).or_default().entry(day.clone()).or_default().tokens = 1;
+            }
+        }
+    }
+
+    fn oldest_kept_day() -> String {
+        day_key(now() - (KEEP_DAYS as f64 - 1.0) * 86400.0)
+    }
+
+    /// Consumption buckets older than KEEP_DAYS are dropped when a new day
+    /// bucket is recorded, so the ledger file does not grow forever (ST-14).
+    #[test]
+    fn consumption_history_is_trimmed_to_keep_days_on_record() {
+        let store = temp_store("consumption-trim");
+        seed_consumption_history(&store, "alice", 1..200);
+        // An owner who stopped using the relay is trimmed too.
+        seed_consumption_history(&store, "gone", 100..200);
+        store.record_consumption("alice", 5);
+        store.record_own_consumption("alice", 7);
+        let today = day_key(now());
+        let oldest = oldest_kept_day();
+        let inner = store.lock();
+        for map in [&inner.data.consumption_days, &inner.data.own_consumption_days] {
+            let days = &map["alice"];
+            assert!(days.len() <= KEEP_DAYS, "kept {} days", days.len());
+            assert!(days.keys().all(|d| d.as_str() >= oldest.as_str()));
+            assert!(days[&today].tokens >= 5, "today's bucket survives");
+            assert!(!map.contains_key("gone"), "fully expired owner removed");
+        }
+        drop(inner);
+        // Readers still see the whole 30-day window.
+        assert_eq!(store.consumption_30d("alice"), 5 + 29);
+        assert_eq!(store.own_consumption_30d("alice"), 7 + 29);
+    }
+
+    /// A ledger saved before the trim existed is cleaned up on open (ST-14).
+    #[test]
+    fn consumption_history_is_trimmed_on_open() {
+        let dir = TempDir::new("ledger-test-consumption-open");
+        let path = dir.file("ledger");
+        let store = LedgerStore::open(&path).unwrap();
+        seed_consumption_history(&store, "alice", 0..200);
+        store.file.mark_dirty();
+        store.flush().unwrap();
+        drop(store);
+
+        let reopened = LedgerStore::open(&path).unwrap();
+        let oldest = oldest_kept_day();
+        {
+            let inner = reopened.lock();
+            for map in [&inner.data.consumption_days, &inner.data.own_consumption_days] {
+                let days = &map["alice"];
+                assert_eq!(days.len(), KEEP_DAYS);
+                assert!(days.keys().all(|d| d.as_str() >= oldest.as_str()));
+            }
+        }
+        assert_eq!(reopened.consumption_30d("alice"), 30);
+        drop(reopened);
     }
 }
 

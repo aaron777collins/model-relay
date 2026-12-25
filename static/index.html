@@ -57,7 +57,7 @@
             <li><code>/256k/v1/...</code> &mdash; require a minimum context window (any size: <code>/32k/</code>, <code>/1m/</code>); requests only go to machines that serve at least that much</li>
             <li><code>/fast/256k/v1/...</code> &mdash; both at once</li>
           </ul>
-          <p>These work on <code>/v1/chat/completions</code> and <code>/v1/models</code>. The same prefixes are also available as an <code>x-relay-preference</code> header if you prefer not to change the base URL.</p>
+          <p>These work on <code>/v1/chat/completions</code> and <code>/v1/models</code>. To pick fast or slow without changing the base URL, send an <code>x-relay-preference: fast</code> or <code>x-relay-preference: slow</code> header instead; it overrides the path prefix.</p>
           <p class="landing-docs">
             <a href="/download">Share a machine</a> ·
             <a href="/docs/HOW-TO-ADD-A-WORKER.md">Worker guide</a> ·
@@ -102,6 +102,7 @@
         </div>
         <button class="primary" type="submit" id="login-submit">Sign in</button>
         <p class="feedback" id="login-error" role="status"></p>
+        <button type="button" class="ghost" id="signin-resend-verify" hidden>Resend verification email</button>
         <p class="signin-docs" id="forgot-row">
           <a href="#" id="forgot-link">Forgot password?</a>
         </p>
@@ -299,11 +300,12 @@
       <section id="owners" class="panel">
         <header class="section-header"><h2>Owners</h2><span>Each owner routes to their own machines first</span></header>
         <div class="table-wrap"><table>
-          <thead><tr><th>Owner</th><th>Created</th><th>Actions</th></tr></thead>
+          <thead><tr><th>Owner</th><th>Email</th><th>Created</th><th>Actions</th></tr></thead>
           <tbody id="owner-rows"></tbody>
         </table></div>
         <form id="owner-form" class="owner-form">
           <input id="owner-name" placeholder="new owner name" autocomplete="off" required>
+          <input id="owner-email" type="email" placeholder="email (they sign in with it)" autocomplete="off" required>
           <input id="owner-password" type="text" placeholder="password (8+ chars)" autocomplete="off" required>
           <button class="primary" type="submit">Add owner</button>
         </form>

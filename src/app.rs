@@ -1,12 +1,14 @@
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 use std::time::{SystemTime, UNIX_EPOCH};
 
+use axum::body::Bytes;
 use axum::extract::State;
 use axum::http::header::AUTHORIZATION;
-use axum::http::{HeaderMap, StatusCode};
+use axum::http::{HeaderMap, HeaderValue, StatusCode};
 use axum::response::{IntoResponse, Response};
 use axum::Json;
 use serde_json::json;
+use sha2::{Digest, Sha256};
 
 use axum::routing::{delete, get, post};
 use axum::Router;
@@ -48,6 +50,19 @@ pub struct Config {
     pub admin_owners: Vec<String>,
     /// Public base URL used in emailed links (RELAY_PUBLIC_URL).
     pub public_url: String,
+}
+
+/// Where emailed links and agent instructions point when RELAY_PUBLIC_URL is
+/// not set. A self-hosted hub must set it, or its links lead here.
+pub const DEFAULT_PUBLIC_URL: &str = "https://openmytoken.com";
+
+/// RELAY_PUBLIC_URL, looked up through `get`: trimmed, without a trailing
+/// slash, and the default when unset or blank.
+pub fn public_url_from_vars(get: impl Fn(&str) -> Option<String>) -> String {
+    get("RELAY_PUBLIC_URL")
+        .map(|url| url.trim().trim_end_matches('/').to_string())
+        .filter(|url| !url.is_empty())
+        .unwrap_or_else(|| DEFAULT_PUBLIC_URL.to_string())
 }
 
 #[derive(Clone)]
@@ -153,19 +168,19 @@ pub fn authenticate(state: &AppState, headers: &HeaderMap) -> Result<Auth, Relay
         return Err(RelayError::new(401, "unauthorized",
             "A bearer token is required."));
     };
-    if let Some((key_id, owner)) = state.keys.resolve(token) {
-        if let Some(owner) = state.registry.get(&owner) {
-            return Ok(Auth::ApiKey(owner, key_id));
-        }
+    if let Some((key_id, owner)) = state.keys.resolve(token)
+        && let Some(owner) = state.registry.get(&owner)
+    {
+        return Ok(Auth::ApiKey(owner, key_id));
     }
     // Owner passwords are NO LONGER accepted as bearer credentials (Doug,
     // Dec 16: "the login token thing is a disaster. Just remove it").
     // Machine access is API keys only (relay-...); humans sign in with
     // name + password via /api/login-owner.
-    if let Some(api) = state.config.api_token.as_deref() {
-        if constant_time_eq(token.as_bytes(), api.as_bytes()) {
-            return Ok(Auth::Guest);
-        }
+    if let Some(api) = state.config.api_token.as_deref()
+        && constant_time_eq(token.as_bytes(), api.as_bytes())
+    {
+        return Ok(Auth::Guest);
     }
     Err(RelayError::new(401, "unauthorized",
         "The provided credentials are not valid. Use an API key (relay-...) for machine access."))
@@ -173,7 +188,11 @@ pub fn authenticate(state: &AppState, headers: &HeaderMap) -> Result<Auth, Relay
 
 pub fn error_response(err: RelayError) -> Response {
     let status = StatusCode::from_u16(err.status).unwrap_or(StatusCode::INTERNAL_SERVER_ERROR);
-    (status, Json(err.payload())).into_response()
+    let mut resp = (status, Json(err.payload())).into_response();
+    if let Some(secs) = err.retry_after {
+        resp.headers_mut().insert(axum::http::header::RETRY_AFTER, secs.into());
+    }
+    resp
 }
 
 pub fn registry_response(err: RegistryError) -> Response {
@@ -257,14 +276,29 @@ const INDEX_HTML: &str = include_str!("../static/index.html");
 const DOWNLOADS_HTML: &str = include_str!("../static/downloads.html");
 const CHAT_HTML: &str = include_str!("../static/chat.html");
 const RESET_HTML: &str = include_str!("../static/reset.html");
-const RELAY_CSS: &str = include_str!("../static/relay.css");
-const RELAY_JS: &str = include_str!("../static/relay.js");
 
-const SWAP_YOUR_TOKENS_WEBP: &[u8] = include_bytes!("../static/img/swap-your-tokens.webp");
-const TOKEN_SWAP_EXPLAINER_MP4: &[u8] = include_bytes!("../static/img/token-swap-explainer.mp4");
-const LOGO_LIGHT_PNG: &[u8] = include_bytes!("../static/img/logo-light.png");
-const LOGO_DARK_PNG: &[u8] = include_bytes!("../static/img/logo-dark.png");
-const FAVICON_ICO: &[u8] = include_bytes!("../static/favicon.ico");
+// The pages link relay.css and relay.js without a version, so the browser
+// must check them on every load or it keeps running the last deploy's code.
+// Their ETag makes that check a body-less 304 when nothing changed.
+static RELAY_CSS: Embedded = Embedded::new(include_bytes!("../static/relay.css"),
+                                           "text/css; charset=utf-8", "no-cache");
+static RELAY_JS: Embedded = Embedded::new(include_bytes!("../static/relay.js"),
+                                          "text/javascript; charset=utf-8", "no-cache");
+
+// Images and the video change rarely, and the video and its poster are
+// linked with ?v= to force a fresh copy. A day in the browser cache saves
+// the 8 MB video on every visit.
+const IMAGE_CACHE: &str = "public, max-age=86400";
+static SWAP_YOUR_TOKENS_WEBP: Embedded = Embedded::new(
+    include_bytes!("../static/img/swap-your-tokens.webp"), "image/webp", IMAGE_CACHE);
+static TOKEN_SWAP_EXPLAINER_MP4: Embedded = Embedded::new(
+    include_bytes!("../static/img/token-swap-explainer.mp4"), "video/mp4", IMAGE_CACHE);
+static LOGO_LIGHT_PNG: Embedded = Embedded::new(
+    include_bytes!("../static/img/logo-light.png"), "image/png", IMAGE_CACHE);
+static LOGO_DARK_PNG: Embedded = Embedded::new(
+    include_bytes!("../static/img/logo-dark.png"), "image/png", IMAGE_CACHE);
+static FAVICON_ICO: Embedded = Embedded::new(
+    include_bytes!("../static/favicon.ico"), "image/x-icon", IMAGE_CACHE);
 
 fn asset(body: &'static str, content_type: &'static str) -> Response {
     ([(axum::http::header::CONTENT_TYPE, content_type)], body).into_response()
@@ -340,32 +374,147 @@ async fn chat_window(State(state): State<AppState>, headers: HeaderMap) -> Respo
     asset(CHAT_HTML, "text/html; charset=utf-8")
 }
 
-async fn relay_css() -> Response {
-    asset(RELAY_CSS, "text/css; charset=utf-8")
+async fn relay_css(headers: HeaderMap) -> Response {
+    RELAY_CSS.serve(&headers)
 }
 
-async fn relay_js() -> Response {
-    asset(RELAY_JS, "text/javascript; charset=utf-8")
+async fn relay_js(headers: HeaderMap) -> Response {
+    RELAY_JS.serve(&headers)
 }
 
-async fn swap_your_tokens_img() -> Response {
-    ([(axum::http::header::CONTENT_TYPE, "image/webp")], SWAP_YOUR_TOKENS_WEBP.to_vec()).into_response()
+async fn swap_your_tokens_img(headers: HeaderMap) -> Response {
+    SWAP_YOUR_TOKENS_WEBP.serve(&headers)
 }
 
-async fn token_swap_explainer_video() -> Response {
-    ([(axum::http::header::CONTENT_TYPE, "video/mp4")], TOKEN_SWAP_EXPLAINER_MP4.to_vec()).into_response()
+async fn token_swap_explainer_video(headers: HeaderMap) -> Response {
+    TOKEN_SWAP_EXPLAINER_MP4.serve(&headers)
 }
 
-async fn logo_light_img() -> Response {
-    ([(axum::http::header::CONTENT_TYPE, "image/png")], LOGO_LIGHT_PNG.to_vec()).into_response()
+async fn logo_light_img(headers: HeaderMap) -> Response {
+    LOGO_LIGHT_PNG.serve(&headers)
 }
 
-async fn logo_dark_img() -> Response {
-    ([(axum::http::header::CONTENT_TYPE, "image/png")], LOGO_DARK_PNG.to_vec()).into_response()
+async fn logo_dark_img(headers: HeaderMap) -> Response {
+    LOGO_DARK_PNG.serve(&headers)
 }
 
-async fn favicon_ico() -> Response {
-    ([(axum::http::header::CONTENT_TYPE, "image/x-icon")], FAVICON_ICO.to_vec()).into_response()
+async fn favicon_ico(headers: HeaderMap) -> Response {
+    FAVICON_ICO.serve(&headers)
+}
+
+/// A file embedded in the binary. It is served without copying, with an
+/// ETag so a browser that has it gets a 304, and a single byte range is
+/// answered with 206, because Safari and iOS only play a <video> that
+/// supports ranges and other browsers need them to seek.
+struct Embedded {
+    body: &'static [u8],
+    content_type: &'static str,
+    cache_control: &'static str,
+    etag: OnceLock<HeaderValue>,
+}
+
+impl Embedded {
+    const fn new(body: &'static [u8], content_type: &'static str, cache_control: &'static str)
+        -> Self {
+        Embedded { body, content_type, cache_control, etag: OnceLock::new() }
+    }
+
+    /// A hash of the content rather than the crate version: a deploy can
+    /// change relay.js without a version bump, and the browser must notice.
+    /// Worked out once, on the first request for the file.
+    fn etag(&self) -> &HeaderValue {
+        self.etag.get_or_init(|| {
+            let digest = hex::encode(Sha256::digest(self.body));
+            HeaderValue::from_str(&format!("\"{}\"", &digest[..16]))
+                .expect("a quoted hex string is a valid header value")
+        })
+    }
+
+    fn serve(&'static self, headers: &HeaderMap) -> Response {
+        use axum::http::header::{ACCEPT_RANGES, CACHE_CONTROL, CONTENT_RANGE, CONTENT_TYPE, ETAG,
+                                 IF_NONE_MATCH, IF_RANGE, RANGE};
+
+        let etag = self.etag();
+        let header = |name| headers.get(name).and_then(|value: &HeaderValue| value.to_str().ok());
+        let total = self.body.len();
+        let mut response = if header(IF_NONE_MATCH).is_some_and(|sent| etag_listed(sent, etag)) {
+            StatusCode::NOT_MODIFIED.into_response()
+        } else {
+            // If-Range uses the strong comparison, so a weak or older ETag (or
+            // a date, since the hub sends no Last-Modified) gets the whole
+            // file (RFC 9110 section 13.1.5).
+            let range = match headers.get(IF_RANGE) {
+                Some(validator) if validator != etag => None,
+                _ => header(RANGE).and_then(|value| parse_byte_range(value, total)),
+            };
+            match range {
+                None => Bytes::from_static(self.body).into_response(),
+                Some(Ok((start, end))) => {
+                    let mut part = Bytes::from_static(&self.body[start..=end]).into_response();
+                    *part.status_mut() = StatusCode::PARTIAL_CONTENT;
+                    if let Ok(value) = HeaderValue::from_str(&format!("bytes {start}-{end}/{total}")) {
+                        part.headers_mut().insert(CONTENT_RANGE, value);
+                    }
+                    part
+                }
+                Some(Err(())) => {
+                    let mut unsatisfiable = StatusCode::RANGE_NOT_SATISFIABLE.into_response();
+                    if let Ok(value) = HeaderValue::from_str(&format!("bytes */{total}")) {
+                        unsatisfiable.headers_mut().insert(CONTENT_RANGE, value);
+                    }
+                    return unsatisfiable;
+                }
+            }
+        };
+        let out = response.headers_mut();
+        out.insert(CONTENT_TYPE, HeaderValue::from_static(self.content_type));
+        out.insert(ACCEPT_RANGES, HeaderValue::from_static("bytes"));
+        out.insert(CACHE_CONTROL, HeaderValue::from_static(self.cache_control));
+        out.insert(ETAG, etag.clone());
+        response
+    }
+}
+
+/// True when an If-None-Match value names `etag`, or is "*". This check uses
+/// the weak comparison, so W/"x" matches "x".
+fn etag_listed(sent: &str, etag: &HeaderValue) -> bool {
+    let sent = sent.trim();
+    sent == "*" || sent.split(',').map(str::trim)
+        .any(|tag| tag.strip_prefix("W/").unwrap_or(tag).as_bytes() == etag.as_bytes())
+}
+
+/// Reads a `Range: bytes=...` header for a body of `total` bytes. Gives the
+/// first and last byte to send, `Err` when the range starts past the end, and
+/// `None` for anything else (several ranges, another unit, a malformed or
+/// backwards range), which RFC 9110 lets a server answer with the whole body.
+fn parse_byte_range(value: &str, total: usize) -> Option<Result<(usize, usize), ()>> {
+    fn number(text: &str) -> Option<usize> {
+        if text.is_empty() || !text.bytes().all(|b| b.is_ascii_digit()) {
+            return None;
+        }
+        text.parse().ok()
+    }
+
+    let spec = value.trim().strip_prefix("bytes=")?;
+    let (first, last) = spec.split_once('-')?;
+    let (first, last) = (first.trim(), last.trim());
+    if first.is_empty() {
+        // "bytes=-N": the last N bytes.
+        let suffix = number(last)?;
+        if suffix == 0 || total == 0 {
+            return Some(Err(()));
+        }
+        return Some(Ok((total.saturating_sub(suffix), total - 1)));
+    }
+    let start = number(first)?;
+    let end = if last.is_empty() { None } else { Some(number(last)?) };
+    if end.is_some_and(|end| end < start) {
+        return None;
+    }
+    if start >= total {
+        return Some(Err(()));
+    }
+    Some(Ok((start, end.map_or(total - 1, |end| end.min(total - 1)))))
 }
 
 // Documentation is embedded from the repo so the live server always serves
@@ -378,30 +527,65 @@ const AGENT_ONBOARDING_MD: &str = include_str!("../docs/AGENT-ONBOARDING.md");
 const TOKENS_GUIDE_MD: &str = include_str!("../docs/HOW-TOKENS-ARE-EARNED-AND-EXCHANGED.md");
 const ADVANCED_MD: &str = include_str!("../docs/ADVANCED.md");
 
+/// The docs go out as plain text: Chrome and Safari download a text/markdown
+/// page instead of showing it, and agents read plain text just as well.
+const DOC_CONTENT_TYPE: &str = "text/plain; charset=utf-8";
+
 async fn readme_doc() -> Response {
-    asset(README_MD, "text/markdown; charset=utf-8")
+    asset(README_MD, DOC_CONTENT_TYPE)
 }
 
 async fn worker_guide_doc() -> Response {
-    asset(WORKER_GUIDE_MD, "text/markdown; charset=utf-8")
+    asset(WORKER_GUIDE_MD, DOC_CONTENT_TYPE)
 }
 
 async fn server_guide_doc() -> Response {
-    asset(SERVER_GUIDE_MD, "text/markdown; charset=utf-8")
+    asset(SERVER_GUIDE_MD, DOC_CONTENT_TYPE)
 }
 
 async fn strata_guide_doc() -> Response {
-    asset(STRATA_GUIDE_MD, "text/markdown; charset=utf-8")
+    asset(STRATA_GUIDE_MD, DOC_CONTENT_TYPE)
 }
 
 async fn agent_onboarding_doc() -> Response {
-    asset(AGENT_ONBOARDING_MD, "text/markdown; charset=utf-8")
+    asset(AGENT_ONBOARDING_MD, DOC_CONTENT_TYPE)
 }
 
 async fn tokens_guide_doc() -> Response {
-    asset(TOKENS_GUIDE_MD, "text/markdown; charset=utf-8")
+    asset(TOKENS_GUIDE_MD, DOC_CONTENT_TYPE)
 }
 
 async fn advanced_doc() -> Response {
-    asset(ADVANCED_MD, "text/markdown; charset=utf-8")
+    asset(ADVANCED_MD, DOC_CONTENT_TYPE)
+}
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn error_response_sends_retry_after_when_set() {
+        let resp = error_response(RelayError::new(503, "workers_unhealthy", "x").with_retry_after(42));
+        assert_eq!(resp.status(), StatusCode::SERVICE_UNAVAILABLE);
+        assert_eq!(resp.headers().get(axum::http::header::RETRY_AFTER).unwrap(), "42");
+
+        let resp = error_response(RelayError::new(503, "no_worker", "x"));
+        assert!(resp.headers().get(axum::http::header::RETRY_AFTER).is_none());
+    }
+
+    #[test]
+    fn parse_byte_range_reads_single_ranges() {
+        assert_eq!(parse_byte_range("bytes=0-99", 1000), Some(Ok((0, 99))));
+        assert_eq!(parse_byte_range("bytes=990-", 1000), Some(Ok((990, 999))));
+        assert_eq!(parse_byte_range("bytes=-10", 1000), Some(Ok((990, 999))));
+        assert_eq!(parse_byte_range("bytes=-5000", 1000), Some(Ok((0, 999))));
+        assert_eq!(parse_byte_range("bytes=500-5000", 1000), Some(Ok((500, 999))));
+        assert_eq!(parse_byte_range("bytes=1000-", 1000), Some(Err(())));
+        assert_eq!(parse_byte_range("bytes=-0", 1000), Some(Err(())));
+        assert_eq!(parse_byte_range("bytes=0-", 0), Some(Err(())));
+        assert_eq!(parse_byte_range("bytes=0-1,5-9", 1000), None);
+        assert_eq!(parse_byte_range("bytes=9-2", 1000), None);
+        assert_eq!(parse_byte_range("bytes=+1-2", 1000), None);
+        assert_eq!(parse_byte_range("items=0-9", 1000), None);
+        assert_eq!(parse_byte_range("bytes=abc", 1000), None);
+    }
 }

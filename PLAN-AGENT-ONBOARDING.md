@@ -75,7 +75,7 @@ Write machine-readable instructions for agents:
    - Edge cases: expired codes, duplicate emails, invalid keys
 
 ### Phase 5: Deployment
-- Build on Mac with zig cross-compile
+- Build on Mac with zig cross-compile (`deploy/cross/build-linux-x86_64.sh`)
 - Deploy to cp-clawd server
 - Verify live endpoints work
 - Test with real email inbox (doug@collinspainting.ca)

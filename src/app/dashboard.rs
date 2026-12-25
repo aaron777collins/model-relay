@@ -6,7 +6,7 @@ use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 
 use super::{error_response, keys_response, registry_response, unauthorized, AppState};
-use crate::owners::{Owner, RegistryError};
+use crate::owners::{Owner, Registry, RegistryError};
 use crate::protocol::RelayError;
 use crate::protocol::constant_time_eq;
 
@@ -50,10 +50,10 @@ fn cookie_value(headers: &HeaderMap, name: &str) -> Option<String> {
     let cookies = headers.get(header::COOKIE)?.to_str().ok()?;
     for pair in cookies.split(';') {
         let mut parts = pair.splitn(2, '=');
-        if let (Some(key), Some(value)) = (parts.next(), parts.next()) {
-            if key.trim() == name {
-                return Some(value.trim().to_string());
-            }
+        if let (Some(key), Some(value)) = (parts.next(), parts.next())
+            && key.trim() == name
+        {
+            return Some(value.trim().to_string());
         }
     }
     None
@@ -101,14 +101,6 @@ fn admin_only(state: &AppState, headers: &HeaderMap) -> Result<(), Response> {
     }
 }
 
-/// The signed-in owner's name, when the session is an owner session.
-fn session_owner_name(state: &AppState, headers: &HeaderMap) -> Option<String> {
-    match session(state, headers) {
-        Some(Session::Owner(owner, _)) => Some(owner.name),
-        _ => None,
-    }
-}
-
 fn set_cookie(token: &str) -> (header::HeaderName, String) {
     (header::SET_COOKIE,
      format!("relay_session={token}; HttpOnly; SameSite=Strict; Path=/"))
@@ -121,6 +113,15 @@ pub async fn dashboard_login(State(state): State<AppState>, Json(body): Json<Val
     }
     (StatusCode::OK, [set_cookie(&session_token(&state.config.dashboard_password))],
      Json(json!({"ok": true, "role": "admin"}))).into_response()
+}
+
+/// Run a registry call that hashes a password on the blocking thread pool.
+/// PBKDF2 takes tens of milliseconds or more, and run inline it would hold
+/// up every other request on the same async thread.
+async fn hashing<T: Send + 'static>(state: &AppState, work: impl FnOnce(&Registry) -> T + Send + 'static) -> T {
+    let registry = state.registry.clone();
+    tokio::task::spawn_blocking(move || work(&registry)).await
+        .unwrap_or_else(|err| std::panic::resume_unwind(err.into_panic()))
 }
 
 /// Owner login: EMAIL + password -> per-owner dashboard session
@@ -150,7 +151,8 @@ pub async fn dashboard_owner_login(State(state): State<AppState>, Json(body): Js
     // whether the account exists: the password check happens first via
     // registry.login (which also rejects unverified accounts), and we only
     // explain the verification case when the credentials were right.
-    match state.registry.login(email, password) {
+    let (owned_email, password) = (email.to_string(), password.to_string());
+    match hashing(&state, move |registry| registry.login(&owned_email, &password)).await {
         Some((owner, token)) => {
             let role = if is_admin_owner(&state, &owner.name) { "admin" } else { "user" };
             (StatusCode::OK, [set_cookie(&token)],
@@ -158,10 +160,8 @@ pub async fn dashboard_owner_login(State(state): State<AppState>, Json(body): Js
         }
         None => {
             if state.registry.email_needs_verification(email) {
-                return (StatusCode::FORBIDDEN, Json(json!({
-                    "ok": false,
-                    "error": "Please verify your email first — check your inbox for the verification link, or request a new one below."
-                }))).into_response();
+                return error_response(RelayError::new(403, "email_not_verified",
+                    "Please verify your email first. Check your inbox for the verification link, or request a new one below."));
             }
             unauthorized("The email or password is not correct.")
         }
@@ -191,15 +191,16 @@ pub async fn dashboard_status(State(state): State<AppState>, headers: HeaderMap)
     };
     // Per-owner scoped view: only this owner's keys, ledger row, workers,
     // and activity. No other owner's data is ever included.
-    if let Session::Owner(owner, admin) = &sess {
-        if !admin {
-            return Json(owner_status(&state, &owner.name)).into_response();
-        }
+    if let Session::Owner(owner, admin) = &sess
+        && !admin
+    {
+        return Json(owner_status(&state, &owner.name)).into_response();
     }
     let mut value = state.core.status();
     if let Some(object) = value.as_object_mut() {
         let owners: Vec<Value> = state.registry.list().into_iter()
-            .map(|owner| json!({"name": owner.name, "created_at": owner.created_at}))
+            .map(|owner| json!({"name": owner.name, "created_at": owner.created_at,
+                                "email": owner.email}))
             .collect();
         object.insert("owners".to_string(), Value::Array(owners));
         let usage = state.usage.snapshot();
@@ -281,10 +282,11 @@ pub async fn dashboard_status(State(state): State<AppState>, headers: HeaderMap)
 }
 
 pub async fn dashboard_logout(State(state): State<AppState>, headers: HeaderMap) -> Response {
-    // Clear the owner session if this was a per-owner login (master sessions
-    // are stateless; the cookie simply expires client-side).
-    if let Some(name) = session_owner_name(&state, &headers) {
-        state.registry.clear_session(&name);
+    // End this device's owner session; the owner's other devices stay signed
+    // in. Master sessions are stateless (the cookie simply expires
+    // client-side) and match no owner session, so this does nothing for them.
+    if let Some(token) = cookie_value(&headers, "relay_session") {
+        state.registry.end_session(&token);
     }
     let cookie = "relay_session=; HttpOnly; SameSite=Strict; Path=/; Max-Age=0";
     (StatusCode::OK, [(header::SET_COOKIE, cookie)], Json(json!({"ok": true}))).into_response()
@@ -625,6 +627,12 @@ fn owner_status(state: &AppState, name: &str) -> Value {
     value
 }
 
+/// The optional "email" of an admin owner form. Blank means none, so the
+/// older body without an email keeps working.
+fn optional_email(body: &Value) -> Option<&str> {
+    body.get("email").and_then(Value::as_str).map(str::trim).filter(|email| !email.is_empty())
+}
+
 pub async fn create_owner(State(state): State<AppState>, headers: HeaderMap,
                           Json(body): Json<Value>) -> Response {
     if let Err(response) = admin_only(&state, &headers) {
@@ -632,9 +640,12 @@ pub async fn create_owner(State(state): State<AppState>, headers: HeaderMap,
     }
     let name = body.get("name").and_then(Value::as_str).unwrap_or("");
     let password = body.get("password").and_then(Value::as_str).unwrap_or("");
-    match state.registry.create(name, password) {
+    let (name, password) = (name.to_string(), password.to_string());
+    let email = optional_email(&body).map(str::to_string);
+    match hashing(&state, move |registry| registry.create_with_email(&name, &password, email.as_deref())).await {
         Ok(owner) => (StatusCode::OK,
-            Json(json!({"name": owner.name, "created_at": owner.created_at}))).into_response(),
+            Json(json!({"name": owner.name, "created_at": owner.created_at, "email": owner.email})))
+            .into_response(),
         Err(err) => registry_response(err),
     }
 }
@@ -648,7 +659,8 @@ pub async fn signup_agent(State(state): State<AppState>, Json(body): Json<Value>
     let email = body.get("email").and_then(Value::as_str).unwrap_or("");
     let password = body.get("password").and_then(Value::as_str).unwrap_or("");
 
-    match state.registry.signup(email, password) {
+    let (email, password) = (email.to_string(), password.to_string());
+    match hashing(&state, move |registry| registry.signup(&email, &password)).await {
         Ok((owner, token, code)) => {
             let mail = owner.email.clone().unwrap_or_default();
             let link = format!(
@@ -802,7 +814,8 @@ pub async fn get_agent_key(State(state): State<AppState>, headers: HeaderMap,
 pub async fn signup_owner(State(state): State<AppState>, Json(body): Json<Value>) -> Response {
     let email = body.get("email").and_then(Value::as_str).unwrap_or("");
     let password = body.get("password").and_then(Value::as_str).unwrap_or("");
-    match state.registry.signup(email, password) {
+    let (email, password) = (email.to_string(), password.to_string());
+    match hashing(&state, move |registry| registry.signup(&email, &password)).await {
         Ok((owner, token, code)) => {
             let mail = owner.email.clone().unwrap_or_default();
             let link = format!(
@@ -829,16 +842,21 @@ pub async fn signup_owner(State(state): State<AppState>, Json(body): Json<Value>
     }
 }
 
+/// The value of `key` in a raw query string, wherever it sits. The verify
+/// link used to read only the first pair, so a link that a mail client
+/// rewrote to `?utm_source=x&token=...` failed as an unknown token.
+fn query_param(query: &str, key: &str) -> Option<String> {
+    query.split('&')
+        .filter_map(|pair| pair.split_once('='))
+        .find(|(k, _)| *k == key)
+        .map(|(_, v)| v.to_string())
+}
+
 /// GET /verify-email?token=*** — the link from the verification email.
 /// Marks the email verified, then redirects to the dashboard with a query
 /// param the frontend picks up to show "verified, you can log in".
 pub async fn verify_email(State(state): State<AppState>, axum::extract::RawQuery(query): axum::extract::RawQuery) -> Response {
-    let token = query.unwrap_or_default()
-        .split('&')
-        .find_map(|pair| pair.split_once('=').map(|(k, v)| (k, v)))
-        .filter(|(k, _)| *k == "token")
-        .map(|(_, v)| v.to_string())
-        .unwrap_or_default();
+    let token = query_param(query.as_deref().unwrap_or_default(), "token").unwrap_or_default();
     match state.registry.verify_email(&token) {
         Ok(owner) => {
             tracing::info!(owner = %owner.name, "email verified");
@@ -860,7 +878,8 @@ pub async fn resend_verification(State(state): State<AppState>, Json(body): Json
         return neutral();
     }
     let Some(mailer) = state.mail.as_ref() else {
-        return (StatusCode::SERVICE_UNAVAILABLE, Json(json!({"ok": false, "error": "Email sending is not configured on this server."}))).into_response();
+        return error_response(RelayError::new(503, "mail_not_configured",
+            "Email sending is not configured on this server."));
     };
     match state.registry.resend_verification(&owner.name) {
         Ok((token, code, mail)) => {
@@ -872,7 +891,8 @@ pub async fn resend_verification(State(state): State<AppState>, Json(body): Json
                 Ok(()) => (StatusCode::OK, Json(json!({"ok": true, "message": "Verification email sent."}))).into_response(),
                 Err(e) => {
                     tracing::warn!(error = %e, "resend verification email failed");
-                    (StatusCode::INTERNAL_SERVER_ERROR, Json(json!({"ok": false, "error": "Could not send the email right now."}))).into_response()
+                    error_response(RelayError::new(500, "mail_send_failed",
+                        "Could not send the email right now."))
                 }
             }
         }
@@ -886,7 +906,7 @@ pub async fn resend_verification(State(state): State<AppState>, Json(body): Json
 pub async fn forgot_password(State(state): State<AppState>, Json(body): Json<Value>) -> Response {
     let email = body.get("email").and_then(Value::as_str).unwrap_or("");
     let neutral = Json(json!({"ok": true, "message": "If an account exists for that email, a reset link is on its way. Check your inbox."}));
-    if let Some((token, mail)) = state.registry.issue_password_reset(email).ok() {
+    if let Ok((token, mail)) = state.registry.issue_password_reset(email) {
         if let Some(mailer) = state.mail.as_ref() {
             let link = format!(
                 "{}/reset-password?token={token}",
@@ -907,7 +927,8 @@ pub async fn forgot_password(State(state): State<AppState>, Json(body): Json<Val
 pub async fn reset_password(State(state): State<AppState>, Json(body): Json<Value>) -> Response {
     let token = body.get("token").and_then(Value::as_str).unwrap_or("");
     let password = body.get("password").and_then(Value::as_str).unwrap_or("");
-    match state.registry.reset_password_with_token(token, password) {
+    let (token, password) = (token.to_string(), password.to_string());
+    match hashing(&state, move |registry| registry.reset_password_with_token(&token, &password)).await {
         Ok(owner) => {
             tracing::info!(owner = %owner.name, "password reset completed");
             (StatusCode::OK, Json(json!({"ok": true, "message": "Password updated. You can sign in with your new password."}))).into_response()
@@ -937,7 +958,9 @@ pub async fn reset_owner_password(State(state): State<AppState>, headers: Header
         return response;
     }
     let password = body.get("password").and_then(Value::as_str).unwrap_or("");
-    match state.registry.reset_password(&name, password) {
+    let password = password.to_string();
+    let email = optional_email(&body).map(str::to_string);
+    match hashing(&state, move |registry| registry.reset_password_with_email(&name, &password, email.as_deref())).await {
         Ok(()) => (StatusCode::OK, Json(json!({"ok": true}))).into_response(),
         Err(err) => registry_response(err),
     }
@@ -1095,7 +1118,7 @@ pub async fn comms_log(State(state): State<AppState>, headers: HeaderMap,
     entries.sort_by(|a, b| b.ts.partial_cmp(&a.ts).unwrap_or(std::cmp::Ordering::Equal));
     entries.truncate(200);
     let entries: Vec<Value> = entries.iter()
-        .map(|entry| serde_json::to_value(entry).unwrap_or_else(|_| Value::Null))
+        .map(|entry| serde_json::to_value(entry).unwrap_or(Value::Null))
         .collect();
     (StatusCode::OK, Json(json!({
         "entries": entries,
@@ -1105,11 +1128,20 @@ pub async fn comms_log(State(state): State<AppState>, headers: HeaderMap,
 
 #[cfg(test)]
 mod tests {
-    use super::{capacity_estimate, open_capacity_estimate, owner_time_allocation};
+    use super::{capacity_estimate, open_capacity_estimate, owner_time_allocation, query_param};
+
+    #[test]
+    fn query_param_finds_the_token_after_other_pairs() {
+        assert_eq!(query_param("token=abc", "token").as_deref(), Some("abc"));
+        assert_eq!(query_param("utm_source=mail&token=abc", "token").as_deref(), Some("abc"));
+        assert_eq!(query_param("utm_source=mail", "token"), None);
+        assert_eq!(query_param("", "token"), None);
+    }
     use serde_json::{json, Value};
 
     /// Worker JSON shaped exactly like the core status payload (timing +
     /// cache blocks), for exercising the owner aggregation offline.
+    #[allow(clippy::too_many_arguments)]
     fn worker_json(name: &str, jobs: u64, prefill_secs: f64, generation_secs: f64,
                    prefill_tokens: u64, generation_tokens: u64,
                    prompt_tokens: u64, cached_tokens: u64) -> Value {

@@ -15,12 +15,14 @@ run one server per pool and point workers at it.
 cargo build --release        # -> target/release/relayd
 ```
 
-Rust 1.85+ (edition 2024). Tests: `cargo test` (unit + routing).
+Rust 1.89+ (edition 2024). Tests: `cargo test` (unit + routing).
 
 ## 2. Configure
 
-Copy `.env.example` to `.env` and fill in real secrets. Required/important
-variables:
+Copy `.env.example` to `.env` and fill in real secrets. relayd reads `.env`
+from the directory it runs in at startup, and a variable already set in the
+environment wins over the file. `.env.example` lists every setting; the
+required and most important ones:
 
 | Variable | Purpose |
 |---|---|
@@ -29,9 +31,14 @@ variables:
 | `RELAY_OWNERS_FILE` | Owner registry (default `data/owners.json`) |
 | `RELAY_KEYS_FILE` | API key registry (default `data/keys.json`) |
 | `RELAY_USAGE_FILE` | Per-key token usage stats (default `data/usage.json`) |
+| `RELAY_WORKER_STATE_FILE` | Each worker's pause, strikes and suspension, kept across reconnects and restarts (default `data/worker-state.json`) |
 | `RELAY_BIND` | Bind address (default `127.0.0.1:8395` -- keep loopback, proxy TLS) |
 | `RELAY_COOLDOWN_MINUTES` | Cache-affinity cooldown: a worker that served a request keeps its slot N minutes so follow-ups land on the warm machine (default 10; 0 disables) |
 | `RUST_LOG` | Log filter (default `info,relay=debug`) |
+| `RELAY_PUBLIC_URL` | This hub's public address, used in emailed links and in agent sign-up instructions (default `https://openmytoken.com`). **Set it on a self-hosted hub**, or its links point at the wrong server. |
+| `RELAY_SMTP_USER`, `RELAY_SMTP_PASSWORD` | SMTP login for verification and password-reset emails. Leave either blank to turn mail off; signup still works, the links just are not sent. |
+| `RELAY_SMTP_HOST`, `RELAY_SMTP_PORT` | SMTP server (default `smtp.resend.com` and `587`). Port 465 uses implicit TLS; any other port must offer STARTTLS. |
+| `RELAY_MAIL_FROM` | Sender address (default `noreply@openmytoken.com`). A bad address, host or port is logged at startup and mail stays off. |
 
 Never commit `.env` or the `data/` files -- `.gitignore` covers both.
 
@@ -62,6 +69,12 @@ to `127.0.0.1:8395`. Rebuilds are done **on the server itself** (cross-compiling
 from macOS fails on `openssl-sys`); swap the binary, `systemctl restart
 model-relay` -- seconds of downtime, workers reconnect automatically. Keep a
 timestamped backup of the previous binary.
+
+Rolling back past the password work-factor change (Dec 23, 600k to 100k
+PBKDF2 rounds): accounts that existed before it keep signing in on the older
+hub, because their 600k hash stays in `owners.json`. Accounts created, or
+whose password was set or reset, on the newer hub carry only a 100k hash, and
+an older hub rejects their password until it is reset there.
 
 ## 4. Create owners and keys
 
@@ -96,7 +109,7 @@ Point machines at it with [HOW-TO-ADD-A-WORKER.md](HOW-TO-ADD-A-WORKER.md).
 Then verify:
 
 ```bash
-curl https://your-server/healthz                      # {"status":"ok"}
+curl https://your-server/healthz                      # {"status":"ok","persistence_ok":true}
 curl https://your-server/v1/models -H "Authorization: Bearer ***"
 ```
 

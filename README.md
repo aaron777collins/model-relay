@@ -64,12 +64,13 @@ Want to plug a computer into an existing network like
 
 Same binary, from source — cross-platform (Linux, Windows, macOS; build on
 the platform you run, or cross-compile with
-`cargo build --release --target <triple>`):
+`cargo build --release --target <triple>`; from a Mac to x86_64 Linux, run
+`deploy/cross/build-linux-x86_64.sh`, which needs zig):
 
 ```bash
 git clone https://github.com/Dougie777/model-relay
 cd model-relay
-cargo build --release --bin relay-worker     # Rust 1.85+, edition 2024
+cargo build --release --bin relay-worker     # Rust 1.89+, edition 2024
 # binary: target/release/relay-worker
 ```
 
@@ -78,8 +79,11 @@ cargo build --release --bin relay-worker     # Rust 1.85+, edition 2024
 ```bash
 cargo build --release
 cp .env.example .env        # set RELAY_DASHBOARD_PASSWORD at minimum
-./target/release/relayd
+./target/release/relayd     # reads ./.env; data goes to ./data
 ```
+
+relayd reads `.env` from the directory it runs in. A variable already set in
+the environment wins over the file.
 
 Opens an embedded dashboard on `http://127.0.0.1:8395/`. Full walkthrough —
 env vars, hardened systemd unit, TLS reverse proxy, owners and keys:
@@ -100,7 +104,8 @@ curl https://openmytoken.com/v1/chat/completions \
 Optional path prefixes (combine, any order, at most two): `/fast/` prefer the
 fastest workers, `/slow/` prefer the leisurely ones, and a context floor like
 `/256k/` or `/1m/` only routes to workers advertising at least that context.
-The `x-relay-preference` header overrides `fast`/`slow`.
+The `x-relay-preference` header (`fast` or `slow`; `fastest` and `slowest`
+also work) overrides the `/fast/` or `/slow/` prefix.
 
 ## Features
 
@@ -149,6 +154,11 @@ The `x-relay-preference` header overrides `fast`/`slow`.
 cargo test          # unit + end-to-end routing/priority tests
 cargo clippy --all-targets
 ```
+
+CI (`.github/workflows/ci.yml`) runs the build with rustc warnings denied,
+the full test suite and a `node --check` of the dashboard script on Linux and
+macOS, plus the library tests five times at 64 threads to catch races. Clippy
+is reported there but does not fail the run yet.
 
 ## License
 

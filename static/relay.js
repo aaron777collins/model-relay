@@ -2,7 +2,8 @@ const byId = id => document.getElementById(id);
 const time = new Intl.DateTimeFormat(undefined, { timeStyle: 'medium' });
 let sessionEpoch = 0;
 let generation;
-let refreshPending = false;
+// The /api/status load in flight, if any (see refresh()).
+let refreshing = null;
 let lastStatus = null;
 // Per-user dashboard session (Dec 16): {role: 'admin'|'user', owner: name|null}.
 // null until /api/me resolves after login.
@@ -11,12 +12,20 @@ let loginMode = 'owner';
 
 function setText(id, value) { byId(id).textContent = value; }
 
+// The text of a failed hub answer: {"error": {"message": ...}}, or a bare
+// string in "error" from an older hub. Falls back when there is neither.
+function errorMessage(body, fallback) {
+  const error = body?.error;
+  return (typeof error === 'string' ? error : error?.message) || fallback;
+}
+
 async function api(path, options) {
   const response = await fetch(path, options);
   if (!response.ok) {
     const body = await response.json().catch(() => null);
-    const error = new Error(body?.error?.message || `Request failed (${response.status}).`);
+    const error = new Error(errorMessage(body, `Request failed (${response.status}).`));
     error.status = response.status;
+    error.code = body?.error?.code;
     throw error;
   }
   return response;
@@ -32,10 +41,31 @@ function loggedOut() {
   sessionEpoch += 1;
   mySession = null;
   generation?.abort();
+  clearSessionViews();
   // Stay on the public landing page; the signin view opens only via the Log in buttons.
   byId('console').hidden = true;
   byId('signin').hidden = true;
   byId('landing').hidden = false;
+}
+
+// What one account saw must not show to the next one signed in to this tab:
+// a new key's secret and its snippets, the playground's key and answer, and
+// the admin communication log (it loads fresh the next time it is opened).
+function clearSessionViews() {
+  for (const id of ['key-secret', 'key-getstarted', 'completion']) {
+    const element = byId(id);
+    if (element) element.hidden = true;
+  }
+  for (const id of ['key-secret-value', 'key-snippet-pi', 'key-snippet-hermes',
+    'key-snippet-generic', 'key-feedback', 'completion', 'comms-error', 'comms-note']) {
+    const element = byId(id);
+    if (element) element.textContent = '';
+  }
+  const bearer = byId('bearer');
+  if (bearer) bearer.value = '';
+  byId('comms-rows')?.replaceChildren();
+  setCommsOpen(false);
+  commsOpened = false;
 }
 
 // Landing page: the dashboard front door. Log in buttons reveal the signin
@@ -68,6 +98,7 @@ function setLoginMode(mode) {
   byId('password').autocomplete = mode === 'signup' ? 'new-password' : 'current-password';
   byId('login-submit').textContent = mode === 'signup' ? 'Create account' : 'Sign in';
   setText('login-error', '');
+  byId('signin-resend-verify').hidden = true;
 }
 byId('mode-owner').addEventListener('click', () => setLoginMode('owner'));
 byId('mode-signup').addEventListener('click', () => setLoginMode('signup'));
@@ -77,7 +108,10 @@ byId('mode-signup').addEventListener('click', () => setLoginMode('signup'));
 function applyRole(role, owner) {
   mySession = { role, owner };
   const admin = role === 'admin';
-  byId('nav-mystats').hidden = admin && !owner;
+  // My stats comes only with the scoped payload (my_stats), so an admin,
+  // even one listed in RELAY_ADMIN_OWNERS, sees neither the link nor the
+  // section.
+  byId('nav-mystats').hidden = admin;
   byId('mystats').hidden = admin;
   byId('nav-owners').hidden = !admin;
   byId('owners').hidden = !admin;
@@ -108,9 +142,11 @@ function applyRole(role, owner) {
   }
   // Key owner select: scoped users create keys for themselves only.
   byId('key-owner').hidden = !admin;
-  byId('identity-line').textContent = owner
-    ? `Signed in as ${owner} — your own stats and capacity`
-    : 'Owner-prioritized capacity and request activity';
+  byId('identity-line').textContent = !owner
+    ? 'Owner-prioritized capacity and request activity'
+    : admin
+      ? `Signed in as ${owner} (admin): every owner's capacity and request activity`
+      : `Signed in as ${owner}: your own stats and capacity`;
 }
 
 function tag(label, style = '') {
@@ -137,14 +173,13 @@ function speed(value) {
   return value && value > 0 ? Number(value).toFixed(1) : '—';
 }
 
-// Humanized tok/s rate: one decimal below 1000, k at/above 1000.
+// Humanized tok/s rate: one decimal below 1000, k at/above 1000. The
+// threshold is tested on the rounded text, so 999.96 reads "1k", not "1000.0".
 function fmtRate(value) {
   if (!Number.isFinite(value) || value <= 0) return null;
-  if (value >= 1000) {
-    const k = value / 1000;
-    return `${k % 1 === 0 ? k.toFixed(0) : k.toFixed(1)}k`;
-  }
-  return value.toFixed(1);
+  const text = value.toFixed(1);
+  if (Number(text) < 1000) return text;
+  return `${Number((value / 1000).toFixed(1))}k`;
 }
 
 // Speed cell with a hover tooltip; `emphasis` marks the Effective column
@@ -173,21 +208,28 @@ function clientChip(number, cacheKey) {
   return chip;
 }
 
+// A whole number for a table cell. `|| 0` turns -0 into 0: the hub can send
+// -0.0 (an empty sum in Rust) and Math.round(-0.3) is -0, and both would
+// otherwise print as "-0". Anything that is not a number counts as 0.
+function roundedCount(value) {
+  return (Math.round(Number(value)) || 0).toLocaleString();
+}
+
 function renderLedger(ledger) {
   const bar = ledger?.bar_tps;
   setText('ledger-bar', bar ? `${bar.toFixed(1)} tok/s` : '—');
   const owners = ledger?.owners || [];
   const total = owners.reduce((sum, o) => sum + (o.credits || 0), 0);
-  setText('ledger-total', Math.round(total).toLocaleString());
+  setText('ledger-total', roundedCount(total));
   const surplus = ledger?.surplus || {};
   if (surplus.drawn !== undefined) {
     setText('ledger-surplus',
-      `${Math.round(surplus.drawn).toLocaleString()} / ${Math.round(surplus.generated).toLocaleString()}`);
+      `${roundedCount(surplus.drawn)} / ${roundedCount(surplus.generated)}`);
   }
   const trial = ledger?.trial || {};
   if (trial.pool !== undefined) {
     setText('ledger-trial',
-      `${Math.round(trial.pool).toLocaleString()} credits (grant: ${Math.round(trial.grant || 0)})`);
+      `${roundedCount(trial.pool)} credits (grant: ${roundedCount(trial.grant)})`);
   }
   const rows = owners
     .slice()
@@ -195,13 +237,12 @@ function renderLedger(ledger) {
     .map(o => {
       const share = total > 0 ? ((o.credits || 0) / total * 100).toFixed(1) + '%' : '—';
       const vsBar = bar && o.avg_speed ? `${(o.avg_speed / bar).toFixed(2)}×` : '—';
-      const count = value => Math.round(Number(value || 0)).toLocaleString();
       return row([
         o.owner,
-        count(o.credits),
+        roundedCount(o.credits),
         share,
-        count(o.jobs),
-        count(o.completion_tokens),
+        roundedCount(o.jobs),
+        roundedCount(o.completion_tokens),
         o.avg_speed ? `${o.avg_speed.toFixed(1)} tok/s` : '—',
         vsBar,
         o.last_job_at ? time.format(o.last_job_at * 1000) : '—',
@@ -213,20 +254,19 @@ function renderLedger(ledger) {
 
 function renderMyStats(stats) {
   if (!stats) return;
-  const count = value => Math.round(Number(value || 0)).toLocaleString();
-  byId('ms-credits').textContent = count(stats.credits);
-  byId('ms-jobs').textContent = count(stats.jobs_served);
-  byId('ms-generated').textContent = count(stats.tokens_generated);
+  byId('ms-credits').textContent = roundedCount(stats.credits);
+  byId('ms-jobs').textContent = roundedCount(stats.jobs_served);
+  byId('ms-generated').textContent = roundedCount(stats.tokens_generated);
   byId('ms-avg-speed').textContent =
     stats.avg_speed ? `${stats.avg_speed.toFixed(1)} tok/s` : '—';
   byId('ms-bar').textContent =
     stats.bar_tps ? `${stats.bar_tps.toFixed(1)} tok/s` : '—';
   byId('ms-fresh').textContent = stats.fresh ? 'Active' : 'Expired — contribute to refresh';
-  byId('ms-contributed').textContent = count(stats.contribution_30d);
-  byId('ms-other').textContent = count(stats.other_consumption_30d);
-  byId('ms-own').textContent = count(stats.own_consumption_30d);
-  byId('ms-allowance').textContent = count(stats.surplus_allowance);
-  byId('ms-drawn-today').textContent = count(stats.surplus_drawn_today);
+  byId('ms-contributed').textContent = roundedCount(stats.contribution_30d);
+  byId('ms-other').textContent = roundedCount(stats.other_consumption_30d);
+  byId('ms-own').textContent = roundedCount(stats.own_consumption_30d);
+  byId('ms-allowance').textContent = roundedCount(stats.surplus_allowance);
+  byId('ms-drawn-today').textContent = roundedCount(stats.surplus_drawn_today);
 }
 
 // --- Capacity + contribution panels -------------------------------------
@@ -240,19 +280,21 @@ const fmtNum = (value, digits = 0) => {
 };
 const fmtAmount = value => {
   const n = Number(value);
-  return Number.isFinite(n) ? Math.round(n).toLocaleString() : '—';
+  return Number.isFinite(n) ? roundedCount(n) : '—';
 };
+// Rounds once to the smallest unit shown, then splits, so a value just under
+// a boundary carries over: 3599.6 s is "1h 0m", never "60m" or "1h 60m".
 const fmtDuration = secs => {
   const n = Number(secs);
   if (!Number.isFinite(n) || n <= 0) return '—';
-  if (n >= 86400) {
-    const d = Math.floor(n / 86400);
-    const h = Math.round((n % 86400) / 3600);
-    return h >= 24 ? `${d + 1}d` : (h ? `${d}d ${h}h` : `${d}d`);
-  }
-  if (n >= 3600) return `${Math.floor(n / 3600)}h ${Math.round((n % 3600) / 60)}m`;
-  if (n >= 60) return `${Math.round(n / 60)}m`;
-  return `${Math.round(n)}s`;
+  const s = Math.round(n);
+  if (s < 60) return `${s}s`;
+  const m = Math.round(n / 60);
+  if (m < 60) return `${m}m`;
+  if (m < 24 * 60) return `${Math.floor(m / 60)}h ${m % 60}m`;
+  const h = Math.round(n / 3600);
+  const d = Math.floor(h / 24);
+  return h % 24 ? `${d}d ${h % 24}h` : `${d}d`;
 };
 
 function renderCapacity(capacity) {
@@ -317,16 +359,18 @@ function renderAdminContribution(contribution) {
   if (abuseRow) {
     abuseRow.replaceChildren();
     const abuse = contribution.abuse && typeof contribution.abuse === 'object' ? contribution.abuse : {};
+    // The hub's counts (AbuseMonitor::summary_json) sit under abuse.summary.
+    // Self-service is normal use, not a warning, so it shows muted.
+    const summary = abuse.summary && typeof abuse.summary === 'object' ? abuse.summary : {};
     let any = false;
-    for (const [key, label] of [
-      ['duplicates', 'Duplicates'],
-      ['self_service', 'Self-service'],
-      ['reciprocal_pairs', 'Reciprocal pairs'],
-      ['disposable_accounts', 'Disposable accounts'],
+    for (const [key, label, style] of [
+      ['duplicate_count', 'Duplicates', 'warning'],
+      ['open_flags', 'Open flags', 'warning'],
+      ['self_service_count', 'Self-service', 'muted'],
     ]) {
-      const count = Number(abuse[key]);
+      const count = Number(summary[key]);
       if (Number.isFinite(count) && count > 0) {
-        abuseRow.append(tag(`${label}: ${count}`, 'warning'));
+        abuseRow.append(tag(`${label}: ${count}`, style));
         any = true;
       }
     }
@@ -576,12 +620,14 @@ function renderTimeAllocation(alloc) {
   }
 }
 
+// Owners sign in with their email, so an owner without one is flagged: the
+// Reset password button can add it.
 function renderOwners(owners) {
   const rows = owners.map(owner => {
     const reset = document.createElement('button');
     reset.className = 'secondary';
-    reset.textContent = 'Reset password';
-    reset.addEventListener('click', () => resetPassword(owner.name));
+    reset.textContent = owner.email ? 'Reset password' : 'Add email';
+    reset.addEventListener('click', () => resetPassword(owner.name, owner.email));
     const del = document.createElement('button');
     del.className = 'secondary danger';
     del.style.marginLeft = '6px';
@@ -589,9 +635,12 @@ function renderOwners(owners) {
     del.addEventListener('click', () => removeOwner(owner.name));
     const actions = document.createElement('span');
     actions.append(reset, del);
-    return row([owner.name, time.format(owner.created_at * 1000), actions]);
+    const email = document.createElement('span');
+    email.textContent = owner.email || 'None, so they cannot sign in';
+    if (!owner.email) email.className = 'muted';
+    return row([owner.name, email, time.format(owner.created_at * 1000), actions]);
   });
-  if (!rows.length) rows.push(emptyRow('No owners yet. Add one below.', 3));
+  if (!rows.length) rows.push(emptyRow('No owners yet. Add one below.', 4));
   byId('owner-rows').replaceChildren(...rows);
 }
 
@@ -628,11 +677,17 @@ function renderKeys(keys, owners) {
 function updateModels() {
   const workers = lastStatus?.workers || [];
   const select = byId('model');
-  const previous = select.value;
   const names = [...new Set(workers.flatMap(worker => worker.models))].sort();
-  select.replaceChildren(...names.map(name => new Option(name, name)));
-  if (!names.length) select.append(new Option('No models online', ''));
-  if (names.includes(previous)) select.value = previous;
+  // This runs on every 3 s poll. Rebuilding an unchanged list would close an
+  // open dropdown, so only rebuild when the names change.
+  const fingerprint = names.join('\n');
+  if (select.dataset.models !== fingerprint) {
+    const previous = select.value;
+    select.dataset.models = fingerprint;
+    select.replaceChildren(...names.map(name => new Option(name, name)));
+    if (!names.length) select.append(new Option('No models online', ''));
+    if (names.includes(previous)) select.value = previous;
+  }
   byId('send').disabled = !names.length || Boolean(generation);
 }
 
@@ -712,14 +767,32 @@ function activitySpeedCell(item) {
 }
 
 // Humanized selection timing (ms): under 1000 ms stays as-is with one decimal;
-// at/above 1000 rolls to seconds — mirrors the fmtRate threshold pattern.
+// at/above 1000 rolls to seconds. Like fmtRate, the threshold is tested on the
+// rounded text, so 999.96 reads "1 s", not "1000.0 ms".
 function fmtMs(value) {
   if (!Number.isFinite(value) || value < 0) return null;
-  if (value >= 1000) {
-    const s = value / 1000;
-    return `${s % 1 === 0 ? s.toFixed(0) : s.toFixed(1)} s`;
+  const text = value.toFixed(1);
+  if (Number(text) < 1000) return `${text} ms`;
+  return `${Number((value / 1000).toFixed(1))} s`;
+}
+
+// Worker cell: the name of the worker that served (or failed) the request.
+// The entry carries the name on current hubs; an older hub sends only the
+// id, so look it up among connected workers. A worker that has since gone
+// shows a short id, with the full id on hover.
+function activityWorkerCell(item, workers) {
+  const id = item.worker;
+  if (!id) return '—';
+  const cell = document.createElement('span');
+  cell.title = id;
+  const name = item.worker_name || workers.find(worker => worker.id === id)?.name;
+  if (name) {
+    cell.textContent = name;
+  } else {
+    cell.textContent = id.slice(0, 8);
+    cell.title = `${id} (no longer connected)`;
   }
-  return `${value.toFixed(1)} ms`;
+  return cell;
 }
 
 // "Find" cell: worker-selection time (acceptance -> assignment, includes any
@@ -802,7 +875,9 @@ function activityCacheCell(item) {
 // pinned to that backend. Numbers update on every dashboard refresh (2s).
 function fmtTokens(value) {
   const n = Number(value || 0);
-  return n >= 1000 ? `${(n / 1000).toFixed(1)}k` : n.toLocaleString();
+  if (n < 1000) return n.toLocaleString();
+  const k = (n / 1000).toFixed(1);
+  return Number(k) < 1000 ? `${k}k` : `${(n / 1e6).toFixed(1)}M`;
 }
 
 function renderCacheTable(workers) {
@@ -1136,7 +1211,7 @@ function render(data) {
     const activityRows = (data.activity || []).map(item => row([
       time.format(item.timestamp * 1000), activityModelCell(item), activitySpeedCell(item),
       item.caller || 'guest', clientChip(item.client, item.cache_key),
-      item.worker || '—',
+      activityWorkerCell(item, workers),
       tag(String(item.status), item.status >= 300 ? 'warning' : ''),
       `${(item.ms || 0).toLocaleString()} ms`,
       activityFindCell(item), activityCacheCell(item),
@@ -1171,7 +1246,7 @@ function render(data) {
   const activityRows = (data.activity || []).map(item => row([
     time.format(item.timestamp * 1000), activityModelCell(item), activitySpeedCell(item),
     item.caller || 'guest', clientChip(item.client, item.cache_key),
-    item.worker || '—',
+    activityWorkerCell(item, workers),
     tag(String(item.status), item.status >= 300 ? 'warning' : ''),
     `${(item.ms || 0).toLocaleString()} ms`,
     activityFindCell(item), activityCacheCell(item),
@@ -1185,6 +1260,9 @@ function renderWorkerTable(workers, data) {
   const workerRows = workers.map(worker => {
     const suspendedLeft = worker.suspended_remaining_secs || 0;
     const failed = worker.failures || 0;
+    // Timeouts in a row (absent on old relays): the backend sent nothing
+    // for 5 min. One is allowed as a long query; more count as failures.
+    const timedOut = worker.timeouts || 0;
     const pill = document.createElement('button');
     pill.type = 'button';
     let pillClass = 'worker-toggle';
@@ -1204,6 +1282,13 @@ function renderWorkerTable(workers, data) {
       pillClass += ' bad';
       pillText = `Bad (${failed})`;
       pillTitle = `${failed} consecutive failed job(s) — suspends after 3. One healthy job clears it.`;
+    } else if (timedOut > 0) {
+      pillText = 'Online (timed out)';
+      pillTitle = 'The last job got no answer for 5 min. Another timeout in a row counts as a failure. ' +
+        'One healthy job clears it.';
+    }
+    if (timedOut > 1 && !worker.paused) {
+      pillTitle += ` ${timedOut} timeouts in a row.`;
     }
     pill.className = pillClass;
     pill.textContent = pillText;
@@ -1237,7 +1322,7 @@ function renderWorkerTable(workers, data) {
         lastReq = time.format(worker.last_request * 1000);
       }
     }
-    const lastCell = document.createElement('td');
+    const lastCell = document.createElement('span');
     lastCell.textContent = lastReq;
     if (lastReqTitle) lastCell.title = lastReqTitle;
     // Models cell: each model gets a tri-state vision badge —
@@ -1320,9 +1405,14 @@ function renderWorkerTable(workers, data) {
   byId('worker-rows').replaceChildren(...workerRows);
 }
 
-async function refresh() {
-  if (refreshPending) return;
-  refreshPending = true;
+// Load /api/status and show the console. A call while a load is in flight
+// shares that load instead of starting a second one.
+function refresh() {
+  refreshing ??= loadStatus().finally(() => { refreshing = null; });
+  return refreshing;
+}
+
+async function loadStatus() {
   const epoch = sessionEpoch;
   try {
     const response = await api('/api/status', { signal: AbortSignal.timeout(15000) });
@@ -1344,8 +1434,17 @@ async function refresh() {
     setText('connection', 'Live');
   } catch (error) {
     if (epoch !== sessionEpoch) return;
-    if (error.status === 401) loggedOut();
-    else if (!byId('signin').hidden) {
+    if (error.status === 401) {
+      // The session ended under the console (a password reset, or signed
+      // out elsewhere): say so on the sign-in card instead of dropping them
+      // on the landing page with no reason. Already signed out (landing
+      // page or sign-in card): leave the page alone, they may be typing.
+      if (!byId('console').hidden) {
+        loggedOut();
+        showSignin();
+        setText('login-error', 'You were signed out. Sign in again to continue.');
+      }
+    } else if (!byId('signin').hidden) {
       setText('login-error', 'Relay temporarily unavailable.');
     } else if (byId('console').hidden) {
       showLanding();
@@ -1353,8 +1452,6 @@ async function refresh() {
       byId('connection').classList.add('stale');
       setText('connection', 'Reconnecting');
     }
-  } finally {
-    refreshPending = false;
   }
 }
 
@@ -1367,23 +1464,32 @@ async function removeOwner(name) {
   } catch (error) { setText('owner-feedback', error.message); }
 }
 
-async function resetPassword(name) {
+async function resetPassword(name, currentEmail) {
+  let email = currentEmail;
+  if (!email) {
+    email = prompt(`${name} has no email, so they cannot sign in. Email to sign in with:`)?.trim();
+    if (!email) return;
+  }
   const password = prompt(`New password for ${name} (8+ characters):`);
   if (!password) return;
   try {
     await api(`/api/owners/${encodeURIComponent(name)}/password`, {
       method: 'POST', headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ password }),
+      body: JSON.stringify(currentEmail ? { password } : { password, email }),
     });
-    setText('owner-feedback', `Password reset for ${name}.`);
+    setText('owner-feedback', `Password reset for ${name}. They sign in as ${email}.`);
+    if (!currentEmail) await refresh();
   } catch (error) { setText('owner-feedback', error.message); }
 }
 
 byId('login').addEventListener('submit', async event => {
   event.preventDefault();
-  const button = event.submitter;
+  // submitter is null for form.requestSubmit() with no argument (some
+  // password managers do this) and missing in Safari before 15.4.
+  const button = event.submitter || byId('login-submit');
   button.disabled = true;
   setText('login-error', '');
+  byId('signin-resend-verify').hidden = true;
   try {
     if (loginMode === 'signup') {
       const email = byId('login-email').value.trim();
@@ -1410,6 +1516,10 @@ byId('login').addEventListener('submit', async event => {
       done.hidden = false;
       setText('signup-done-msg', result.message
         || 'Account created. Check your email and click the verification link to sign in.');
+      // No session until the email is verified: stop here so the message
+      // stays up. Polling /api/status now would 401 and show the landing page.
+      byId('password').value = '';
+      return;
     } else {
       // Sign in: email + password. When the password is the shared dashboard
       // password the server issues a full admin session regardless of email.
@@ -1427,9 +1537,14 @@ byId('login').addEventListener('submit', async event => {
       const me = await (await fetch('/api/me')).json();
       if (me.authenticated) applyRole(me.role, me.owner);
     } catch { /* identity resolves on first status poll */ }
+    // A load that began before this sign-in has no session to show. Let it
+    // finish, then load the console with the new one.
+    await refreshing;
     await refresh();
   } catch (error) {
     setText('login-error', error.message);
+    // Right password, email not verified yet: offer a fresh link here.
+    byId('signin-resend-verify').hidden = error.code !== 'email_not_verified';
   } finally {
     button.disabled = false;
   }
@@ -1451,10 +1566,13 @@ document.addEventListener('click', event => {
 });
 
 // Dynamic signin-card buttons ("Resend verification email", "Back to sign in")
-// are created after page load, so direct listeners never find them — the old
-// byId('resend-verify')?.addEventListener() silently no-opped because the
-// button didn't exist yet, and "Back to sign in" had no handler at all.
-// Both are now handled via delegation. Dec 18.
+// are created after page load, so direct listeners never find them. The old
+// byId('resend-verify')?.addEventListener() silently did nothing because the
+// button did not exist yet, and "Back to sign in" had no handler at all.
+// Both are handled by delegation (Dec 18). There are two resend buttons: one
+// on the after-sign-up panel and one on the sign-in form, shown when a
+// sign-in is refused because the email is not verified. Each reports into
+// the message next to it.
 document.addEventListener('click', async event => {
   const button = event.target.closest('button');
   if (!button) return;
@@ -1465,7 +1583,9 @@ document.addEventListener('click', async event => {
     setText('login-error', '');
     return;
   }
-  if (button.id !== 'resend-verify') return;
+  const feedback = { 'resend-verify': 'signup-done-msg',
+    'signin-resend-verify': 'login-error' }[button.id];
+  if (!feedback) return;
   // Resend verification: re-uses the email typed on the login form.
   button.disabled = true;
   try {
@@ -1474,9 +1594,9 @@ document.addEventListener('click', async event => {
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({ email }),
       signal: AbortSignal.timeout(30000) })).json();
-    setText('signup-done-msg', result.message || 'Verification email sent.');
+    setText(feedback, result.message || 'Verification email sent.');
   } catch (error) {
-    setText('signup-done-msg', error.message);
+    setText(feedback, error.message);
   } finally {
     button.disabled = false;
   }
@@ -1523,11 +1643,12 @@ byId('owner-form').addEventListener('submit', async event => {
   event.preventDefault();
   setText('owner-feedback', '');
   try {
+    const email = byId('owner-email').value.trim();
     await api('/api/owners', { method: 'POST', headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ name: byId('owner-name').value, password: byId('owner-password').value }) });
-    byId('owner-name').value = '';
-    byId('owner-password').value = '';
-    setText('owner-feedback', 'Owner added.');
+      body: JSON.stringify({ name: byId('owner-name').value, email,
+        password: byId('owner-password').value }) });
+    for (const id of ['owner-name', 'owner-email', 'owner-password']) byId(id).value = '';
+    setText('owner-feedback', `Owner added. They sign in as ${email}.`);
     await refresh();
   } catch (error) { setText('owner-feedback', error.message); }
 });
@@ -1694,7 +1815,7 @@ byId('playground-form').addEventListener('submit', async event => {
         messages: [{ role: 'user', content: byId('prompt').value }] }),
     });
     const body = await response.json().catch(() => null);
-    if (!response.ok) throw new Error(body?.error?.message || `Request failed (${response.status}).`);
+    if (!response.ok) throw new Error(errorMessage(body, `Request failed (${response.status}).`));
     if (epoch === sessionEpoch) {
       setText('completion', body?.choices?.[0]?.message?.content || '(Empty response)');
     }
@@ -1760,5 +1881,68 @@ showSection();
   }
 }
 
-refresh();
-setInterval(() => { if (!byId('console').hidden || byId('signin').hidden) refresh(); }, 3000);
+// Poll /api/status while the console is up. Each status build costs the hub
+// lock time, so a hidden tab does not poll (it refreshes as soon as it is
+// shown again), and a slow status build pushes the next poll further out.
+// A refresh rebuilds the tables, which clears a text selection (a worker id
+// being copied) and drops a click whose button is replaced between mouse
+// down and up, so a tick waits while text is selected or the pointer is down.
+function startPolling() {
+  const POLL_MS = 3000;
+  const POLL_MAX_MS = 30000;
+  // A press whose release never arrives (it ended outside the window) holds
+  // polling this long at most.
+  const PRESS_MAX_MS = 10000;
+  let timer = null;
+  let polling = false;
+  let pressedAt = null;
+  const wanted = () => !byId('console').hidden;
+  const selecting = () => document.getSelection?.()?.isCollapsed === false;
+  const pressed = () => pressedAt !== null && Date.now() - pressedAt < PRESS_MAX_MS;
+  document.addEventListener('pointerdown', () => { pressedAt = Date.now(); }, true);
+  document.addEventListener('pointerup', () => { pressedAt = null; }, true);
+  document.addEventListener('pointercancel', () => { pressedAt = null; }, true);
+  const poll = async () => {
+    clearTimeout(timer);
+    timer = null;
+    if (polling || document.hidden) return;
+    polling = true;
+    let delay = POLL_MS;
+    try {
+      if (wanted() && selecting()) {
+        setText('connection', 'Paused while text is selected');
+      } else if (wanted() && !pressed()) {
+        const started = Date.now();
+        await refresh();
+        delay = Math.min(POLL_MAX_MS, Math.max(POLL_MS, (Date.now() - started) * 3));
+      }
+    } finally {
+      polling = false;
+      if (!document.hidden) timer = setTimeout(poll, delay);
+    }
+  };
+  document.addEventListener('visibilitychange', () => {
+    if (document.hidden) {
+      clearTimeout(timer);
+      timer = null;
+    } else {
+      poll();
+    }
+  });
+  if (!document.hidden) timer = setTimeout(poll, POLL_MS);
+}
+
+// First load: ask who is signed in. /api/me answers 200 either way, so a
+// signed-out visitor stays on the landing page without a 401 from
+// /api/status. A signed-in one goes straight to the console.
+async function start() {
+  try {
+    const me = await (await fetch('/api/me', { signal: AbortSignal.timeout(5000) })).json();
+    if (!me.authenticated) return;
+    applyRole(me.role, me.owner);
+  } catch { /* hub unreachable: refresh() reports it */ }
+  await refresh();
+}
+
+start();
+startPolling();

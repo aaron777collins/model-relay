@@ -45,14 +45,17 @@
 //! disconnect/pause/suspend. All timestamps are explicit epoch seconds, so
 //! the store is fully synchronous and correct for arbitrary injected
 //! timestamps (tests inject timestamps directly — no sleeps).
+//!
+//! Mutations change memory only. The shared saver (`crate::persist`) writes
+//! the file, which can reach tens of MB, every few seconds off the runtime.
 
-use std::fs;
-use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::path::Path;
 use std::sync::Mutex;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use serde::{Deserialize, Serialize};
+
+use crate::persist::{self, Flush, IfUnreadable, JsonFile};
 
 /// Default rolling window length in seconds (7 days).
 pub const AVAILABILITY_WINDOW_SECS_DEFAULT: f64 = 604_800.0;
@@ -62,16 +65,19 @@ pub const DISCONNECT_GRACE_SECS_DEFAULT: f64 = 300.0;
 /// Hard cap on retained segments. Over the cap, oldest-ended first is
 /// pruned on save; open segments are never pruned.
 pub const AVAILABILITY_MAX_SEGMENTS: usize = 200_000;
-/// Minimum wall-clock interval between rebase-triggered full-file persists.
-/// The 15s availability ticker rebase-fires EVERY eligible worker, and a
-/// full-file write per worker per round is ~8 x 21 MB / 15 s of write
-/// amplification at Dec 2026 segment volume. A crash between throttled
-/// persists loses at most one interval of rebase tps on the open segment —
-/// irrelevant to scoring. begin/end (real state transitions) always persist.
-pub const REBASE_PERSIST_INTERVAL_MS: u64 = 60_000;
 /// Closed segments whose end is older than window + this margin are dropped
 /// on save (30-day audit margin).
 const AUDIT_MARGIN_SECS: f64 = 30.0 * 86400.0;
+/// A rebase whose tps is within this fraction of the open segment's tps
+/// keeps the open segment. Measured speed wobbles a little after every job,
+/// and a new segment per wobble grows the store without changing any score
+/// by more than this fraction.
+const REBASE_TPS_TOLERANCE: f64 = 0.02;
+/// A rebase never splits an open segment younger than this, so a busy worker
+/// whose average moves after every job adds at most one segment a minute
+/// instead of one per 15 s tick. Starting or stopping to earn (tps to or
+/// from 0) is applied at once.
+const REBASE_MIN_SEGMENT_SECS: f64 = 60.0;
 
 fn now() -> f64 {
     SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_secs_f64()).unwrap_or_default()
@@ -84,6 +90,41 @@ fn sanitize_tps(tps: f64) -> f64 {
     } else {
         0.0
     }
+}
+
+/// Should a rebase to `tps` at `ts` close the open segment (`open_tps` since
+/// `open_start`) and start a new one?
+fn rebase_is_material(open_tps: f64, open_start: f64, tps: f64, ts: f64) -> bool {
+    if (open_tps > 0.0) != (tps > 0.0) {
+        return true;
+    }
+    if ts - open_start < REBASE_MIN_SEGMENT_SECS {
+        return false;
+    }
+    (tps - open_tps).abs() > REBASE_TPS_TOLERANCE * open_tps
+}
+
+/// Merge back-to-back segments of the same worker that have the same tps.
+/// Scores and uptime are unchanged. Stores written before tick() coalesced
+/// hold one segment per 15 s tick, and this shrinks them on load.
+fn merge_contiguous(segments: &mut Vec<AvailSegment>) {
+    segments.sort_by(|a, b| {
+        (&a.owner, &a.name).cmp(&(&b.owner, &b.name)).then(a.start.total_cmp(&b.start))
+    });
+    let mut merged: Vec<AvailSegment> = Vec::with_capacity(segments.len());
+    for seg in segments.drain(..) {
+        if let Some(last) = merged.last_mut()
+            && last.owner == seg.owner
+            && last.name == seg.name
+            && last.tps == seg.tps
+            && last.end == Some(seg.start)
+        {
+            last.end = seg.end;
+            continue;
+        }
+        merged.push(seg);
+    }
+    *segments = merged;
 }
 
 /// One eligible-time interval for one worker. `(owner, name)` is the dedupe
@@ -146,17 +187,27 @@ pub struct UptimeInfo {
 #[derive(Default)]
 struct Inner {
     data: AvailData,
-    dirty: bool,
 }
 
 pub struct AvailabilityStore {
-    path: PathBuf,
+    file: JsonFile,
     window_secs: f64,
     grace_secs: f64,
     max_segments: usize,
     inner: Mutex<Inner>,
-    /// Epoch-ms of the last full-file persist (rebase throttle).
-    last_persist_ms: AtomicU64,
+}
+
+/// The window and grace settings read through `get`; a missing,
+/// unparseable or non-positive value keeps its default.
+fn window_and_grace(get: impl Fn(&str) -> Option<String>) -> (f64, f64) {
+    let secs = |name: &str, default: f64| {
+        get(name)
+            .and_then(|v| v.trim().parse::<f64>().ok())
+            .filter(|v| *v > 0.0)
+            .unwrap_or(default)
+    };
+    (secs("RELAY_AVAILABILITY_WINDOW_SECS", AVAILABILITY_WINDOW_SECS_DEFAULT),
+     secs("RELAY_DISCONNECT_GRACE_SECS", DISCONNECT_GRACE_SECS_DEFAULT))
 }
 
 impl AvailabilityStore {
@@ -164,16 +215,7 @@ impl AvailabilityStore {
     /// - RELAY_AVAILABILITY_WINDOW_SECS (f64 > 0, else default 7 days)
     /// - RELAY_DISCONNECT_GRACE_SECS (f64 > 0, else default 5 minutes)
     pub fn open(path: impl AsRef<Path>) -> Result<Self, std::io::Error> {
-        let window_secs = std::env::var("RELAY_AVAILABILITY_WINDOW_SECS")
-            .ok()
-            .and_then(|v| v.trim().parse::<f64>().ok())
-            .filter(|v| *v > 0.0)
-            .unwrap_or(AVAILABILITY_WINDOW_SECS_DEFAULT);
-        let grace_secs = std::env::var("RELAY_DISCONNECT_GRACE_SECS")
-            .ok()
-            .and_then(|v| v.trim().parse::<f64>().ok())
-            .filter(|v| *v > 0.0)
-            .unwrap_or(DISCONNECT_GRACE_SECS_DEFAULT);
+        let (window_secs, grace_secs) = window_and_grace(|name| std::env::var(name).ok());
         Self::open_with_config(path, window_secs, grace_secs, AVAILABILITY_MAX_SEGMENTS)
     }
 
@@ -186,16 +228,13 @@ impl AvailabilityStore {
     ) -> Result<Self, std::io::Error> {
         let path = path.as_ref().to_path_buf();
         let store = Self {
-            path: path.clone(),
+            file: JsonFile::new(&path),
             window_secs,
             grace_secs,
             max_segments,
             inner: Mutex::new(Inner::default()),
-            last_persist_ms: AtomicU64::new(0),
         };
-        if path.exists() {
-            let text = fs::read_to_string(&path)?;
-            let mut data: AvailData = serde_json::from_str(&text)?;
+        if let Some(mut data) = persist::load_json::<AvailData>(&path, IfUnreadable::StartEmpty)? {
             // Backfill first_seen from the stored segments for stores written
             // before first_seen existed (or any gap): earliest eligible time
             // per owner is the tenure anchor.
@@ -205,7 +244,8 @@ impl AvailabilityStore {
                     *entry = seg.start;
                 }
             }
-            *store.lock() = Inner { data, dirty: false, ..Inner::default() };
+            merge_contiguous(&mut data.segments);
+            *store.lock() = Inner { data };
         }
         Ok(store)
     }
@@ -214,52 +254,16 @@ impl AvailabilityStore {
         self.inner.lock().unwrap_or_else(|e| e.into_inner())
     }
 
-    /// Atomic save: write tmp file, chmod 0600, rename over the target.
-    /// Takes a data SNAPSHOT cloned under the lock, so serialize + write
-    /// (21 MB at Dec 2026 segment volume) never blocks readers — the store
-    /// mutex previously stayed held across the whole write, stalling
-    /// /api/status availability reads for tens of seconds right after login.
-    fn persist(&self, data: &AvailData) -> Result<(), std::io::Error> {
-        if let Some(parent) = self.path.parent() {
-            fs::create_dir_all(parent)?;
-        }
-        let text = serde_json::to_string_pretty(data)?;
-        let temporary = self.path.with_extension("tmp");
-        fs::write(&temporary, text.as_bytes())?;
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            fs::set_permissions(&temporary, fs::Permissions::from_mode(0o600))?;
-        }
-        fs::rename(&temporary, &self.path)?;
-        Ok(())
+    /// Write pending changes to disk (blocking). The data is copied under
+    /// the lock and written outside it, so readers are never blocked by the
+    /// write. See `crate::persist`.
+    pub fn flush(&self) -> Result<(), std::io::Error> {
+        self.file.flush(|| self.lock().data.clone())
     }
 
-    fn now_ms() -> u64 {
-        SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .map(|d| d.as_millis() as u64)
-            .unwrap_or(0)
-    }
-
-    /// Persist immediately (real state transitions: begin/end/close_owner).
-    fn persist_now(&self, data: &AvailData) {
-        self.last_persist_ms.store(Self::now_ms(), Ordering::Relaxed);
-        let _ = self.persist(data);
-    }
-
-    /// Rebase-only persistence, throttled to REBASE_PERSIST_INTERVAL_MS: the
-    /// ticker calls tick() for every eligible worker every 15 s, and a
-    /// full-file write per call was ~170 MB / 15 s of write amplification.
-    /// An occasional racing double-persist is harmless.
-    fn persist_throttled(&self, data: &AvailData) {
-        let now_ms = Self::now_ms();
-        let last = self.last_persist_ms.load(Ordering::Relaxed);
-        if now_ms.saturating_sub(last) < REBASE_PERSIST_INTERVAL_MS {
-            return;
-        }
-        self.last_persist_ms.store(now_ms, Ordering::Relaxed);
-        let _ = self.persist(data);
+    /// Completed file writes since open.
+    pub fn disk_writes(&self) -> u64 {
+        self.file.writes()
     }
 
     /// Drop closed segments older than window + audit margin, then enforce
@@ -312,15 +316,13 @@ impl AvailabilityStore {
     /// re-registration never double-counts. `tps` sanitized: non-finite or
     /// negative => 0.0.
     pub fn begin(&self, owner: &str, name: &str, tps: f64, ts: f64) {
-        let data = self.apply_begin(owner, name, tps, ts);
-        self.persist_now(&data);
+        let mut inner = self.lock();
+        self.apply_begin(&mut inner, owner, name, sanitize_tps(tps), ts);
     }
 
-    /// Shared mutation for begin/tick. Returns a post-mutation data snapshot
-    /// so the caller can persist OUTSIDE the lock.
-    fn apply_begin(&self, owner: &str, name: &str, tps: f64, ts: f64) -> AvailData {
-        let tps = sanitize_tps(tps);
-        let mut inner = self.lock();
+    /// Shared mutation for begin/tick: close any open segment for the key at
+    /// `ts` and open a new one at `tps` (already sanitized).
+    fn apply_begin(&self, inner: &mut Inner, owner: &str, name: &str, tps: f64, ts: f64) {
         for seg in inner.data.segments.iter_mut() {
             if seg.owner == owner && seg.name == name && seg.end.is_none() {
                 seg.end = Some(ts);
@@ -338,69 +340,55 @@ impl AvailabilityStore {
         if ts < *first {
             *first = ts;
         }
-        inner.dirty = true;
+        self.file.mark_dirty();
         Self::prune(&mut inner.data.segments, self.window_secs, self.max_segments);
-        inner.data.clone()
     }
 
     /// Close the open segment for `(owner, name)` at `ts`. No-op if none
     /// open.
     pub fn end(&self, owner: &str, name: &str, ts: f64) {
-        let snapshot = {
-            let mut inner = self.lock();
-            let mut changed = false;
-            for seg in inner.data.segments.iter_mut() {
-                if seg.owner == owner && seg.name == name && seg.end.is_none() {
-                    seg.end = Some(ts);
-                    changed = true;
-                }
+        self.close_where(ts, |seg| seg.owner == owner && seg.name == name);
+    }
+
+    /// Close every open segment that `matches` at `ts`, then prune.
+    fn close_where(&self, ts: f64, matches: impl Fn(&AvailSegment) -> bool) {
+        let mut inner = self.lock();
+        let mut changed = false;
+        for seg in inner.data.segments.iter_mut() {
+            if seg.end.is_none() && matches(seg) {
+                seg.end = Some(ts);
+                changed = true;
             }
-            if !changed {
-                None
-            } else {
-                inner.dirty = true;
-                Self::prune(&mut inner.data.segments, self.window_secs, self.max_segments);
-                Some(inner.data.clone())
-            }
-        };
-        if let Some(data) = snapshot {
-            self.persist_now(&data);
+        }
+        if changed {
+            self.file.mark_dirty();
+            Self::prune(&mut inner.data.segments, self.window_secs, self.max_segments);
         }
     }
 
     /// Verified throughput rebase: close the open segment at its OLD tps,
     /// open a new one at the new tps. If none is open, behaves like `begin`.
     /// Older segments keep the tps they were scored with (no retroactive
-    /// re-benchmarking). Persistence is throttled — this fires for every
-    /// eligible worker every 15 s.
+    /// re-benchmarking). This fires for every eligible worker every 15 s, so
+    /// when the tps has not materially changed (see `rebase_is_material`) the
+    /// open segment simply keeps running and the store stays clean.
     pub fn tick(&self, owner: &str, name: &str, tps: f64, ts: f64) {
-        let data = self.apply_begin(owner, name, tps, ts);
-        self.persist_throttled(&data);
+        let tps = sanitize_tps(tps);
+        let mut inner = self.lock();
+        let open = inner.data.segments.iter()
+            .find(|s| s.owner == owner && s.name == name && s.end.is_none());
+        if let Some(seg) = open
+            && !rebase_is_material(seg.tps, seg.start, tps, ts)
+        {
+            return;
+        }
+        self.apply_begin(&mut inner, owner, name, tps, ts);
     }
 
     /// Close ALL open segments for an owner at `ts` (owner fully offline or
     /// paused — capacity reserved for private use stops earning).
     pub fn close_owner(&self, owner: &str, ts: f64) {
-        let snapshot = {
-            let mut inner = self.lock();
-            let mut changed = false;
-            for seg in inner.data.segments.iter_mut() {
-                if seg.owner == owner && seg.end.is_none() {
-                    seg.end = Some(ts);
-                    changed = true;
-                }
-            }
-            if !changed {
-                None
-            } else {
-                inner.dirty = true;
-                Self::prune(&mut inner.data.segments, self.window_secs, self.max_segments);
-                Some(inner.data.clone())
-            }
-        };
-        if let Some(data) = snapshot {
-            self.persist_now(&data);
-        }
+        self.close_where(ts, |seg| seg.owner == owner);
     }
 
     /// Score at the current instant: Σ tps × duration over the owner's
@@ -425,7 +413,7 @@ impl AvailabilityStore {
             if seg.owner != owner {
                 continue;
             }
-            if first_seen.map_or(true, |first| seg.start < first) {
+            if first_seen.is_none_or(|first| seg.start < first) {
                 first_seen = Some(seg.start);
             }
             match seg.end {
@@ -523,7 +511,7 @@ impl AvailabilityStore {
             if seg.owner != owner {
                 continue;
             }
-            if first_seen.map_or(true, |first| seg.start < first) {
+            if first_seen.is_none_or(|first| seg.start < first) {
                 first_seen = Some(seg.start);
             }
             let start = seg.start.max(cutoff);
@@ -582,36 +570,37 @@ impl AvailabilityStore {
     }
 }
 
+impl Flush for AvailabilityStore {
+    fn flush(&self) -> std::io::Result<()> {
+        AvailabilityStore::flush(self)
+    }
+}
+
+impl Drop for AvailabilityStore {
+    /// Write what the saver has not written yet.
+    fn drop(&mut self) {
+        if let Err(e) = AvailabilityStore::flush(self) {
+            tracing::warn!("availability flush on drop failed: {e}");
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::sync::{Mutex, OnceLock};
+    use crate::test_support::{InTempDir, TempDir};
+    use std::fs;
 
-    /// Serializes the tests that mutate process-wide env vars so they cannot
-    /// race each other (cargo test runs tests in parallel threads).
-    fn env_lock() -> std::sync::MutexGuard<'static, ()> {
-        static LOCK: OnceLock<Mutex<()>> = OnceLock::new();
-        LOCK.get_or_init(|| Mutex::new(()))
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-    }
-
-    fn temp_path(name: &str) -> std::path::PathBuf {
-        std::env::temp_dir().join(format!(
-            "availability-test-{name}-{}-{}.json",
-            std::process::id(),
-            now() as u64
-        ))
-    }
-
-    fn open_test(name: &str) -> AvailabilityStore {
-        AvailabilityStore::open_with_config(
-            temp_path(name),
-            AVAILABILITY_WINDOW_SECS_DEFAULT,
-            DISCONNECT_GRACE_SECS_DEFAULT,
-            AVAILABILITY_MAX_SEGMENTS,
-        )
-        .unwrap()
+    fn open_test(name: &str) -> InTempDir<AvailabilityStore> {
+        InTempDir::open(&format!("availability-{name}"), "availability", |p| {
+            AvailabilityStore::open_with_config(
+                p,
+                AVAILABILITY_WINDOW_SECS_DEFAULT,
+                DISCONNECT_GRACE_SECS_DEFAULT,
+                AVAILABILITY_MAX_SEGMENTS,
+            )
+            .unwrap()
+        })
     }
 
     // 1. score = tps x seconds over a closed segment, normalized to the full
@@ -654,8 +643,9 @@ mod tests {
     //    the custom 1h window, so normalization factor is 1.
     #[test]
     fn boundary_overlap_clips() {
+        let dir = TempDir::new("availability-clip");
         let store = AvailabilityStore::open_with_config(
-            temp_path("clip"),
+            dir.file("availability"),
             3600.0,
             DISCONNECT_GRACE_SECS_DEFAULT,
             AVAILABILITY_MAX_SEGMENTS,
@@ -871,9 +861,27 @@ mod tests {
     }
 
     // 13. Closed and open segments survive a reopen; scores stay consistent.
+    // Statistics must never stop relayd from starting.
+    #[test]
+    fn a_corrupt_availability_file_starts_empty() {
+        let dir = TempDir::new("availability-corrupt");
+        let path = dir.file("availability");
+        fs::write(&path, b"{").unwrap();
+        let store = AvailabilityStore::open_with_config(
+            &path,
+            AVAILABILITY_WINDOW_SECS_DEFAULT,
+            DISCONNECT_GRACE_SECS_DEFAULT,
+            AVAILABILITY_MAX_SEGMENTS,
+        )
+        .expect("a corrupt availability file must not block startup");
+        assert_eq!(store.segment_count(), 0);
+        assert!(!path.exists(), "the bad file must be moved aside");
+    }
+
     #[test]
     fn persistence_roundtrip() {
-        let path = temp_path("persist");
+        let dir = TempDir::new("availability-persist");
+        let path = dir.file("availability");
         let t0 = now() - 500.0;
         {
             let store = AvailabilityStore::open_with_config(
@@ -902,7 +910,6 @@ mod tests {
         let w = AVAILABILITY_WINDOW_SECS_DEFAULT;
         let score = store.score_at("alice", t0 + 300.0);
         assert!((score - 1400.0 * w / 300.0).abs() < 1.0, "score={score}");
-        let _ = fs::remove_file(&path);
     }
 
     // 15. A member online one day at 10 tps is not penalized for the six days
@@ -952,7 +959,8 @@ mod tests {
     //     segments are gone, the tenure anchor stays at the original join time.
     #[test]
     fn first_seen_persists_across_reload_and_pruning() {
-        let path = temp_path("first-seen-prune");
+        let dir = TempDir::new("availability-first-seen-prune");
+        let path = dir.file("availability");
         let old = now() - 40.0 * 86400.0; // older than window + audit margin
         {
             let store = AvailabilityStore::open_with_config(
@@ -985,7 +993,6 @@ mod tests {
         store.begin("alice", "w1", 10.0, recent);
         let score = store.score_at("alice", recent + 100.0);
         assert!((score - 1000.0).abs() < 1.0, "score={score} (factor 1 expected)");
-        let _ = fs::remove_file(&path);
     }
 
     // 19. Uptime is the wall-clock union of eligible segments over the
@@ -1058,31 +1065,298 @@ mod tests {
     // 14. Env overrides for window/grace, with fallback to defaults.
     #[test]
     fn env_overrides_window_and_grace() {
-        let _guard = env_lock();
-        unsafe {
-            std::env::set_var("RELAY_AVAILABILITY_WINDOW_SECS", "120");
-            std::env::set_var("RELAY_DISCONNECT_GRACE_SECS", "5");
-        }
-        let path = temp_path("env");
-        let store = AvailabilityStore::open(&path).unwrap();
-        assert!((store.window_secs() - 120.0).abs() < 1e-9);
-        assert!((store.grace_secs() - 5.0).abs() < 1e-9);
+        let read = |vars: &'static [(&'static str, &'static str)]| {
+            window_and_grace(move |name| {
+                vars.iter().find(|(key, _)| *key == name).map(|(_, value)| value.to_string())
+            })
+        };
+        let (window, grace) = read(&[
+            ("RELAY_AVAILABILITY_WINDOW_SECS", "120"),
+            ("RELAY_DISCONNECT_GRACE_SECS", "5"),
+        ]);
+        assert!((window - 120.0).abs() < 1e-9);
+        assert!((grace - 5.0).abs() < 1e-9);
 
-        // Unparseable values fall back to the defaults.
-        unsafe {
-            std::env::set_var("RELAY_AVAILABILITY_WINDOW_SECS", "abc");
-            std::env::set_var("RELAY_DISCONNECT_GRACE_SECS", "-1");
-        }
-        let path2 = temp_path("env2");
-        let store2 = AvailabilityStore::open(&path2).unwrap();
-        assert!((store2.window_secs() - AVAILABILITY_WINDOW_SECS_DEFAULT).abs() < 1e-9);
-        assert!((store2.grace_secs() - DISCONNECT_GRACE_SECS_DEFAULT).abs() < 1e-9);
+        // Unparseable or non-positive values fall back to the defaults.
+        let (window, grace) = read(&[
+            ("RELAY_AVAILABILITY_WINDOW_SECS", "abc"),
+            ("RELAY_DISCONNECT_GRACE_SECS", "-1"),
+        ]);
+        assert!((window - AVAILABILITY_WINDOW_SECS_DEFAULT).abs() < 1e-9);
+        assert!((grace - DISCONNECT_GRACE_SECS_DEFAULT).abs() < 1e-9);
+        assert_eq!(read(&[]), (AVAILABILITY_WINDOW_SECS_DEFAULT, DISCONNECT_GRACE_SECS_DEFAULT));
+    }
 
-        unsafe {
-            std::env::remove_var("RELAY_AVAILABILITY_WINDOW_SECS");
-            std::env::remove_var("RELAY_DISCONNECT_GRACE_SECS");
+    // 21. The 15 s ticker rebases every eligible worker. A tick with the same
+    //     tps must extend the open segment, not append a new one: one hour of
+    //     ticks used to add 240 segments per worker until the store hit its
+    //     cap and every call became a full scan plus a full clone.
+    #[test]
+    fn tick_with_unchanged_tps_keeps_one_segment() {
+        let store = open_test("tick-steady");
+        let w = AVAILABILITY_WINDOW_SECS_DEFAULT;
+        let t0 = now() - 20_000.0;
+        store.begin("alice", "w1", 10.0, t0);
+        for i in 1..=1000 {
+            store.tick("alice", "w1", 10.0, t0 + 15.0 * i as f64);
         }
-        let _ = std::fs::remove_file(&path);
-        let _ = std::fs::remove_file(&path2);
+        assert_eq!(store.segment_count(), 1, "steady ticks must not add segments");
+        let at = t0 + 15_000.0;
+        let score = store.score_at("alice", at);
+        assert!((score - 10.0 * w).abs() < 1e-3, "score={score}");
+        let u = store.uptime_at("alice", at);
+        assert!((u.up_secs - 15_000.0).abs() < 1e-6, "up={}", u.up_secs);
+    }
+
+    // 21b. The real load: 8 workers ticked every 15 s for a whole day. This
+    //      used to leave 46,080 segments a day, so the 200,000 cap was hit in
+    //      about 4.3 days and in-window history was dropped. Each worker must
+    //      keep one segment, and a full day online must read as 100% uptime.
+    #[test]
+    fn eight_workers_ticking_for_a_day_keep_one_segment_each() {
+        let store = open_test("tick-day");
+        let w = AVAILABILITY_WINDOW_SECS_DEFAULT;
+        let day = 86_400.0;
+        let t0 = now() - day - 100.0;
+        let names: Vec<String> = (0..8).map(|i| format!("w{i}")).collect();
+        for name in &names {
+            store.begin("alice", name, 10.0, t0);
+        }
+        for i in 1..=(day / 15.0) as u64 {
+            let ts = t0 + 15.0 * i as f64;
+            // Measured speed wobbles a little after each job.
+            let tps = if i % 3 == 0 { 10.1 } else { 9.95 };
+            for name in &names {
+                store.tick("alice", name, tps, ts);
+            }
+        }
+        assert_eq!(store.segment_count(), 8, "steady ticks must not add segments");
+        let at = t0 + day;
+        let u = store.uptime_at("alice", at);
+        assert!((u.pct - 100.0).abs() < 1e-6, "uptime={}%", u.pct);
+        let score = store.score_at("alice", at);
+        assert!((score - 8.0 * 10.0 * w).abs() < 1e-3, "score={score}");
+    }
+
+    // 22. Small wobble in measured tps (within the rebase tolerance) does not
+    //     split the segment either; the open segment keeps its tps.
+    #[test]
+    fn tick_within_tolerance_keeps_one_segment() {
+        let store = open_test("tick-wobble");
+        let t0 = now() - 20_000.0;
+        store.begin("alice", "w1", 10.0, t0);
+        for i in 1..=200 {
+            let tps = if i % 2 == 0 { 10.1 } else { 9.9 };
+            store.tick("alice", "w1", tps, t0 + 15.0 * i as f64);
+        }
+        assert_eq!(store.segment_count(), 1);
+    }
+
+    // 23. A real tps change opens exactly one new segment, and older time is
+    //     still scored at the old tps.
+    #[test]
+    fn tick_with_changed_tps_opens_exactly_one_segment() {
+        let store = open_test("tick-change");
+        let w = AVAILABILITY_WINDOW_SECS_DEFAULT;
+        let t0 = now() - 20_000.0;
+        store.begin("alice", "w1", 10.0, t0);
+        for i in 1..=40 {
+            store.tick("alice", "w1", 10.0, t0 + 15.0 * i as f64); // to t0+600
+        }
+        for i in 41..=80 {
+            store.tick("alice", "w1", 20.0, t0 + 15.0 * i as f64); // to t0+1200
+        }
+        assert_eq!(store.segment_count(), 2);
+        // Raw: 10 x 615 + 20 x 585 = 17_850 over 1200 s of tenure.
+        let score = store.score_at("alice", t0 + 1200.0);
+        assert!((score - 17_850.0 * w / 1200.0).abs() < 1.0, "score={score}");
+    }
+
+    // 24. A change on a segment younger than a minute waits until the segment
+    //     is a minute old, so a busy worker whose average moves after every job
+    //     still adds at most one segment a minute. Starting or stopping to
+    //     earn (tps to or from 0) applies at once.
+    #[test]
+    fn tick_rebases_at_most_once_a_minute_except_zero_crossings() {
+        let store = open_test("tick-rate");
+        let t0 = now() - 20_000.0;
+        store.begin("alice", "w1", 10.0, t0);
+        for i in 1..=40 {
+            // A different tps every tick for 10 minutes.
+            let tps = 10.0 + i as f64;
+            store.tick("alice", "w1", tps, t0 + 15.0 * i as f64);
+        }
+        let count = store.segment_count();
+        assert!((10..=11).contains(&count), "count={count}");
+
+        let store = open_test("tick-zero");
+        store.begin("bob", "w1", 0.0, t0);
+        store.tick("bob", "w1", 25.0, t0 + 15.0);
+        assert_eq!(store.segment_count(), 2, "0 -> 25 tps applies at once");
+        store.tick("bob", "w1", 0.0, t0 + 30.0);
+        assert_eq!(store.segment_count(), 3, "25 -> 0 tps applies at once");
+    }
+
+    // 25. A store written by the old ticker (one segment per 15 s tick) is
+    //     merged on open: back-to-back segments with the same key and tps
+    //     become one, and scores and uptime do not change.
+    #[test]
+    fn open_merges_back_to_back_segments_with_equal_tps() {
+        let dir = TempDir::new("availability-merge-on-open");
+        let path = dir.file("availability");
+        let w = AVAILABILITY_WINDOW_SECS_DEFAULT;
+        let t0 = now() - 50_000.0;
+        let mut segments = Vec::new();
+        for i in 0..1000 {
+            let start = t0 + 15.0 * i as f64;
+            let end = if i == 999 { None } else { Some(start + 15.0) };
+            segments.push(AvailSegment {
+                owner: "alice".into(), name: "w1".into(), tps: 10.0, start, end,
+            });
+        }
+        // A tps change and a gap must survive the merge.
+        segments.push(AvailSegment {
+            owner: "bob".into(), name: "w1".into(), tps: 5.0, start: t0, end: Some(t0 + 100.0),
+        });
+        segments.push(AvailSegment {
+            owner: "bob".into(), name: "w1".into(), tps: 7.0, start: t0 + 100.0, end: Some(t0 + 200.0),
+        });
+        segments.push(AvailSegment {
+            owner: "bob".into(), name: "w1".into(), tps: 7.0, start: t0 + 300.0, end: Some(t0 + 400.0),
+        });
+        let data = AvailData { segments, first_seen: Default::default() };
+        fs::write(&path, serde_json::to_vec(&data).unwrap()).unwrap();
+
+        let store = AvailabilityStore::open_with_config(
+            &path, w, DISCONNECT_GRACE_SECS_DEFAULT, AVAILABILITY_MAX_SEGMENTS,
+        )
+        .unwrap();
+        assert_eq!(store.segment_count(), 4, "alice merges to 1, bob keeps 3");
+        let at = t0 + 15_000.0;
+        let alice = store.score_at("alice", at);
+        assert!((alice - 10.0 * w).abs() < 1e-3, "alice={alice}");
+        assert!(store.is_online_at("alice", at), "the merged segment is still open");
+        let bob_raw = 5.0 * 100.0 + 7.0 * 100.0 + 7.0 * 100.0;
+        let bob = store.score_at("bob", at);
+        assert!((bob - bob_raw * w / 15_000.0).abs() < 1e-3, "bob={bob}");
+        let u = store.uptime_at("bob", at);
+        assert!((u.up_secs - 300.0).abs() < 1e-6, "up={}", u.up_secs);
+    }
+
+    // 27. begin, end and tick change memory only. They used to rewrite the
+    //     whole file (tens of MB at the segment cap) on every call.
+    #[test]
+    fn mutations_do_not_write_the_file() {
+        let dir = TempDir::new("availability-deferred");
+        let path = dir.file("availability");
+        let store = AvailabilityStore::open_with_config(
+            &path,
+            AVAILABILITY_WINDOW_SECS_DEFAULT,
+            DISCONNECT_GRACE_SECS_DEFAULT,
+            AVAILABILITY_MAX_SEGMENTS,
+        )
+        .unwrap();
+        let t0 = now() - 1000.0;
+        store.begin("alice", "w1", 10.0, t0);
+        store.tick("alice", "w1", 20.0, t0 + 120.0);
+        store.end("alice", "w1", t0 + 200.0);
+        store.close_owner("alice", t0 + 300.0);
+        assert!(!path.exists(), "a mutation wrote the file inline");
+        assert_eq!(store.segment_count(), 2);
+        store.flush().unwrap();
+        store.flush().unwrap();
+        assert_eq!(store.disk_writes(), 1, "a clean store is not written again");
+        // A no-op tick leaves the store clean.
+        store.begin("alice", "w1", 10.0, t0 + 400.0);
+        store.flush().unwrap();
+        store.tick("alice", "w1", 10.0, t0 + 415.0);
+        store.flush().unwrap();
+        assert_eq!(store.disk_writes(), 2);
+        drop(store);
+        let reopened = AvailabilityStore::open_with_config(
+            &path,
+            AVAILABILITY_WINDOW_SECS_DEFAULT,
+            DISCONNECT_GRACE_SECS_DEFAULT,
+            AVAILABILITY_MAX_SEGMENTS,
+        )
+        .unwrap();
+        assert_eq!(reopened.segment_count(), 3);
+        assert!(reopened.is_online("alice"));
+    }
+
+    // 28. begin and end run on the ticker's blocking thread and on worker
+    //     register and disconnect, while the saver and Drop flush. Writers
+    //     that overlapped used to share one temporary file and could publish
+    //     interleaved bytes, or an older snapshot over a newer one, and
+    //     relayd then refused to start ("cannot open availability file").
+    #[test]
+    fn concurrent_mutations_and_flushes_leave_a_file_that_reopens() {
+        let dir = TempDir::new("availability-threads");
+        let path = dir.file("availability");
+        let store = std::sync::Arc::new(
+            AvailabilityStore::open_with_config(
+                &path,
+                AVAILABILITY_WINDOW_SECS_DEFAULT,
+                DISCONNECT_GRACE_SECS_DEFAULT,
+                AVAILABILITY_MAX_SEGMENTS,
+            )
+            .unwrap(),
+        );
+        // Seed a thousand closed segments so each write takes a while.
+        let t0 = now() - 100_000.0;
+        for i in 0..1000 {
+            let ts = t0 + 3.0 * i as f64;
+            store.begin("seed", "w1", 5.0, ts);
+            store.end("seed", "w1", ts + 1.0);
+        }
+        let threads: Vec<_> = (0..8)
+            .map(|id| {
+                let store = store.clone();
+                std::thread::spawn(move || {
+                    let name = format!("w{id}");
+                    for i in 0..20 {
+                        // Gaps between segments, so nothing merges on reopen.
+                        let ts = t0 + 3.0 * i as f64;
+                        store.begin("alice", &name, 10.0, ts);
+                        store.flush().unwrap();
+                        store.end("alice", &name, ts + 1.0);
+                        store.flush().unwrap();
+                    }
+                })
+            })
+            .collect();
+        for t in threads {
+            t.join().unwrap();
+        }
+        let expected = store.segment_count();
+        assert_eq!(expected, 1000 + 8 * 20);
+        drop(std::sync::Arc::into_inner(store).unwrap());
+        let reopened = AvailabilityStore::open_with_config(
+            &path,
+            AVAILABILITY_WINDOW_SECS_DEFAULT,
+            DISCONNECT_GRACE_SECS_DEFAULT,
+            AVAILABILITY_MAX_SEGMENTS,
+        )
+        .expect("the file must parse after overlapping writes");
+        assert_eq!(reopened.segment_count(), expected, "an older snapshot landed last");
+    }
+
+    // 26. The store file is written compact. At the old segment volume the
+    //     pretty-printed file was 28 MB, about twice the compact size.
+    #[test]
+    fn persist_writes_compact_json() {
+        let dir = TempDir::new("availability-compact");
+        let path = dir.file("availability");
+        let store = AvailabilityStore::open_with_config(
+            &path,
+            AVAILABILITY_WINDOW_SECS_DEFAULT,
+            DISCONNECT_GRACE_SECS_DEFAULT,
+            AVAILABILITY_MAX_SEGMENTS,
+        )
+        .unwrap();
+        store.begin("alice", "w1", 10.0, now() - 100.0);
+        store.flush().unwrap();
+        let text = fs::read_to_string(&path).unwrap();
+        assert!(!text.contains('\n'), "expected compact JSON, got: {text}");
     }
 }

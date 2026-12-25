@@ -1,5 +1,5 @@
-use std::collections::{HashMap, VecDeque};
-use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering};
+use std::collections::{HashMap, HashSet, VecDeque};
+use std::sync::atomic::{AtomicBool, AtomicU16, AtomicU32, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
@@ -8,7 +8,7 @@ use tokio::sync::{mpsc, Notify};
 use base64::{engine::general_purpose::STANDARD, Engine as _};
 
 use crate::protocol::{
-    BENCHMARK_TOKENS, CHUNK_SIZE, OWNER_SAMPLES, RelayError, SPEED_FASTEST, ServerFrame,
+    BENCHMARK_TOKENS, MAX_FRAME, OWNER_SAMPLES, RelayError, SPEED_FASTEST, ServerFrame,
     WorkerFrame,
 };
 use crate::comms;
@@ -18,12 +18,17 @@ use crate::usage::UsageStore;
 use crate::abuse::AbuseMonitor;
 use crate::availability::AvailabilityStore;
 use crate::exchange::ExchangeStore;
+use crate::worker_state::{Retained, WorkerStateStore};
 
 pub const WAIT: Duration = Duration::from_secs(20);
 pub const REISSUE_WAIT: Duration = Duration::from_secs(8);
 pub const JOB: Duration = Duration::from_secs(600);
 /// Bad-worker detection: consecutive failures that trigger suspension.
 pub const BAD_STRIKES: u32 = 3;
+/// Worker "timeout" errors in a row that start counting as strikes. One is
+/// tolerated as a long prefill; a second in a row looks like a wedged
+/// backend, so it strikes for itself and for the first one.
+pub const TIMEOUT_STRIKES: u32 = 2;
 /// How long a bad worker is suspended (out of routing) after BAD_STRIKES
 /// consecutive failures. Decays automatically; one healthy job clears strikes.
 pub const SUSPEND_SECS: u64 = 300;
@@ -33,20 +38,130 @@ pub const SUSPEND_SECS: u64 = 300;
 pub const SUSPEND_MAX_SECS: u64 = 3600;
 /// Successive suspensions multiply by this.
 pub const SUSPEND_FACTOR: u64 = 3;
+/// How long a strike keeps a worker behind clean workers in the routing
+/// order: 7 days. Routing strikes are sticky on purpose, to keep the
+/// network healthy. Successes do not wear them off; only this long expiry,
+/// a dashboard un-pause, or a clean registration benchmark clears them.
+/// They are separate from `failures`, the run of failures in a row that
+/// drives suspension, which a real answer still resets as on main.
+pub const STRIKE_EXPIRY_SECS: u64 = 7 * 24 * 60 * 60;
+/// Most strike times a worker keeps for the routing order (the oldest is
+/// dropped past this).
+pub const RANK_STRIKES_KEPT: usize = 16;
 /// Reap leases whose worker has not reported anything for this long, so a
-/// wedged job cannot pin a worker's slot forever.
+/// wedged job cannot pin a worker's slot forever. Every Headers, Chunk and
+/// Stats frame restarts the clock, so a long answer that keeps streaming
+/// is never cut off by it.
 pub const LEASE_REAP: Duration = Duration::from_secs(315);
+/// Reap any lease older than this, even one that is still streaming: a
+/// backend that never stops generating must not hold a slot forever.
+pub const LEASE_MAX: Duration = Duration::from_secs(3600);
 pub const BENCHMARK: Duration = Duration::from_secs(90);
+/// How many of a worker's models the registration benchmark tries.
+pub const BENCHMARK_MODELS: usize = 3;
+/// A benchmark job in flight: its lease and the channel its answer comes on.
+type BenchmarkJob = (Arc<Lease>, mpsc::Receiver<Downstream>);
 /// Vision probes are tiny; a backend that cannot take them answers fast.
 pub const PROBE: Duration = Duration::from_secs(60);
+/// How often models with no vision answer yet are probed again.
+pub const VISION_RETRY: Duration = Duration::from_secs(60);
+/// Longest wait between retry probes of one model. Each retry of a model
+/// that still gave no answer waits twice as long as the one before
+/// (60s, 120s, 240s, ...) up to this, so a model that never fits in memory
+/// does not load and evict the serving model every minute.
+pub const VISION_RETRY_MAX_SECS: u64 = 3600;
+/// Vision probes in flight at once per worker: each is an image chat that
+/// can make the backend load another model.
+pub const VISION_PROBES_AT_ONCE: usize = 2;
 pub const MAX_WAITING: usize = 128;
 pub const MAX_WORKERS: usize = 128;
+/// Most cache keys the hub remembers a dashboard client number for. Every
+/// conversation brings a new key, so the least recently used one is dropped
+/// past this; a dropped key gets a fresh number if it comes back.
+pub const MAX_CLIENT_KEYS: usize = 4096;
 pub const CHANNEL_CAPACITY: usize = 64;
+/// How long one answer item waits for room in a client's full channel
+/// before the client counts as too slow. Main waited this long on the
+/// worker's frame loop; the wait now runs on its own task (see
+/// RelayCore::forward), so a client that pauses reading for a moment
+/// still gets its whole answer and the worker's other jobs never wait.
+pub const CLIENT_GRACE: Duration = Duration::from_secs(2);
+/// Most answer bytes held for one client while its channel is full.
+pub const CLIENT_BACKLOG_CAP: usize = 8 * 1024 * 1024;
 pub const MAX_SPEED: f64 = 100_000.0;
 /// Prefix-match records older than this score zero (bounded retention).
 pub const RECORD_TTL: f64 = 30.0 * 60.0;
 /// Cap on response bytes accumulated per lease for reply assembly.
 pub const REPLY_CAP: usize = 1024 * 1024;
+/// Error-hold cap: how much of an HTTP error body (status >= 400) the hub
+/// holds back while it decides whether the worker or the caller is at
+/// fault. Error bodies are small; a bigger one is released to the client
+/// as is and judged by its status alone.
+pub const ERROR_HOLD_CAP: usize = 64 * 1024;
+
+/// Phrases in a 4xx error body that mean the worker's backend failed, not
+/// that the request was bad. llama.cpp reports a CUDA out-of-memory as a
+/// 400 "invalid_request_error" (live bug, Dec 24 2026), so the status alone
+/// cannot tell the two apart. Matched case-insensitively.
+const WORKER_FAULT_MARKERS: &[&str] = &[
+    "out of memory", "cuda", "cublas", "cudnn", "failed to allocate",
+    "unable to allocate", "model is loading", "loading model", "no slots",
+    "ggml", "device-side assert", "kv cache",
+    // Ollama, when the llama.cpp process under it died.
+    "llama runner",
+    // Metal on Apple GPUs ("kIOGPUCommandBufferCallbackErrorOutOfMemory",
+    // "Insufficient Memory").
+    "outofmemory", "insufficient memory",
+];
+
+/// Who an HTTP error a worker relayed from its backend is down to.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Fault {
+    /// The worker's backend failed: strike it and fail the job over.
+    Worker,
+    /// Anything else: pass the answer to the caller untouched, with no
+    /// strike. That includes a plain 500, because llama-server answers a
+    /// bad conversation (a Jinja template error such as "Conversation
+    /// roles must alternate") with one, and 501, which means the backend
+    /// does not support what was asked.
+    Caller,
+}
+
+/// Judge an HTTP error a worker relayed from its backend.
+/// - Worker: 408, 429, 502, 503 or 504 (the backend is down, overloaded
+///   or did not answer in time), or any 4xx or 5xx whose body names a
+///   resource failure (see WORKER_FAULT_MARKERS: CUDA or Metal out of
+///   memory, a crashed runner).
+/// - Caller: everything else, a plain 500 and 501 included, and every
+///   other 4xx (a plain 400 invalid request, 401, 404, 413, 422).
+pub fn judge_error(status: u16, body: &[u8]) -> Fault {
+    if !(400..=599).contains(&status) {
+        return Fault::Caller;
+    }
+    if matches!(status, 408 | 429 | 502 | 503 | 504) {
+        return Fault::Worker;
+    }
+    let text = String::from_utf8_lossy(body).to_ascii_lowercase();
+    if WORKER_FAULT_MARKERS.iter().any(|marker| text.contains(marker)) {
+        return Fault::Worker;
+    }
+    Fault::Caller
+}
+
+/// True when an HTTP error a worker relayed from its backend is certainly
+/// the worker's fault (see judge_error).
+pub fn is_worker_fault(status: u16, body: &[u8]) -> bool {
+    judge_error(status, body) == Fault::Worker
+}
+
+/// True for the statuses a backend uses to refuse a vision probe because
+/// the model takes no images: 400, 404, 415 or 422. The body still has to
+/// pass is_worker_fault (a CUDA out-of-memory is also a 400). Any other
+/// status, 401 and 403 included, refuses text requests too, so it says
+/// nothing about vision.
+fn refuses_images(status: u16) -> bool {
+    matches!(status, 400 | 404 | 415 | 422)
+}
 
 // --- Contribution / exchange system (design Dec 21 2026, earned-credit priority) --
 // Earned Credits are a PERMANENT owned balance (they never expire) and a
@@ -98,8 +213,8 @@ fn preempt_cooldown_ms() -> u64 {
 pub const OWNER_AFFINITY_SECS: f64 = 600.0;
 
 /// The configured owner-affinity window in milliseconds, read from
-/// `RELAY_OWNER_AFFINITY_SECS` when set (invalid values fall back to the
-/// default).
+/// `RELAY_OWNER_AFFINITY_SECS` once, when the core is built (invalid values fall back
+/// to the default).
 fn owner_affinity_ms() -> u64 {
     std::env::var("RELAY_OWNER_AFFINITY_SECS")
         .ok()
@@ -117,8 +232,8 @@ fn owner_affinity_ms() -> u64 {
 pub const PREEMPT_HOLD_SECS: f64 = 5.0;
 
 /// The configured preemption slot-hold in milliseconds, read from
-/// `RELAY_PREEMPT_HOLD_SECS` when set (invalid values fall back to the
-/// default).
+/// `RELAY_PREEMPT_HOLD_SECS` once, when the core is built (invalid values fall back
+/// to the default).
 fn preempt_hold_ms() -> u64 {
     std::env::var("RELAY_PREEMPT_HOLD_SECS")
         .ok()
@@ -168,8 +283,9 @@ pub struct CallerLoad {
 }
 
 /// Live network-capacity snapshot for the dashboard (contribution system).
-/// `available_tok_s` weights each unpaused worker's measured throughput by its
-/// free slots, so it reflects capacity actually usable right now.
+/// Paused and suspended workers count as online only. `total_tok_s` weights
+/// each routable worker's measured throughput by its slots, and
+/// `available_tok_s` by its free slots, so "free" can never exceed the total.
 #[derive(Debug, Clone, Copy, Default, serde::Serialize)]
 pub struct CapacityInfo {
     pub workers_online: usize,
@@ -201,13 +317,48 @@ enum AvailTick {
 enum TerminalKind {
     End,
     /// `budget: true` = the worker reported this failure as a time-budget
-    /// expiry on an otherwise-healthy job (reason "timeout": a long query,
-    /// typically a large fresh prefill). Not a broken-backend failure, so
-    /// it must not count toward suspension. `reason` is the worker's raw
+    /// expiry (reason "timeout": no bytes from the backend for 300s). One
+    /// may be a long query (a large fresh prefill), so it does not strike;
+    /// a run of them is a wedged backend and does (see note_timeout).
+    /// `reason` is the worker's raw
     /// reason string (None for old workers): it feeds the comms outcome
     /// and the hang-failure tracker verbatim.
-    Error { budget: bool, reason: Option<String> },
+    /// `reply` is the backend's own HTTP error reply, when the worker sent
+    /// it (see WorkerFrame::Error): the answer of last resort for a job
+    /// that cannot fail over.
+    Error { budget: bool, reason: Option<String>, reply: Option<HeldResponse> },
     Cancelled,
+}
+
+/// True when a member using `used` slots is still under its fair `share`.
+/// Shares are float fractions of capacity, so a share that is a whole
+/// number in exact maths can come out a hair above it (a third of 9 as
+/// 3.0000000000000004); the margin stops that admitting a member already
+/// at its share.
+fn below_share(used: usize, share: f64) -> bool {
+    (used as f64) + 1e-9 < share
+}
+
+/// One place in the relay's wait queue, counted in `RelayCore::waiting`.
+/// Dropping it gives the place back, so a queued request that wakes up,
+/// times out, or is dropped because its client disconnected leaves the
+/// queue exactly once.
+struct QueuePlace<'a>(&'a AtomicUsize);
+
+impl<'a> QueuePlace<'a> {
+    /// Take a place, or None when MAX_WAITING requests already wait.
+    fn take(waiting: &'a AtomicUsize) -> Option<Self> {
+        // Count first, then check: a refused place is dropped here, which
+        // takes its count back off.
+        let place = QueuePlace(waiting);
+        (waiting.fetch_add(1, Ordering::Relaxed) < MAX_WAITING).then_some(place)
+    }
+}
+
+impl Drop for QueuePlace<'_> {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::Relaxed);
+    }
 }
 
 enum Choice {
@@ -253,11 +404,37 @@ pub enum Downstream {
     Headers { status: u16, content_type: String },
     Chunk(Vec<u8>),
     End,
-    Moved,
+    /// The request was reissued on another worker (failover or owner
+    /// recall). Carries the replacement lease, so the api layer attributes
+    /// the response, the activity entry and its stats to the worker that
+    /// actually serves it, and cancels the right job if the client leaves.
+    Moved(Arc<Lease>),
     Failed(RelayError),
 }
 
+/// A worker's complete HTTP error response, held back by error-hold. When
+/// failover finds no other worker, the caller gets this instead of a
+/// generic 502, so the backend's own message (e.g. "cudaMemGetInfo: out of
+/// memory") still reaches them.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct HeldResponse {
+    status: u16,
+    content_type: String,
+    body: Vec<u8>,
+}
+
+/// Answer items waiting, in order, for room in a client's full channel.
+#[derive(Default)]
+struct Backlog {
+    items: std::collections::VecDeque<Downstream>,
+    bytes: usize,
+    /// A task is delivering `items`; new items queue behind them.
+    draining: bool,
+}
+
 pub struct Session {
+    /// Items that found `tx` full, waiting for room (see RelayCore::forward).
+    backlog: Mutex<Backlog>,
     pub caller: Option<String>,
     pub key_id: Option<String>,
     pub min_context: u64,
@@ -292,6 +469,12 @@ pub struct Session {
     /// bounds how many reissues a single request may burn
     /// (RELAY_FAILOVER_ATTEMPTS, default 2).
     pub attempts: AtomicU32,
+    /// Ids of every worker this session has been leased to. A reissue
+    /// (failover or owner recall) never goes back to one of them, so a
+    /// request with two bad workers does not bounce A, B, A and strike the
+    /// same machine twice. Filled in `lease_locked`; empty on the first
+    /// `reserve`, so first routing is unaffected.
+    pub tried: Mutex<HashSet<String>>,
     /// Stable signature of this query (comms::query_signature over cache
     /// key + model + body), computed once here. Identical retries and
     /// failover reissues of the same query share it, powering cross-worker
@@ -335,6 +518,7 @@ impl Session {
     }
 
     /// Like `new`, but with an explicit worker pin (dashboard chat popup).
+    #[allow(clippy::too_many_arguments)]
     pub fn with_pin(
         pinned: Option<String>,
         caller: Option<String>,
@@ -355,6 +539,7 @@ impl Session {
         let sig = comms::query_signature(cache_key.as_deref(), &model, &body);
         let request_text = comms::extract_request_text(&body, 8192);
         let session = Arc::new(Self {
+            backlog: Mutex::new(Backlog::default()),
             caller,
             key_id,
             min_context,
@@ -370,6 +555,7 @@ impl Session {
             pinned,
             preempted: AtomicBool::new(false),
             attempts: AtomicU32::new(0),
+            tried: Mutex::new(HashSet::new()),
             sig,
             request_text,
             stats_optin,
@@ -393,11 +579,50 @@ pub struct SelectionTiming {
     pub cache_ms: Option<f64>,
 }
 
+/// Send a session the item that ends its answer (End or Failed). The
+/// channel is full when the client is behind, so the item then waits for
+/// room on its own task instead of being dropped: a client that catches up
+/// must still learn how its answer ended, or its stream would wait forever.
+/// The wait ends when the client reads or goes away (its receiver drops).
+fn send_last(session: &Session, item: Downstream) {
+    {
+        let mut backlog = session.backlog.lock().unwrap_or_else(|e| e.into_inner());
+        if backlog.draining {
+            // Content is still waiting for room: this goes after it.
+            backlog.items.push_back(item);
+            return;
+        }
+    }
+    if let Err(mpsc::error::TrySendError::Full(item)) = session.tx.try_send(item) {
+        let tx = session.tx.clone();
+        tokio::spawn(async move {
+            let _ = tx.send(item).await;
+        });
+    }
+}
+
 fn selection_timing(find_start: Instant, queue_ms: f64, cache_ms: Option<f64>) -> SelectionTiming {
     SelectionTiming {
         select_ms: find_start.elapsed().as_secs_f64() * 1000.0,
         queue_ms,
         cache_ms,
+    }
+}
+
+/// Fill activity entry `id` (0 = none) with a job's Stats values and the
+/// lease's selection timing. Applying it twice is harmless.
+fn enrich_activity(core: &mut Core, id: u64, tokens: u64, seconds: f64, ttft: Option<f64>,
+                   sel: Option<SelectionTiming>) {
+    if id == 0 {
+        return;
+    }
+    if let Some(entry) = core.activity.iter_mut().find(|entry| entry.id == id) {
+        entry.tokens = Some(tokens);
+        entry.secs = Some(seconds);
+        entry.ttft = ttft;
+        entry.queue_ms = sel.map(|s| s.queue_ms);
+        entry.select_ms = sel.map(|s| s.select_ms);
+        entry.cache_ms = sel.and_then(|s| s.cache_ms);
     }
 }
 
@@ -421,6 +646,9 @@ pub struct Lease {
     pub session: Arc<Session>,
     pub kind: JobKind,
     pub started: Instant,
+    /// Milliseconds after `started` when the worker last sent a frame for
+    /// this lease. The reaper measures silence from here.
+    last_activity_ms: AtomicU64,
     pub abandoned: AtomicBool,
     pub preempted: AtomicBool,
     pub has_headers: AtomicBool,
@@ -465,6 +693,14 @@ pub struct Lease {
     /// failover/preemptability line — only flips at the first content byte.
     /// The whole prefill window stays failover-eligible.
     stashed_headers: Mutex<Option<(u16, String)>>,
+    /// HTTP status from the worker's Headers frame (0 until it arrives).
+    status: AtomicU16,
+    /// Error-hold (Dec 24 2026): for a status >= 400 the body is held here
+    /// (Some) instead of being forwarded, so the terminal frame can decide
+    /// whether this is the worker's fault (fail over, strike) or the
+    /// caller's (deliver as is). None when nothing is held: a 2xx/3xx
+    /// response, or an error body already released past ERROR_HOLD_CAP.
+    held_error: Mutex<Option<Vec<u8>>>,
     /// Comms capture: how this lease attempt ended ("ok", "timeout",
     /// "stall", "worker_disconnected", "backend_error", "preempted",
     /// "reaped", "bad_chunk", "abandoned"). First terminal path to write
@@ -482,7 +718,30 @@ pub struct Lease {
     failovering: AtomicBool,
 }
 
+impl std::fmt::Debug for Lease {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Lease")
+            .field("id", &self.id)
+            .field("worker", &self.worker)
+            .field("attempt", &self.attempt)
+            .finish_non_exhaustive()
+    }
+}
+
 impl Lease {
+    /// Claim this lease as a preemption victim, once: flag it and its
+    /// session preempted (guard §5.2 #3). Victim selection skips flagged
+    /// jobs, so a claim made under the core lock, in the same critical
+    /// section as the selection, stops a second preemptor from picking
+    /// the same victim. False when it was already claimed.
+    fn claim_preempt(&self) -> bool {
+        if self.preempted.swap(true, Ordering::AcqRel) {
+            return false;
+        }
+        self.session.preempted.store(true, Ordering::Relaxed);
+        true
+    }
+
     pub fn new(session: Arc<Session>, worker: String) -> Self {
         Self {
             id: uuid::Uuid::new_v4().to_string(),
@@ -490,6 +749,7 @@ impl Lease {
             kind: session.kind,
             session,
             started: Instant::now(),
+            last_activity_ms: AtomicU64::new(0),
             abandoned: AtomicBool::new(false),
             preempted: AtomicBool::new(false),
             has_headers: AtomicBool::new(false),
@@ -504,11 +764,25 @@ impl Lease {
             activity_id: AtomicU64::new(0),
             backend_secs: Mutex::new(None),
             stashed_headers: Mutex::new(None),
+            status: AtomicU16::new(0),
+            held_error: Mutex::new(None),
             outcome: Mutex::new(None),
             attempt: 1,
             worker_name: String::new(),
             failovering: AtomicBool::new(false),
         }
+    }
+
+    /// The worker just reported on this lease: restart the reaper's clock.
+    fn touch(&self) {
+        let ms = self.started.elapsed().as_millis() as u64;
+        self.last_activity_ms.fetch_max(ms, Ordering::Relaxed);
+    }
+
+    /// How long the worker has been silent on this lease.
+    fn idle(&self) -> Duration {
+        self.started.elapsed()
+            .saturating_sub(Duration::from_millis(self.last_activity_ms.load(Ordering::Relaxed)))
     }
 }
 
@@ -564,6 +838,9 @@ pub struct WorkerState {
     /// vision-routed until a probe says otherwise). Filled by the server-side
     /// probe (see RelayCore::probe_vision), not by worker registration.
     pub vision: Mutex<HashMap<String, bool>>,
+    /// Vision retry backoff per model with no answer yet: retry probes
+    /// sent so far, and when the next one may go.
+    pub vision_retry: Mutex<HashMap<String, (u32, tokio::time::Instant)>>,
     pub connected_at: f64,
     pub last_assigned: AtomicU64,
     pub last_request: AtomicU64,
@@ -584,12 +861,27 @@ pub struct WorkerState {
     pub last_client: AtomicU32,
     pub cmd: mpsc::UnboundedSender<ServerFrame>,
     pub closing: AtomicBool,
+    /// Signalled when another connection registers with this worker's name
+    /// and owner. The connection loop then pings its socket and closes it
+    /// if nothing comes back quickly: a reconnect after a network drop or
+    /// sleep otherwise leaves the old half-open socket registered, with free
+    /// slots, until the ping stall. Two live machines sharing a name both
+    /// answer and both stay.
+    pub liveness_check: Notify,
     pub paused: AtomicBool,
     pub job_count: AtomicUsize,
     /// Consecutive backend failures (worker Error frames, relay-side job
     /// timeouts, backend errors). Reset to zero on the first success.
     /// SUSPEND after BAD_STRIKES.
     pub failures: AtomicU32,
+    /// Epoch seconds of each recent strike, oldest first, for the routing
+    /// order (see STRIKE_EXPIRY_SECS). Not reset by a success.
+    pub strike_times: Mutex<Vec<u64>>,
+    /// Timeouts in a row (worker Error frames with reason "timeout": no
+    /// bytes from the backend for 300s). Reset to zero by a real answer.
+    /// One is tolerated as a long prefill; from TIMEOUT_STRIKES in a row on
+    /// each one is a strike, because that is how a wedged backend looks.
+    pub timeouts: AtomicU32,
     /// Epoch-seconds suspension marker. A worker is bad while this is in the
     /// future; decays to eligible once the suspension passes, then one probe
     /// request either resets the failures or re-suspends it.
@@ -643,6 +935,7 @@ impl WorkerState {
             models,
             contexts,
             vision: Mutex::new(vision),
+            vision_retry: Mutex::new(HashMap::new()),
             connected_at: epoch(),
             last_assigned: AtomicU64::new(0),
             last_request: AtomicU64::new(0),
@@ -651,9 +944,12 @@ impl WorkerState {
             last_client: AtomicU32::new(0),
             cmd,
             closing: AtomicBool::new(false),
+            liveness_check: Notify::new(),
             paused: AtomicBool::new(false),
             job_count: AtomicUsize::new(0),
             failures: AtomicU32::new(0),
+            strike_times: Mutex::new(Vec::new()),
+            timeouts: AtomicU32::new(0),
             suspended_until: AtomicU64::new(0),
             suspensions: AtomicU32::new(0),
             generation: AtomicU64::new(0),
@@ -667,8 +963,59 @@ impl WorkerState {
         }
     }
 
+    /// The pause and health state kept across reconnects.
+    fn retained(&self) -> Retained {
+        Retained {
+            paused: self.paused.load(Ordering::Relaxed),
+            failures: self.failures.load(Ordering::Relaxed),
+            timeouts: self.timeouts.load(Ordering::Relaxed),
+            suspended_until: self.suspended_until.load(Ordering::Relaxed),
+            suspensions: self.suspensions.load(Ordering::Relaxed),
+            hang_failures: self.hang_failures.load(Ordering::Relaxed),
+            owner_last_used_ms: self.owner_last_used_ms.load(Ordering::Relaxed),
+            saved_at: 0,
+        }
+    }
+
+    fn restore(&self, state: &Retained) {
+        self.paused.store(state.paused, Ordering::Relaxed);
+        self.failures.store(state.failures, Ordering::Relaxed);
+        // The saved state has no strike times: count restored strikes as
+        // struck now.
+        let now = epoch() as u64;
+        for _ in 0..state.failures.min(RANK_STRIKES_KEPT as u32) {
+            self.add_rank_strike(now);
+        }
+        self.timeouts.store(state.timeouts, Ordering::Relaxed);
+        self.suspended_until.store(state.suspended_until, Ordering::Relaxed);
+        self.suspensions.store(state.suspensions, Ordering::Relaxed);
+        self.hang_failures.store(state.hang_failures, Ordering::Relaxed);
+        self.owner_last_used_ms.store(state.owner_last_used_ms, Ordering::Relaxed);
+    }
+
     fn busy(&self) -> usize {
         self.job_count.load(Ordering::Relaxed)
+    }
+
+    /// Strikes that still count for the routing order at `now` (epoch
+    /// seconds): each one younger than STRIKE_EXPIRY_SECS.
+    pub fn ranking_strikes(&self, now: u64) -> u32 {
+        let times = self.strike_times.lock().unwrap_or_else(|e| e.into_inner());
+        times.iter().filter(|&&at| now.saturating_sub(at) < STRIKE_EXPIRY_SECS).count() as u32
+    }
+
+    /// Record a strike at `now` for the routing order, dropping expired
+    /// ones and keeping at most RANK_STRIKES_KEPT.
+    pub fn add_rank_strike(&self, now: u64) {
+        let mut times = self.strike_times.lock().unwrap_or_else(|e| e.into_inner());
+        times.retain(|&at| now.saturating_sub(at) < STRIKE_EXPIRY_SECS);
+        times.push(now);
+        let excess = times.len().saturating_sub(RANK_STRIKES_KEPT);
+        times.drain(..excess);
+    }
+
+    fn clear_rank_strikes(&self) {
+        self.strike_times.lock().unwrap_or_else(|e| e.into_inner()).clear();
     }
 
     fn free(&self) -> bool {
@@ -1034,7 +1381,12 @@ pub struct Activity {
     /// Underlying sticky key (explicit header or derived hash) for the tooltip.
     pub cache_key: Option<String>,
     pub status: u16,
+    /// Id of the worker that served (or failed) the request; empty when the
+    /// request never reached one.
     pub worker: String,
+    /// That worker's name as it registered, kept on the entry so the
+    /// dashboard can still name a worker that has since disconnected.
+    pub worker_name: String,
     pub ms: u64,
     /// Monotonic activity-entry id (Feature B): assigned when the entry is
     /// recorded, stored on the lease, and used to find/enrich this entry in
@@ -1063,14 +1415,67 @@ pub struct Counters {
     pub benchmarks: u64,
 }
 
+/// Dashboard client numbers by cache key, bounded to `MAX_CLIENT_KEYS`.
+/// Each key remembers when it was last seen, and the least recently seen
+/// key is dropped once the map is full, so a long-running hub does not keep
+/// one entry per conversation forever.
+#[derive(Default)]
+struct ClientNumbers {
+    /// cache key -> (client number, tick it was last seen)
+    by_key: HashMap<String, (u32, u64)>,
+    /// tick last seen -> cache key, oldest first
+    by_seen: std::collections::BTreeMap<u64, String>,
+    next_number: u32,
+    tick: u64,
+}
+
+impl ClientNumbers {
+    /// The number for `key`, assigning the next one on first sight.
+    fn number(&mut self, key: &str) -> u32 {
+        self.tick += 1;
+        let tick = self.tick;
+        if let Some((number, seen)) = self.by_key.get_mut(key) {
+            self.by_seen.remove(seen);
+            *seen = tick;
+            self.by_seen.insert(tick, key.to_string());
+            return *number;
+        }
+        while self.by_key.len() >= MAX_CLIENT_KEYS {
+            let Some((_, oldest)) = self.by_seen.pop_first() else { break };
+            self.by_key.remove(&oldest);
+        }
+        self.next_number = self.next_number.saturating_add(1).max(1);
+        self.by_key.insert(key.to_string(), (self.next_number, tick));
+        self.by_seen.insert(tick, key.to_string());
+        self.next_number
+    }
+
+    /// The number already given to `key`, without marking it as seen.
+    fn get(&self, key: &str) -> Option<u32> {
+        self.by_key.get(key).map(|(number, _)| *number)
+    }
+
+    #[cfg(test)]
+    fn len(&self) -> usize {
+        self.by_key.len()
+    }
+
+    /// `(number, key)` for each of `numbers` that is still remembered.
+    fn keys_for(&self, numbers: &std::collections::HashSet<u32>) -> Vec<(u32, &str)> {
+        self.by_key.iter()
+            .filter(|(_, (number, _))| numbers.contains(number))
+            .map(|(key, (number, _))| (*number, key.as_str()))
+            .collect()
+    }
+}
+
 #[derive(Default)]
 struct Core {
     workers: HashMap<String, Arc<WorkerState>>,
     jobs: HashMap<String, Arc<Lease>>,
     /// cache key -> stable dashboard client number. Keys never leave the
     /// server; the UI shows only the number and reveals the key on hover.
-    clients: HashMap<String, u32>,
-    next_client: u32,
+    clients: ClientNumbers,
     /// probe lease id -> (worker_id, model) so responses map back
     probing: HashMap<String, (String, String)>,
     /// worker_id -> models currently being probed (dedupe)
@@ -1102,9 +1507,9 @@ fn epoch() -> f64 {
 }
 
 pub fn human_context(value: u64) -> String {
-    if value >= 1024 * 1024 && value % (1024 * 1024) == 0 {
+    if value >= 1024 * 1024 && value.is_multiple_of(1024 * 1024) {
         format!("{}M", value / (1024 * 1024))
-    } else if value >= 1024 && value % 1024 == 0 {
+    } else if value >= 1024 && value.is_multiple_of(1024) {
         format!("{}K", value / 1024)
     } else {
         value.to_string()
@@ -1132,9 +1537,18 @@ pub struct RelayCore {
     /// Abuse-pattern monitoring (reciprocal traffic, disposable accounts,
     /// replays, self-service). Visibility only — not enforcement.
     pub abuse: Arc<AbuseMonitor>,
+    /// Pause, strikes and suspension per (owner, worker name), kept across
+    /// reconnects and relayd restarts (see `crate::worker_state`).
+    pub worker_state: Arc<WorkerStateStore>,
     /// Earned-credit bump cooldown per worker in milliseconds (initialised
     /// from PREEMPT_COOLDOWN_SECS). Guards §5.2 #4.
     preempt_cooldown_ms: AtomicU64,
+    /// Owner-affinity window in milliseconds (initialised from
+    /// RELAY_OWNER_AFFINITY_SECS, see OWNER_AFFINITY_SECS).
+    owner_affinity_ms: AtomicU64,
+    /// Preemption slot-hold in milliseconds (initialised from
+    /// RELAY_PREEMPT_HOLD_SECS, see PREEMPT_HOLD_SECS).
+    preempt_hold_ms: AtomicU64,
     /// Sender for comms capture entries (Dec 22 2026): exactly one
     /// comms::CommsEntry per chat lease attempt, emitted in drop_lease.
     /// The consumer (relayd's drain task) holds the receiver; send errors
@@ -1153,9 +1567,10 @@ impl RelayCore {
     /// `comms_tx` feeds the comms capture log (chat lease attempts); a
     /// dropped receiver disables capture silently. `failover_attempts` is
     /// the per-request failover budget (RELAY_FAILOVER_ATTEMPTS, default 2).
+    #[allow(clippy::too_many_arguments)] // one argument per store
     pub fn new(usage: Arc<UsageStore>, ledger: Arc<LedgerStore>,
                exchange: Arc<ExchangeStore>, availability: Arc<AvailabilityStore>,
-               abuse: Arc<AbuseMonitor>,
+               abuse: Arc<AbuseMonitor>, worker_state: Arc<WorkerStateStore>,
                comms_tx: mpsc::UnboundedSender<comms::CommsEntry>,
                failover_attempts: u32) -> Arc<Self> {
         let core = Arc::new(Self {
@@ -1167,7 +1582,10 @@ impl RelayCore {
             exchange,
             availability,
             abuse,
+            worker_state,
             preempt_cooldown_ms: AtomicU64::new(preempt_cooldown_ms()),
+            owner_affinity_ms: AtomicU64::new(owner_affinity_ms()),
+            preempt_hold_ms: AtomicU64::new(preempt_hold_ms()),
             comms_tx,
             failover_attempts,
             auto_pause_suspensions: auto_pause_suspensions(),
@@ -1175,7 +1593,20 @@ impl RelayCore {
         });
         tokio::spawn(core.clone().reap_task());
         tokio::spawn(core.clone().availability_task());
+        tokio::spawn(core.clone().vision_task());
         core
+    }
+
+    /// Change the owner-affinity window. Lets a test use a short window
+    /// without setting RELAY_OWNER_AFFINITY_SECS for the whole process.
+    pub fn set_owner_affinity_ms(&self, ms: u64) {
+        self.owner_affinity_ms.store(ms, Ordering::Relaxed);
+    }
+
+    /// Change the preemption slot-hold (0 turns it off). Lets a test change
+    /// it without setting RELAY_PREEMPT_HOLD_SECS for the whole process.
+    pub fn set_preempt_hold_ms(&self, ms: u64) {
+        self.preempt_hold_ms.store(ms, Ordering::Relaxed);
     }
 
     fn lock(&self) -> std::sync::MutexGuard<'_, Core> {
@@ -1191,6 +1622,7 @@ impl RelayCore {
     /// zero on the first success.
     pub fn note_failure(&self, worker: &Arc<WorkerState>, reason: &str) {
         let strikes = worker.failures.fetch_add(1, Ordering::Relaxed) + 1;
+        worker.add_rank_strike(epoch() as u64);
         if strikes >= BAD_STRIKES {
             // Ladder: first suspension SUSPEND_SECS, each subsequent one
             // multiplies by SUSPEND_FACTOR up to SUSPEND_MAX_SECS. The count
@@ -1210,10 +1642,19 @@ impl RelayCore {
             if until <= now {
                 worker.generation.fetch_add(1, Ordering::Relaxed);
             }
-            tracing::warn!(
-                "worker {} ({}) suspended as bad after {strikes} consecutive failures ({reason}); \
-                 out of routing for {span}s (suspension #{rung}, backoff ladder resets on recovery)",
-                worker.name, worker.id);
+            // A busy worker can fail several jobs that were already
+            // running when it hit the limit. Each one extends the same
+            // suspension; only the first is worth a warning.
+            if still_suspended {
+                tracing::debug!(
+                    "worker {} ({}) failed again while suspended ({reason}, {strikes} strikes); \
+                     suspension extended to {span}s from now", worker.name, worker.id);
+            } else {
+                tracing::warn!(
+                    "worker {} ({}) suspended as bad after {strikes} consecutive failures ({reason}); \
+                     out of routing for {span}s (suspension #{rung}, backoff ladder resets on recovery)",
+                    worker.name, worker.id);
+            }
             // Auto-quarantine (Dec 22 2026, Doug): a worker that has cycled
             // through `auto_pause_suspensions` suspension ROUNDS without a
             // single success is deterministically broken (dead backend,
@@ -1224,6 +1665,7 @@ impl RelayCore {
             let auto_pause = self.auto_pause_suspensions;
             if !still_suspended && auto_pause > 0 && rung >= auto_pause {
                 worker.paused.store(true, Ordering::Relaxed);
+                self.remember_worker(worker);
                 tracing::warn!(
                     "worker {} ({}) AUTO-PAUSED after {rung} suspension rounds without recovery; \
                      out of routing until un-paused on the dashboard",
@@ -1233,6 +1675,29 @@ impl RelayCore {
         self.changed.notify_waiters();
     }
 
+    /// A worker Error frame with reason "timeout": its backend sent nothing
+    /// for 300s. One is tolerated as a long prefill. TIMEOUT_STRIKES in a
+    /// row is a wedged backend (hung CUDA, deadlocked engine): that
+    /// timeout strikes for the whole run so far, and every later one in the
+    /// run strikes too, so BAD_STRIKES timeouts in a row suspend it.
+    fn note_timeout(&self, worker: &Arc<WorkerState>) {
+        let run = worker.timeouts.fetch_add(1, Ordering::Relaxed) + 1;
+        let strikes = match run {
+            n if n < TIMEOUT_STRIKES => 0,
+            n if n == TIMEOUT_STRIKES => TIMEOUT_STRIKES,
+            _ => 1,
+        };
+        if strikes == 0 {
+            tracing::info!(
+                worker = %worker.name,
+                "job exceeded the overall time budget (maybe a long query); not counted as a failure yet"
+            );
+        }
+        for _ in 0..strikes {
+            self.note_failure(worker, "repeated_timeout");
+        }
+    }
+
     /// Clear failure strikes AND any suspension on evidence the worker is
     /// serving again: one healthy completed job fully recovers it. Without
     /// clearing suspended_until here, a suspended worker could never earn
@@ -1240,6 +1705,7 @@ impl RelayCore {
     /// a pinned probe, and the decay timer alone would leave strikes intact
     /// for the next failure to re-suspend instantly).
     pub fn note_success(&self, worker: &Arc<WorkerState>) {
+        worker.timeouts.store(0, Ordering::Relaxed);
         let strikes = worker.failures.swap(0, Ordering::Relaxed);
         let was_suspended = worker.suspended_until.swap(0, Ordering::Relaxed) > epoch() as u64;
         let ladder = worker.suspensions.swap(0, Ordering::Relaxed);
@@ -1252,42 +1718,50 @@ impl RelayCore {
         }
     }
 
-    /// Drop leases whose worker has not reported anything for LEASE_REAP,
-    /// freeing the slot and failing the still-waiting client, so a wedged
-    /// job cannot pin a worker's slot forever. Dec 22 2026: a reaped CHAT
-    /// lease that is still failover-eligible (nothing delivered, budget
-    /// left) is seamlessly reissued on another worker instead.
+    /// Every 15 seconds, reap the leases whose worker has gone silent for
+    /// LEASE_REAP (or that are older than LEASE_MAX).
     async fn reap_task(self: Arc<Self>) {
         let mut tick = tokio::time::interval(Duration::from_secs(15));
         loop {
             tick.tick().await;
-            let doomed: Vec<Arc<Lease>> = {
-                let core = self.lock();
-                core.jobs.values()
-                    .filter(|lease| lease.started.elapsed() > LEASE_REAP)
-                    .cloned()
-                    .collect()
-            };
-            for lease in doomed {
-                if self.failover_eligible(&lease) {
-                    // Nothing has reached this client in 315s; the reaper
-                    // still strikes the worker (a wedged machine must not
-                    // keep serving) but the caller gets a fresh attempt.
-                    let worker = {
-                        let core = self.lock();
-                        core.workers.get(&lease.worker).cloned()
-                    };
-                    if let Some(worker) = &worker {
-                        self.note_hang_failure(&lease, worker, "timeout");
-                        self.note_failure(worker, "relay_reaped");
-                    }
-                    self.set_outcome(&lease, "reaped");
-                    self.failover(&lease, "timeout", "The worker did not respond in time.").await;
-                } else {
-                    self.abandon(&lease);
-                    let _ = lease.session.tx.try_send(Downstream::Failed(RelayError::new(
-                        504, "timeout", "The worker did not respond in time.")));
+            self.reap(LEASE_REAP, LEASE_MAX).await;
+            self.remember_live_workers();
+        }
+    }
+
+    /// Drop leases whose worker has not reported anything for `idle_limit`,
+    /// or that have run longer than `age_limit`, freeing the slot and
+    /// failing the still-waiting client, so a wedged job cannot pin a
+    /// worker's slot forever. Dec 22 2026: a reaped CHAT lease that is
+    /// still failover-eligible (nothing delivered, budget left) is
+    /// seamlessly reissued on another worker instead.
+    async fn reap(self: &Arc<Self>, idle_limit: Duration, age_limit: Duration) {
+        let doomed: Vec<Arc<Lease>> = {
+            let core = self.lock();
+            core.jobs.values()
+                .filter(|lease| lease.idle() > idle_limit || lease.started.elapsed() > age_limit)
+                .cloned()
+                .collect()
+        };
+        for lease in doomed {
+            if self.failover_eligible(&lease) {
+                // The worker went silent and nothing has reached the
+                // client yet; the reaper still strikes the worker (a wedged machine must not
+                // keep serving) but the caller gets a fresh attempt.
+                let worker = {
+                    let core = self.lock();
+                    core.workers.get(&lease.worker).cloned()
+                };
+                if let Some(worker) = &worker {
+                    self.note_hang_failure(&lease, worker, "timeout");
+                    self.note_failure(worker, "relay_reaped");
                 }
+                self.set_outcome(&lease, "reaped");
+                self.failover(&lease, "timeout", "The worker did not respond in time.").await;
+            } else {
+                self.abandon(&lease);
+                self.fail_session(&lease.session, RelayError::new(
+                    504, "timeout", "The worker did not respond in time."));
             }
         }
     }
@@ -1357,14 +1831,21 @@ impl RelayCore {
                 }
                 actions
             };
-            let now = epoch();
-            for (owner, name, tps, action) in actions {
-                match action {
-                    AvailTick::Begin => self.availability.begin(&owner, &name, tps, now),
-                    AvailTick::End => self.availability.end(&owner, &name, now),
-                    AvailTick::Rebase => self.availability.tick(&owner, &name, tps, now),
+            // begin/end/tick scan and prune every stored segment (up to the
+            // cap), so apply the actions on a blocking thread instead of
+            // stalling the runtime.
+            let availability = self.availability.clone();
+            let applied = tokio::task::spawn_blocking(move || {
+                let now = epoch();
+                for (owner, name, tps, action) in actions {
+                    match action {
+                        AvailTick::Begin => availability.begin(&owner, &name, tps, now),
+                        AvailTick::End => availability.end(&owner, &name, now),
+                        AvailTick::Rebase => availability.tick(&owner, &name, tps, now),
+                    }
                 }
-            }
+            });
+            let _ = applied.await;
         }
     }
 
@@ -1403,7 +1884,9 @@ impl RelayCore {
                 continue;
             }
             info.workers_online += 1;
-            if w.paused.load(Ordering::Relaxed) {
+            // A suspended worker takes no jobs, so its slots are not free
+            // capacity (the card said "18/18 free" with 8 of them suspended).
+            if w.paused.load(Ordering::Relaxed) || Self::suspended_now(w) {
                 continue;
             }
             let slots = w.slots as usize;
@@ -1416,10 +1899,13 @@ impl RelayCore {
             }
             info.available_slots += free;
             let tps = w.measured_tok_s().unwrap_or(0.0);
-            info.total_tok_s += tps;
             info.available_tok_s += tps * free as f64;
             slot_tok_s_total += tps * slots as f64;
         }
+        // Same weighting as available_tok_s. Adding plain tps here put a
+        // per-worker total next to a per-slot "free" figure, and the card
+        // showed "169.1 / 47.3 tok/s free".
+        info.total_tok_s = slot_tok_s_total;
         // Idle shares (dashboard "network available right now"): throughput
         // weighted by slots so a 2-slot worker counts its full capacity.
         info.idle_tok_s_pct = if slot_tok_s_total > 0.0 {
@@ -1504,7 +1990,35 @@ impl RelayCore {
         })
     }
 
+    /// Save `worker`'s pause and health state under its (owner, name).
+    fn remember_worker(&self, worker: &WorkerState) {
+        self.worker_state.remember(&worker.owner, &worker.name, worker.retained(), epoch() as u64);
+    }
+
+    /// Save the state of every connected worker. Run each reap tick so a
+    /// relayd restart loses at most a few seconds of it.
+    fn remember_live_workers(&self) {
+        // While a reconnect overlaps its old socket, both are registered.
+        // The reconnect inherited the old one's generation plus one, so the
+        // highest generation is the connection whose state is current.
+        let mut newest: HashMap<(&str, &str), &Arc<WorkerState>> = HashMap::new();
+        let core = self.lock();
+        for worker in core.workers.values().filter(|w| !w.closing.load(Ordering::Relaxed)) {
+            let slot = newest.entry((&worker.owner, &worker.name)).or_insert(worker);
+            if worker.generation.load(Ordering::Relaxed) > slot.generation.load(Ordering::Relaxed) {
+                *slot = worker;
+            }
+        }
+        let live: Vec<Arc<WorkerState>> = newest.into_values().cloned().collect();
+        drop(core);
+        for worker in live {
+            self.remember_worker(&worker);
+        }
+    }
+
     pub fn attach(&self, mut worker: WorkerState) -> Result<Arc<WorkerState>, RelayError> {
+        // Read before taking the core lock: the two locks never nest.
+        let recalled = self.worker_state.recall(&worker.owner, &worker.name, epoch() as u64);
         let mut core = self.lock();
         if core.workers.len() >= MAX_WORKERS {
             return Err(RelayError::new(503, "relay_full", "The relay already has the maximum number of workers."));
@@ -1513,9 +2027,16 @@ impl RelayCore {
         // Bad workers stay bad across reconnects: if a worker with the same
         // name + owner was suspended, the replacement inherits its failures
         // and suspension so flapping reconnects cannot launder bad state.
+        // With no live twin, the state saved when it disconnected (or before
+        // relayd restarted) is used instead.
+        let mut has_twin = false;
         for existing in core.workers.values() {
             if existing.name == worker.name && existing.owner == worker.owner {
+                has_twin = true;
                 worker.failures.store(existing.failures.load(Ordering::Relaxed), Ordering::Relaxed);
+                *worker.strike_times.lock().unwrap_or_else(|e| e.into_inner()) =
+                    existing.strike_times.lock().unwrap_or_else(|e| e.into_inner()).clone();
+                worker.timeouts.store(existing.timeouts.load(Ordering::Relaxed), Ordering::Relaxed);
                 worker.suspended_until.store(existing.suspended_until.load(Ordering::Relaxed), Ordering::Relaxed);
                 worker.suspensions.store(existing.suspensions.load(Ordering::Relaxed), Ordering::Relaxed);
                 // Inherit the connection/pause/last-request identity too:
@@ -1539,6 +2060,24 @@ impl RelayCore {
                     "reconnecting worker {} (owner {}) inherits {} failure strikes / suspension until {} (pause + last-request state kept)",
                     worker.name, worker.owner,
                     existing.failures.load(Ordering::Relaxed), existing.suspended_until.load(Ordering::Relaxed));
+                // The older connection may be a ghost left by the drop that
+                // caused this reconnect. Make it prove it is alive now
+                // rather than at the next ping stall.
+                existing.liveness_check.notify_one();
+            }
+        }
+        if let (false, Some(state)) = (has_twin, recalled) {
+            worker.restore(&state);
+            // Only a worker that comes back paused, struck or suspended is
+            // worth a warning; a clean saved state is routine.
+            if state.paused || state.failures > 0 || state.suspended_until > epoch() as u64 {
+                tracing::warn!(
+                    "worker {} (owner {}) reconnected with its saved state: paused={}, {} failure strikes, \
+                     suspended until {}", worker.name, worker.owner, state.paused, state.failures,
+                    state.suspended_until);
+            } else {
+                tracing::info!("worker {} (owner {}) reconnected with a clean saved state",
+                               worker.name, worker.owner);
             }
         }
         let worker = Arc::new(worker);
@@ -1547,20 +2086,22 @@ impl RelayCore {
         Ok(worker)
     }
 
-    /// Stable 1-based client number for a cache key, assigning a new one on
-    /// first sight. Caller holds the core lock.
-    pub fn client_number(&self, key: &str) -> u32 {
-        let mut core = self.lock();
-        self.client_number_locked(key, &mut core)
+    /// True when a worker with this id is connected. A cheap check for the
+    /// request path: it does not build the dashboard status.
+    pub fn has_worker(&self, id: &str) -> bool {
+        self.lock().workers.contains_key(id)
     }
 
-    fn client_number_locked(&self, key: &str, core: &mut Core) -> u32 {
-        if let Some(number) = core.clients.get(key) {
-            return *number;
-        }
-        core.next_client = core.next_client.saturating_add(1).max(1);
-        core.clients.insert(key.to_string(), core.next_client);
-        core.next_client
+    /// True when `owner` has a connected worker that is not paused.
+    pub fn has_unpaused_worker_for(&self, owner: &str) -> bool {
+        self.lock().workers.values()
+            .any(|w| w.owner == owner && !w.paused.load(Ordering::Relaxed))
+    }
+
+    /// Stable 1-based client number for a cache key, assigning a new one on
+    /// first sight. Takes the core lock.
+    pub fn client_number(&self, key: &str) -> u32 {
+        self.lock().clients.number(key)
     }
 
     fn lease_locked(&self, session: Arc<Session>, worker: &Arc<WorkerState>,
@@ -1569,7 +2110,12 @@ impl RelayCore {
                     selection: Option<SelectionTiming>) -> Arc<Lease> {
         core.turn += 1;
         worker.last_assigned.store(core.turn, Ordering::Relaxed);
-        worker.last_request.store(epoch() as u64, Ordering::Relaxed);
+        // "Last request" and the cache cooldown follow user requests only.
+        // The hub's own vision probe and benchmark are not conversations,
+        // so they must not make a fresh worker look warm.
+        if session.kind == JobKind::Chat {
+            worker.last_request.store(epoch() as u64, Ordering::Relaxed);
+        }
         // Owner-affinity window (Feature 1): the owner's own dispatch
         // anchors the window at dispatch time; a healthy completion
         // refreshes it so long jobs anchor at completion instead.
@@ -1585,6 +2131,7 @@ impl RelayCore {
             }
         }
         // Set allocation/reservation BEFORE wrapping in Arc (immutable there).
+        session.tried.lock().unwrap_or_else(|e| e.into_inner()).insert(worker.id.clone());
         let mut lease = Lease::new(session.clone(), worker.id.clone());
         lease.allocation = allocation;
         lease.selection = selection;
@@ -1614,7 +2161,7 @@ impl RelayCore {
             }
         }
         if let Some(key) = lease.session.cache_key.clone() {
-            let number = self.client_number_locked(&key, core);
+            let number = core.clients.number(&key);
             worker.last_client.store(number, Ordering::Relaxed);
         }
         self.changed.notify_waiters();
@@ -1627,17 +2174,17 @@ impl RelayCore {
                 worker.job_count.fetch_sub(1, Ordering::Relaxed);
             }
             // Caller bookkeeping + reservation release (contribution system).
-            if let Some(caller) = lease.session.caller.clone() {
-                if let Some(load) = core.caller_load.get_mut(&caller) {
-                    load.active = load.active.saturating_sub(1);
-                    match lease.allocation {
-                        Allocation::Avail => load.avail = load.avail.saturating_sub(1),
-                        Allocation::Credit => load.credit = load.credit.saturating_sub(1),
-                        _ => {}
-                    }
-                    if load.active == 0 && load.avail == 0 && load.credit == 0 {
-                        core.caller_load.remove(&caller);
-                    }
+            if let Some(caller) = lease.session.caller.clone()
+                && let Some(load) = core.caller_load.get_mut(&caller)
+            {
+                load.active = load.active.saturating_sub(1);
+                match lease.allocation {
+                    Allocation::Avail => load.avail = load.avail.saturating_sub(1),
+                    Allocation::Credit => load.credit = load.credit.saturating_sub(1),
+                    _ => {}
+                }
+                if load.active == 0 && load.avail == 0 && load.credit == 0 {
+                    core.caller_load.remove(&caller);
                 }
             }
             // A credit reservation that never reached completion stats is
@@ -1656,7 +2203,7 @@ impl RelayCore {
             // walk under the core lock that stays bounded by construction.
             if lease.session.kind == JobKind::Chat {
                 let client = lease.session.cache_key.as_deref()
-                    .map(|key| self.client_number_locked(key, core));
+                    .map(|key| core.clients.number(key));
                 let reply = if lease.accumulated_too_big.load(Ordering::Relaxed) {
                     "…[reply too large]".to_string()
                 } else {
@@ -1666,6 +2213,15 @@ impl RelayCore {
                 };
                 let outcome = lease.outcome.lock().unwrap_or_else(|e| e.into_inner())
                     .clone().unwrap_or_else(|| "abandoned".to_string());
+                let ms = lease.started.elapsed().as_millis() as u64;
+                // One line per attempt in the hub log, so a worker that keeps
+                // failing can be found even with the comms log turned off.
+                // status=0 means the worker never sent headers.
+                tracing::info!(
+                    worker = %lease.worker_name, worker_id = %lease.worker,
+                    status = lease.status.load(Ordering::Relaxed), ms,
+                    attempt = lease.attempt, outcome = %outcome,
+                    model = %lease.session.model, "chat lease finished");
                 let _ = self.comms_tx.send(comms::CommsEntry {
                     ts: epoch(),
                     lease: lease.id.clone(),
@@ -1678,7 +2234,7 @@ impl RelayCore {
                     request: lease.session.request_text.clone(),
                     outcome,
                     reply,
-                    ms: lease.started.elapsed().as_millis() as u64,
+                    ms,
                 });
             }
             self.changed.notify_waiters();
@@ -1711,13 +2267,9 @@ impl RelayCore {
     /// the current 502 worker_disconnected.
     pub fn close_worker(self: &Arc<Self>, worker: &Arc<WorkerState>) {
         for lease in self.close_worker_sync(worker) {
-            // close_worker is sync: the async failover runs detached. The
-            // lease is already dropped, so its wait_release returns
+            // The lease is already dropped, so its wait_release returns
             // immediately and the reissue proceeds on a fresh worker.
-            let core = self.clone();
-            tokio::spawn(async move {
-                core.failover(&lease, "worker_disconnected", "The worker disconnected.").await;
-            });
+            self.spawn_failover(lease, "worker_disconnected", "The worker disconnected.", None);
         }
         self.changed.notify_waiters();
     }
@@ -1726,21 +2278,29 @@ impl RelayCore {
     /// worker, does hang bookkeeping, drops every lease on it, and fails
     /// every session that is NOT being failed over. Returns the
     /// failover-eligible leases (already dropped, outcome set) whose
-    /// sessions should be reissued by the caller — either detached
-    /// (close_worker) or awaited (failover/cancel_for_preempt timeout
-    /// paths, which only hold `&self`).
+    /// sessions the caller should reissue ([`RelayCore::close_worker`]
+    /// spawns their failovers).
     fn close_worker_sync(&self, worker: &Arc<WorkerState>) -> Vec<Arc<Lease>> {
         worker.closing.store(true, Ordering::Relaxed);
-        let doomed: Vec<Arc<Lease>> = {
+        let (doomed, has_twin): (Vec<Arc<Lease>>, bool) = {
             let mut core = self.lock();
             core.workers.remove(&worker.id);
+            let has_twin = core.workers.values()
+                .any(|w| w.owner == worker.owner && w.name == worker.name);
             core.probing_models.remove(&worker.id);
             core.probing.retain(|_, (wid, _)| wid != &worker.id);
-            core.jobs.values()
+            let doomed = core.jobs.values()
                 .filter(|lease| lease.worker == worker.id)
                 .cloned()
-                .collect()
+                .collect();
+            (doomed, has_twin)
         };
+        // A live twin (the reconnect that replaced this socket) already
+        // carries the state and may have changed it since; only the last
+        // connection of a machine saves it.
+        if !has_twin {
+            self.remember_worker(worker);
+        }
         let mut reissue: Vec<Arc<Lease>> = Vec::new();
         for lease in doomed {
             let already_failing_over = lease.failovering.load(Ordering::Relaxed);
@@ -1753,7 +2313,9 @@ impl RelayCore {
             let eligible = !already_failing_over && self.failover_eligible(&lease);
             {
                 let mut core = self.lock();
-                if eligible {
+                // Mid-stream too: the hub log and comms log used to call a
+                // job cut off by a dropped worker "abandoned".
+                if !already_failing_over {
                     self.set_outcome(&lease, "worker_disconnected");
                 }
                 self.drop_lease(&lease, &mut core);
@@ -1762,8 +2324,8 @@ impl RelayCore {
                 reissue.push(lease);
             } else if !already_failing_over {
                 lease.abandoned.store(true, Ordering::Relaxed);
-                let _ = lease.session.tx.try_send(Downstream::Failed(RelayError::new(
-                    502, "worker_disconnected", "The worker disconnected.")));
+                self.fail_session(&lease.session, RelayError::new(
+                    502, "worker_disconnected", "The worker disconnected."));
             }
             // already_failing_over && !eligible: an in-flight failover owns
             // this session — it continues its own reissue after the worker
@@ -1807,44 +2369,45 @@ impl RelayCore {
         // Prefill-speed sample (chat jobs only): prompt tokens processed per
         // second of time-to-first-token. Only newer workers report ttft;
         // old workers simply never fill this deque.
-        if lease.kind == JobKind::Chat {
-            if let (Some(prompt), Some(ttft)) = (prompt, ttft) {
-                if prompt > 0 && ttft.is_finite() && ttft > 0.0 && ttft < seconds {
-                    if let Some(worker) = {
-                        let core = self.lock();
-                        core.workers.get(&lease.worker).cloned()
-                    } {
-                        worker.record_prefill(prompt as f64 / ttft);
-                        // Time-allocation totals (owner dashboard, Dec 19
-                        // 2026): the same ttft splits this job's wall clock
-                        // into prefill (ttft) and generation (seconds − ttft).
-                        // Guarded by the job budget like the speed samples so
-                        // a wedged worker cannot poison the split.
-                        if seconds.is_finite() && seconds <= JOB.as_secs_f64() {
-                            worker.record_timing(ttft, seconds - ttft, Some(prompt), tokens);
-                        }
-                    }
-                }
+        if lease.kind == JobKind::Chat
+            && let (Some(prompt), Some(ttft)) = (prompt, ttft)
+            && prompt > 0
+            && ttft.is_finite()
+            && ttft > 0.0
+            && ttft < seconds
+            && let Some(worker) = {
+                let core = self.lock();
+                core.workers.get(&lease.worker).cloned()
+            }
+        {
+            worker.record_prefill(prompt as f64 / ttft);
+            // Time-allocation totals (owner dashboard, Dec 19
+            // 2026): the same ttft splits this job's wall clock
+            // into prefill (ttft) and generation (seconds − ttft).
+            // Guarded by the job budget like the speed samples so
+            // a wedged worker cannot poison the split.
+            if seconds.is_finite() && seconds <= JOB.as_secs_f64() {
+                worker.record_timing(ttft, seconds - ttft, Some(prompt), tokens);
             }
         }
-        if tokens > 0 || prompt.is_some() {
-            if let Some(key_id) = lease.session.key_id.as_deref() {
-                self.usage.record(key_id, prompt, tokens, cached);
-            }
+        if (tokens > 0 || prompt.is_some())
+            && let Some(key_id) = lease.session.key_id.as_deref()
+        {
+            self.usage.record(key_id, prompt, tokens, cached);
         }
         // Per-worker prompt-cache stats for the dashboard. Only chat jobs
         // count (probes/benchmarks are synthetic traffic).
-        if lease.kind == JobKind::Chat {
-            if let Some(worker) = {
+        if lease.kind == JobKind::Chat
+            && let Some(worker) = {
                 let core = self.lock();
                 core.workers.get(&lease.worker).cloned()
-            } {
-                let warm = lease.warm_score.load(Ordering::Relaxed) >= 1;
-                let mut stats = worker.cache_stats.lock().unwrap_or_else(|e| e.into_inner());
-                stats.note(prompt, cached, tokens);
-                if warm {
-                    stats.routed_warm += 1;
-                }
+            }
+        {
+            let warm = lease.warm_score.load(Ordering::Relaxed) >= 1;
+            let mut stats = worker.cache_stats.lock().unwrap_or_else(|e| e.into_inner());
+            stats.note(prompt, cached, tokens);
+            if warm {
+                stats.routed_warm += 1;
             }
         }
         // Multi-model normalization (Dec 20 2026): all accounting is
@@ -1883,18 +2446,19 @@ impl RelayCore {
         // someone else's. The other-server bucket feeds the surplus
         // dual-bound demand cap; the own-server bucket is display-only and
         // is never restricted — your own machines are always yours to use.
-        if lease.kind == JobKind::Chat && tokens > 0 {
-            if let Some(caller) = lease.session.caller.as_deref() {
-                let serving_owner = {
-                    let core = self.lock();
-                    core.workers.get(&lease.worker).map(|w| w.owner.clone())
-                };
-                if let Some(serving_owner) = serving_owner {
-                    if serving_owner == caller {
-                        self.ledger.record_own_consumption(caller, tokens);
-                    } else {
-                        self.ledger.record_consumption(caller, tokens);
-                    }
+        if lease.kind == JobKind::Chat
+            && tokens > 0
+            && let Some(caller) = lease.session.caller.as_deref()
+        {
+            let serving_owner = {
+                let core = self.lock();
+                core.workers.get(&lease.worker).map(|w| w.owner.clone())
+            };
+            if let Some(serving_owner) = serving_owner {
+                if serving_owner == caller {
+                    self.ledger.record_own_consumption(caller, tokens);
+                } else {
+                    self.ledger.record_consumption(caller, tokens);
                 }
             }
         }
@@ -1976,7 +2540,35 @@ impl RelayCore {
         }
     }
 
+    /// Give up on a lease because the worker let it down: cancel the job on
+    /// the worker, and strike the worker if it never produced a response.
     pub fn abandon(self: &Arc<Self>, lease: &Arc<Lease>) {
+        self.cancel_job(lease, true);
+    }
+
+    /// The client of `session` is gone (disconnected, timed out, or stopped
+    /// reading): cancel whichever of its leases is still live, so the worker
+    /// stops generating for nobody and frees its slot. Scanning the jobs
+    /// table instead of holding one lease means a failover replacement is
+    /// cancelled too. A client leaving is not the worker's fault: no strike.
+    pub fn client_gone(self: &Arc<Self>, session: &Arc<Session>) {
+        let live: Vec<Arc<Lease>> = {
+            let core = self.lock();
+            core.jobs.values()
+                .filter(|lease| Arc::ptr_eq(&lease.session, session))
+                .cloned()
+                .collect()
+        };
+        for lease in live {
+            self.cancel_job(&lease, false);
+        }
+    }
+
+    /// Mark `lease` abandoned and send its worker a Cancel, once. A worker
+    /// that does not release the slot within 5 seconds is closed. With
+    /// `strike_if_silent`, a worker that never produced a response takes a
+    /// strike (suspended at BAD_STRIKES).
+    fn cancel_job(self: &Arc<Self>, lease: &Arc<Lease>, strike_if_silent: bool) {
         if lease.abandoned.swap(true, Ordering::Relaxed) {
             return;
         }
@@ -1988,11 +2580,9 @@ impl RelayCore {
             core.workers.get(&lease.worker).cloned()
         };
         let Some(worker) = worker else { return };
-        // A lease abandoned with no headers means the worker never produced a
-        // response: count a strike and suspend the worker at BAD_STRIKES.
         let started_response = lease.session.response_started.load(Ordering::Relaxed)
             || lease.has_headers.load(Ordering::Relaxed);
-        if !started_response {
+        if strike_if_silent && !started_response {
             self.note_failure(&worker, "relay_abandoned_no_headers");
         }
         let _ = worker.cmd.send(ServerFrame::Cancel { id: lease.id.clone() });
@@ -2016,7 +2606,14 @@ impl RelayCore {
         });
     }
 
-    pub async fn reserve(&self, session: Arc<Session>, allow_preempt: bool, wait: Duration,
+    /// A place in the wait queue for a request about to wait, or a
+    /// `queue_full` error when MAX_WAITING requests already wait.
+    fn queue_place(&self) -> Result<QueuePlace<'_>, RelayError> {
+        QueuePlace::take(&self.waiting)
+            .ok_or_else(|| RelayError::new(503, "queue_full", "The relay request queue is full."))
+    }
+
+    pub async fn reserve(self: &Arc<Self>, session: Arc<Session>, allow_preempt: bool, wait: Duration,
                          exclude: Option<String>) -> Result<Arc<Lease>, RelayError> {
         let deadline = tokio::time::Instant::now() + wait;
         // Feature D selection timing: find_start is request acceptance into
@@ -2034,12 +2631,23 @@ impl RelayCore {
             let fut = self.changed.notified();
             tokio::pin!(fut);
             fut.as_mut().enable();
-            let mut pinned_wait = false;
-            let choice = {
+            // The earliest moment (epoch ms) a worker skipped below for a
+            // reason that runs out by itself (a suspension, an owner-affinity
+            // window, a preemption hold) becomes eligible again. Nothing
+            // notifies when those expire, so a waiter rescans then.
+            let mut next_expiry_ms: Option<u64> = None;
+            let mut note_expiry = |at: u64| {
+                next_expiry_ms = Some(next_expiry_ms.map_or(at, |t| t.min(at)));
+            };
+            let now_ms = (epoch() * 1000.0) as u64;
+            let (choice, place) = 'pick: {
                 let mut core = self.lock();
-                let now = epoch() as u64;
-                let now_ms = (epoch() * 1000.0) as u64;
-                let eligible: Vec<Arc<WorkerState>> = core.workers.values()
+                let now = now_ms / 1000;
+                let tried = session.tried.lock().unwrap_or_else(|e| e.into_inner()).clone();
+                // Workers that could serve this request, suspended or not,
+                // leaving out every worker it already ran on (a reissue
+                // tries each machine at most once).
+                let matching: Vec<&Arc<WorkerState>> = core.workers.values()
                     .filter(|w| !w.closing.load(Ordering::Relaxed)
                         && !w.paused.load(Ordering::Relaxed)
                         && w.models.iter().any(|m| m == &session.model)
@@ -2050,51 +2658,54 @@ impl RelayCore {
                         && (session.min_context == 0
                             || w.contexts.get(&session.model).copied().unwrap_or(0)
                                 >= session.min_context)
-                        && exclude.as_deref().map(|e| e != w.id.as_str()).unwrap_or(true))
+                        && exclude.as_deref().map(|e| e != w.id.as_str()).unwrap_or(true)
+                        && !tried.contains(&w.id))
+                    .collect();
+                // Bad workers are out of circulation while suspended. Once
+                // the suspension decays they stay eligible, but rank last
+                // while they hold strikes, and the next failure re-suspends
+                // instantly (failures>0).
+                let eligible: Vec<Arc<WorkerState>> = matching.iter()
                     .filter(|w| {
-                        // Bad workers are out of circulation while suspended.
-                        // Once the suspension decays they stay eligible, but
-                        // the next failure re-suspends instantly (failures>0).
                         let until = w.suspended_until.load(Ordering::Relaxed);
+                        if until > now {
+                            note_expiry(until * 1000);
+                        }
                         until <= now
                     })
-                    .cloned()
+                    .map(|w| Arc::clone(w))
                     .collect();
-                // Pinned sessions (dashboard chat popup) bypass ranking
-                // entirely: only the pinned worker is eligible. If it is
-                // gone, paused, or does not serve the model, fail fast with
-                // a clear error instead of silently routing elsewhere.
-                let pinned_choice: Option<Option<Choice>> = session.pinned.as_deref().map(|pin| {
-                    let eligible_for_pin = core.workers.values()
-                        .any(|w| w.id == pin
-                            && !w.closing.load(Ordering::Relaxed)
-                            && w.models.iter().any(|m| m == &session.model)
-                            && eligible.iter().any(|e| e.id == pin));
-                    if !eligible_for_pin {
-                        return None; // handled as an error below
+                // Seconds until the first suspended match is back, if every
+                // match is suspended.
+                let all_suspended_for = if eligible.is_empty() {
+                    matching.iter()
+                        .map(|w| w.suspended_until.load(Ordering::Relaxed).saturating_sub(now))
+                        .min()
+                } else {
+                    None
+                };
+                // Pinned sessions (dashboard chat popup, benchmarks) bypass
+                // ranking entirely: only the pinned worker is eligible. If it
+                // is gone, paused, or does not serve the model, fail fast
+                // with a clear error. If it is busy, wait for it: a pinned
+                // request never takes, preempts or bumps another worker.
+                if let Some(pin) = session.pinned.as_deref() {
+                    let Some(worker) = eligible.iter().find(|w| w.id == pin) else {
+                        return Err(RelayError::new(503, "worker_unavailable",
+                            "The pinned worker is offline, paused, or does not serve this model."));
+                    };
+                    if worker.free() {
+                        return Ok(self.lease_locked(session.clone(), worker,
+                                                    Allocation::None, None, &mut core,
+                                                    Some(selection_timing(find_start, queue_ms, cache_ms))));
                     }
-                    let free = core.workers.values()
-                        .filter(|w| w.id == pin && !w.paused.load(Ordering::Relaxed))
-                        .find(|w| w.free())
-                        .cloned();
-                    match free {
-                        Some(worker) => Some(Choice::Lease(
-                            self.lease_locked(session.clone(), &worker,
-                                              Allocation::None, None, &mut core,
-                                              Some(selection_timing(find_start, queue_ms, cache_ms))))),
-                        None => Some(Choice::Wait),
-                    }
-                });
-                if session.pinned.is_some() {
-                    match pinned_choice.flatten() {
-                        Some(Choice::Lease(lease)) => return Ok(lease),
-                        Some(Choice::Wait) | Some(Choice::Preempt(_)) | Some(Choice::Bump(_)) =>
-                            pinned_wait = true,
-                        None => {
-                            return Err(RelayError::new(503, "worker_unavailable",
-                                "The pinned worker is offline, paused, or does not serve this model."));
-                        }
-                    }
+                    break 'pick (Choice::Wait, Some(self.queue_place()?));
+                }
+                if let Some(secs) = all_suspended_for {
+                    return Err(RelayError::new(503, "workers_unhealthy",
+                        format!("Every worker that serves {} is suspended after repeated \
+                                 failures. The first is back in {}s.", session.model, secs))
+                        .with_retry_after(secs.max(1)));
                 }
                 if eligible.is_empty() {
                     return Err(if session.vision {
@@ -2118,13 +2729,17 @@ impl RelayCore {
                 // owner's own requests remain eligible. Applied after the
                 // emptiness check above so a scoped-out worker still reads
                 // as "busy" (retryable) rather than "no worker".
-                let affinity_ms = owner_affinity_ms();
+                let affinity_ms = self.owner_affinity_ms.load(Ordering::Relaxed);
                 let eligible: Vec<Arc<WorkerState>> = eligible.into_iter()
                     .filter(|w| {
                         let last = w.owner_last_used_ms.load(Ordering::Relaxed);
-                        !(last > 0
+                        let scoped_out = last > 0
                             && now_ms.saturating_sub(last) < affinity_ms
-                            && session.caller.as_deref() != Some(w.owner.as_str()))
+                            && session.caller.as_deref() != Some(w.owner.as_str());
+                        if scoped_out {
+                            note_expiry(last + affinity_ms);
+                        }
+                        !scoped_out
                     })
                     .collect();
                 // Preemption slot-hold (Feature 2, Dec 23 2026): a worker
@@ -2137,80 +2752,61 @@ impl RelayCore {
                 let eligible: Vec<Arc<WorkerState>> = eligible.into_iter()
                     .filter(|w| {
                         let hold = w.hold.lock().unwrap_or_else(|e| e.into_inner());
-                        !matches!(hold.as_ref(),
+                        match hold.as_ref() {
                             Some((sid, until))
-                                if *until > now_ms && sid.as_str() != session.id.as_str())
+                                if *until > now_ms && sid.as_str() != session.id.as_str() => {
+                                note_expiry(*until);
+                                false
+                            }
+                            _ => true,
+                        }
                     })
                     .collect();
                 // Prefix-match routing: score each eligible worker by the
                 // longest conversation prefix its last successful request
                 // shares with this one (from index zero, scope-checked).
-                // Highest score wins; ties (including all-zero) break by
+                // Workers with fewer strikes come first, so one that just
+                // failed (its record is cleared, so it would otherwise look
+                // never-used) is a last resort, not the next pick. Then the
+                // highest score wins; ties (including all-zero) break by
                 // least recently dispatched, never-used workers first.
                 // Owner-first still applies as the primary partition.
                 let incoming: Option<&Vec<serde_json::Value>> =
                     session.body.get("messages").and_then(serde_json::Value::as_array);
-                let score_of = |w: &WorkerState| -> usize {
+                // Each worker's rank key is computed once: the prefix match
+                // walks the whole stored conversation and runs under the
+                // core lock, so the comparator must not redo it.
+                let rank_key = |w: &WorkerState| -> (u32, std::cmp::Reverse<usize>, f64) {
                     let record = w.record.lock().unwrap_or_else(|e| e.into_inner());
                     let record = record.as_ref();
-                    if !same_scope(record, session.caller.as_deref(), &session.model) {
-                        return 0;
-                    }
-                    let record = record.filter(|r| epoch() - r.dispatched <= RECORD_TTL);
-                    match incoming {
-                        Some(messages) => matching_prefix(record, messages),
-                        None => 0,
-                    }
-                };
-                let dispatch_of = |w: &WorkerState| -> f64 {
-                    w.record.lock().unwrap_or_else(|e| e.into_inner())
-                        .as_ref().map(|r| r.dispatched).unwrap_or(0.0)
-                };
-                let rank = |w: &WorkerState| -> (std::cmp::Reverse<usize>, f64, String) {
-                    (std::cmp::Reverse(score_of(w)), dispatch_of(w), w.name.clone())
-                };
-                let mut own: Vec<Arc<WorkerState>> = Vec::new();
-                let mut rest: Vec<Arc<WorkerState>> = Vec::new();
-                for worker in &eligible {
-                    let mine = session.caller.as_deref()
-                        .map(|caller| caller == worker.owner.as_str())
-                        .unwrap_or(false);
-                    if mine {
-                        own.push(worker.clone());
+                    let dispatched = record.map(|r| r.dispatched).unwrap_or(0.0);
+                    let score = if same_scope(record, session.caller.as_deref(), &session.model) {
+                        let fresh = record.filter(|r| epoch() - r.dispatched <= RECORD_TTL);
+                        incoming.map(|messages| matching_prefix(fresh, messages)).unwrap_or(0)
                     } else {
-                        rest.push(worker.clone());
-                    }
-                }
+                        0
+                    };
+                    (w.ranking_strikes(epoch() as u64), std::cmp::Reverse(score), dispatched)
+                };
+                let ranked = |workers: Vec<Arc<WorkerState>>| -> Vec<Arc<WorkerState>> {
+                    let mut keyed: Vec<_> = workers.into_iter().map(|w| (rank_key(&w), w)).collect();
+                    keyed.sort_by(|(ka, a), (kb, b)| {
+                        ka.0.cmp(&kb.0).then(ka.1.cmp(&kb.1))
+                            .then(ka.2.total_cmp(&kb.2)).then_with(|| a.name.cmp(&b.name))
+                    });
+                    keyed.into_iter().map(|(_, w)| w).collect()
+                };
+                let (own, rest): (Vec<Arc<WorkerState>>, Vec<Arc<WorkerState>>) = eligible.into_iter()
+                    .partition(|worker| session.caller.as_deref() == Some(worker.owner.as_str()));
                 let cache_started = Instant::now();
-                own.sort_by(|a, b| {
-                    let (ka, kb) = (rank(a), rank(b));
-                    ka.0.cmp(&kb.0).then(ka.1.total_cmp(&kb.1)).then(ka.2.cmp(&kb.2))
-                });
-                rest.sort_by(|a, b| {
-                    let (ka, kb) = (rank(a), rank(b));
-                    ka.0.cmp(&kb.0).then(ka.1.total_cmp(&kb.1)).then(ka.2.cmp(&kb.2))
-                });
+                let own = ranked(own);
+                let rest = ranked(rest);
                 // Prefix/cache-match timing only when there were incoming
-                // messages to match against (null otherwise, e.g. pinned
-                // routing or a body without messages).
+                // messages to match against (null otherwise, e.g. a body
+                // without messages).
                 if incoming.is_some() {
                     let elapsed_ms = cache_started.elapsed().as_secs_f64() * 1000.0;
                     cache_ms = Some(cache_ms.unwrap_or(0.0) + elapsed_ms);
-                }
-                if pinned_wait {
-                    // Pinned sessions re-enter this loop on every wake-up;
-                    // only the pinned worker's slot matters here.
-                    let pin = session.pinned.as_deref().unwrap_or("");
-                    let free = core.workers.values()
-                        .filter(|w| w.id == pin && !w.paused.load(Ordering::Relaxed)
-                            && !w.closing.load(Ordering::Relaxed))
-                        .find(|w| w.free())
-                        .cloned();
-                    if let Some(worker) = free {
-                        return Ok(self.lease_locked(session.clone(), &worker,
-                                                    Allocation::None, None, &mut core,
-                                                    Some(selection_timing(find_start, queue_ms, cache_ms))));
-                    }
                 }
                 if let Some(worker) = own.iter().find(|w| w.free()) {
                     return Ok(self.lease_locked(session.clone(), worker,
@@ -2246,6 +2842,7 @@ impl RelayCore {
                             .collect();
                         if let Some(job) = borrowed.into_iter()
                             .min_by_key(|job| (job.session.caller.is_some(), std::cmp::Reverse(job.started)))
+                            .filter(|job| job.claim_preempt())
                         {
                             found = Some(job);
                             break;
@@ -2273,7 +2870,8 @@ impl RelayCore {
                     match session.caller.as_deref() {
                         Some(caller) if self.earned_credits(caller) > 0.0
                             && self.credit_can_admit(caller, &session) =>
-                            self.bump_candidate(caller, &rest, &core),
+                            self.bump_candidate(caller, &rest, &core)
+                                .filter(|job| job.claim_preempt()),
                         _ => None,
                     }
                 } else {
@@ -2328,38 +2926,49 @@ impl RelayCore {
                 // re-scan and skip the held worker, while the preemptor
                 // itself (session.id matches) stays eligible and consumes
                 // the hold in lease_locked.
-                if let Choice::Preempt(job) = &choice {
-                    if let Some(worker) = core.workers.get(&job.worker) {
-                        *worker.hold.lock().unwrap_or_else(|e| e.into_inner()) =
-                            Some((session.id.clone(), now_ms + preempt_hold_ms()));
-                    }
+                if let Choice::Preempt(job) = &choice
+                    && let Some(worker) = core.workers.get(&job.worker)
+                {
+                    *worker.hold.lock().unwrap_or_else(|e| e.into_inner()) =
+                        Some((session.id.clone(),
+                              now_ms + self.preempt_hold_ms.load(Ordering::Relaxed)));
                 }
                 // Queue accounting: a Wait choice (no free slot, or capped by
-                // allocation control) bumps the waiting counter, bounded by
-                // MAX_WAITING. The paired decrement happens after the wait
-                // timeout below, so increments and decrements stay matched.
-                if matches!(choice, Choice::Wait)
-                    && self.waiting.fetch_add(1, Ordering::Relaxed) >= MAX_WAITING
-                {
-                    self.waiting.fetch_sub(1, Ordering::Relaxed);
-                    return Err(RelayError::new(503, "queue_full", "The relay request queue is full."));
-                }
-                choice
+                // allocation control) takes a place in the queue, bounded by
+                // MAX_WAITING. The place is given back when it is dropped:
+                // after the wait, on timeout, or when the client goes away
+                // and this future is dropped mid-wait.
+                let place = if matches!(choice, Choice::Wait) {
+                    Some(self.queue_place()?)
+                } else {
+                    None
+                };
+                (choice, place)
             };
             match choice {
                 Choice::Lease(job) => return Ok(job),
                 Choice::Preempt(job) => {
-                    self.kill(&job).await;
+                    // Claimed above, under the lock. Returns once the slot
+                    // is free; the victim's reissue carries on without us,
+                    // so re-scan now, inside the hold.
+                    let _reissue = self.recall_claimed(&job).await;
                 }
                 Choice::Bump(job) => {
                     self.bump(&job).await;
                 }
                 Choice::Wait => {
+                    // Sleep until something changes, the deadline, or the
+                    // first skipped worker's window runs out, whichever is
+                    // first. Waking for an expiry is not a timeout: rescan.
+                    let wake = next_expiry_ms
+                        .map(|at| tokio::time::Instant::now()
+                            + Duration::from_millis(at.saturating_sub(now_ms)))
+                        .map_or(deadline, |at| at.min(deadline));
                     let wait_started = Instant::now();
-                    let outcome = tokio::time::timeout_at(deadline, fut).await;
+                    let outcome = tokio::time::timeout_at(wake, fut).await;
                     queue_ms += wait_started.elapsed().as_secs_f64() * 1000.0;
-                    self.waiting.fetch_sub(1, Ordering::Relaxed);
-                    if outcome.is_err() {
+                    drop(place);
+                    if outcome.is_err() && wake >= deadline {
                         return Err(RelayError::new(503, "workers_busy", "All matching worker slots are busy."));
                     }
                 }
@@ -2368,7 +2977,24 @@ impl RelayCore {
     }
 
     fn fail_session(&self, session: &Arc<Session>, error: RelayError) {
-        let _ = session.tx.try_send(Downstream::Failed(error));
+        send_last(session, Downstream::Failed(error));
+    }
+
+    /// Fail the caller with `error`, unless a worker's own error response
+    /// is held: then the caller gets that response, status and body intact.
+    fn fail_or_deliver(&self, session: &Arc<Session>, error: RelayError,
+                       held: Option<HeldResponse>) {
+        let Some(held) = held else {
+            self.fail_session(session, error);
+            return;
+        };
+        session.response_started.store(true, Ordering::Relaxed);
+        let _ = session.tx.try_send(Downstream::Headers {
+            status: held.status, content_type: held.content_type });
+        if !held.body.is_empty() {
+            let _ = session.tx.try_send(Downstream::Chunk(held.body));
+        }
+        let _ = session.tx.try_send(Downstream::End);
     }
 
     /// Set the comms outcome for a lease attempt. First writer wins: the
@@ -2414,17 +3040,18 @@ impl RelayCore {
         let ms = lease.started.elapsed().as_millis() as u64;
         let core = self.lock();
         let client = session.cache_key.as_deref()
-            .and_then(|key| core.clients.get(key).copied());
+            .and_then(|key| core.clients.get(key));
         core.failures.lock().unwrap_or_else(|e| e.into_inner())
             .note_failure(&session.sig, client, &session.model, &excerpt,
                           &worker.name, reason, ms);
     }
 
     /// Seamless failover for a chat request whose worker died before any
-    /// content byte reached the client. Cancels the failed attempt's slot,
-    /// tells the still-waiting caller nothing (`Downstream::Moved` — the
-    /// api layer keeps waiting transparently), and reissues the SAME
-    /// session on another worker, excluding the one that just failed.
+    /// content byte reached the client. Cancels the failed attempt's slot
+    /// and reissues the SAME session on another worker, excluding the one
+    /// that just failed and every worker this session already tried. The still-waiting caller only gets
+    /// `Downstream::Moved` with the replacement lease: the api layer keeps
+    /// waiting transparently and attributes the response to that worker.
     ///
     /// When no replacement slot can be reserved (or the request is
     /// ineligible / out of budget), the caller receives the ORIGINAL error:
@@ -2433,7 +3060,29 @@ impl RelayCore {
     ///
     /// Like kill(), the core lock is never held across an await: guards are
     /// dropped before reserve()/wait_release() run.
-    pub async fn failover(&self, lease: &Arc<Lease>, code: &'static str, message: &str) {
+    pub async fn failover(self: &Arc<Self>, lease: &Arc<Lease>, code: &'static str, message: &str) {
+        self.failover_with(lease, code, message, None).await
+    }
+
+    /// Run a failover on its own task. A worker's frame loop must never
+    /// await one: the reissue can wait REISSUE_WAIT for a slot, and the
+    /// loop has to keep reading that worker's other frames meanwhile (its
+    /// Cancel acks above all, or their wait_release gives up and closes a
+    /// healthy worker). A plain fn, so the spawned future does not sit
+    /// inside its caller's future type.
+    fn spawn_failover(self: &Arc<Self>, lease: Arc<Lease>, code: &'static str,
+                      message: &'static str, held: Option<HeldResponse>) {
+        let core = self.clone();
+        tokio::spawn(async move {
+            core.failover_with(&lease, code, message, held).await;
+        });
+    }
+
+    /// [`RelayCore::failover`] for an attempt that ended in a worker's own
+    /// HTTP error response (error-hold): when no replacement can serve the
+    /// request, `held` is delivered instead of the generic error.
+    async fn failover_with(self: &Arc<Self>, lease: &Arc<Lease>, code: &'static str, message: &str,
+                           held: Option<HeldResponse>) {
         let session = lease.session.clone();
         // Exactly one failover attempt per lease, even when two terminal
         // paths (reaper + worker frame) race on it.
@@ -2448,7 +3097,7 @@ impl RelayCore {
             || session.response_started.load(Ordering::Relaxed)
             || session.attempts.load(Ordering::Relaxed) >= self.failover_attempts
         {
-            self.fail_session(&session, RelayError::new(status, code, message));
+            self.fail_or_deliver(&session, RelayError::new(status, code, message), held);
             return;
         }
         session.attempts.fetch_add(1, Ordering::Relaxed);
@@ -2468,43 +3117,47 @@ impl RelayCore {
         }
         if !self.wait_release(lease).await {
             // The worker would not even acknowledge the cancel: tear it down
-            // (its other leases are resolved by close_worker_sync — this
-            // lease is already guarded by failovering and will not be failed
-            // there) and continue: the reissue below only needs a slot
-            // elsewhere. The other eligible leases fail over here because
-            // this path only holds `&self` (no Arc to spawn detached).
+            // with close_worker, which fails over its other leases detached
+            // (this lease is already guarded by failovering and will not be
+            // failed there), and continue: the reissue below only needs a
+            // slot elsewhere.
             if let Some(worker) = worker {
-                for dead in self.close_worker_sync(&worker) {
-                    Box::pin(self.failover(&dead, "worker_disconnected",
-                        "The worker disconnected.")).await;
-                }
-                self.changed.notify_waiters();
+                self.close_worker(&worker);
             }
         }
         // Cancellation mid-flight: the worker's KV cache may hold a partial
         // conversation — clear its record before any reuse.
         self.clear_record(&lease.worker);
-        let _ = session.tx.try_send(Downstream::Moved);
         match Box::pin(self.reserve(session.clone(), false, REISSUE_WAIT,
                                     Some(lease.worker.clone()))).await {
-            Ok(job) => {
-                {
-                    let mut core = self.lock();
-                    core.counters.reissued += 1;
-                }
-                let command = {
-                    let core = self.lock();
-                    core.workers.get(&job.worker).map(|w| w.cmd.clone())
-                };
-                match command {
-                    Some(cmd) => {
-                        let _ = cmd.send(ServerFrame::Job { id: job.id.clone(), body: session.body.clone() });
-                    }
-                    None => self.fail_session(&session, RelayError::new(502, "worker_disconnected",
-                        "The replacement worker disconnected.")),
-                }
-            }
-            Err(_) => self.fail_session(&session, RelayError::new(status, code, message)),
+            Ok(job) => self.hand_over(&session, job),
+            Err(_) => self.fail_or_deliver(&session, RelayError::new(status, code, message), held),
+        }
+    }
+
+    /// Start a reissued attempt (failover or owner recall) on `job`, the
+    /// replacement lease: tell the caller first, then send the job. A
+    /// client that left while the replacement was being found gets nothing:
+    /// the lease is dropped unsent, so no worker generates for nobody.
+    fn hand_over(&self, session: &Arc<Session>, job: Arc<Lease>) {
+        // Before the job is sent, so it reaches the caller ahead of anything
+        // the replacement worker produces.
+        let moved = session.tx.try_send(Downstream::Moved(job.clone()));
+        let mut core = self.lock();
+        if matches!(moved, Err(mpsc::error::TrySendError::Closed(_))) {
+            self.set_outcome(&job, "client_gone");
+            self.drop_lease(&job, &mut core);
+            drop(core);
+            self.changed.notify_waiters();
+            return;
+        }
+        core.counters.reissued += 1;
+        drop(core);
+        // The same path as a first attempt, so the replacement gets its warm
+        // score and its worker's least-recently-dispatched stamp.
+        if self.dispatch(&job).is_err() {
+            self.fail_session(session, RelayError::new(502, "worker_disconnected",
+                "The replacement worker disconnected."));
         }
     }
 
@@ -2614,7 +3267,7 @@ impl RelayCore {
                 effective += (entitlement(member) - load.credit as f64).max(0.0);
             }
             let load = core.caller_load.get(caller).copied().unwrap_or_default();
-            if (load.credit as f64) < effective {
+            if below_share(load.credit, effective) {
                 let est = estimate_request_credits(session);
                 // Spend check keys off the single canonical earned-credits
                 // number (design §5.3), with the contribution-ledger
@@ -2656,7 +3309,7 @@ impl RelayCore {
             effective += (entitlement(member) - load.avail as f64).max(0.0);
         }
         let load = core.caller_load.get(caller).copied().unwrap_or_default();
-        if (load.avail as f64) < effective {
+        if below_share(load.avail, effective) {
             return Admit::Avail;
         }
         Admit::Wait
@@ -2752,13 +3405,11 @@ impl RelayCore {
     }
 
     /// Cancel an in-flight lease on its worker and wait for the slot to be
-    /// released. Marks the lease AND its session preempted (guard §5.2 #3 —
-    /// a job preempted once is never preempted again, even when reissued).
-    /// Returns false when the worker failed to acknowledge the cancel in
-    /// time and had to be closed (its leases are failed by close_worker).
-    async fn cancel_for_preempt(&self, lease: &Arc<Lease>) -> bool {
-        lease.preempted.store(true, Ordering::Relaxed);
-        lease.session.preempted.store(true, Ordering::Relaxed);
+    /// released. The caller has claimed the lease ([`Lease::claim_preempt`]),
+    /// so only one preemptor ever gets here per victim. Returns false when
+    /// the worker failed to acknowledge the cancel in time and had to be
+    /// closed (its leases are failed by close_worker).
+    async fn cancel_for_preempt(self: &Arc<Self>, lease: &Arc<Lease>) -> bool {
         lease.abandoned.store(true, Ordering::Relaxed);
         // Comms outcome: this attempt died because it was preempted.
         self.set_outcome(lease, "preempted");
@@ -2771,14 +3422,9 @@ impl RelayCore {
         }
         if !self.wait_release(lease).await {
             if let Some(worker) = worker {
-                // Same teardown as close_worker, awaited inline: this path
-                // only holds `&self`, so the other eligible leases' failovers
-                // run here instead of detached.
-                for dead in self.close_worker_sync(&worker) {
-                    Box::pin(self.failover(&dead, "worker_disconnected",
-                        "The worker disconnected.")).await;
-                }
-                self.changed.notify_waiters();
+                // The other leases' failovers run detached, so the
+                // preemptor is not held up by their reissues.
+                self.close_worker(&worker);
             }
             return false;
         }
@@ -2792,43 +3438,51 @@ impl RelayCore {
         true
     }
 
-    /// Owner-recall preemption (existing machinery): cancel the victim and
-    /// reissue its request elsewhere, failing it with 503 preempted when the
-    /// response had already begun or no other slot became free.
-    pub async fn kill(&self, lease: &Arc<Lease>) {
+    /// Owner-recall preemption: cancel the victim, then reissue its request
+    /// elsewhere, failing it with 503 preempted when the response had
+    /// already begun or no other slot became free within REISSUE_WAIT.
+    ///
+    /// Returns once the victim's slot is released. The reissue runs on its
+    /// own task (returned, for tests that want to wait on it), so the
+    /// preemptor takes the freed slot straight away instead of waiting up
+    /// to REISSUE_WAIT, past its slot-hold, for the victim to find a home.
+    /// A lease another preemption already claimed is left alone (None).
+    pub async fn kill(self: &Arc<Self>, lease: &Arc<Lease>) -> Option<tokio::task::JoinHandle<()>> {
+        if !lease.claim_preempt() {
+            return None;
+        }
+        self.recall_claimed(lease).await
+    }
+
+    /// [`RelayCore::kill`] for a victim the caller has already claimed.
+    async fn recall_claimed(self: &Arc<Self>, lease: &Arc<Lease>)
+        -> Option<tokio::task::JoinHandle<()>> {
         let session = lease.session.clone();
         let clean = !session.response_started.load(Ordering::Relaxed);
         if !self.cancel_for_preempt(lease).await {
-            return;
+            return None;
         }
-        let _ = session.tx.try_send(Downstream::Moved);
         if !clean {
             self.fail_session(&session, RelayError::new(503, "preempted",
                 "The machine owner recalled this machine and its response had already begun."));
-            return;
+            return None;
         }
-        match Box::pin(self.reserve(session.clone(), false, REISSUE_WAIT,
-                                    Some(lease.worker.clone()))).await {
-            Ok(job) => {
-                {
-                    let mut core = self.lock();
-                    core.counters.reissued += 1;
-                }
-                let command = {
-                    let core = self.lock();
-                    core.workers.get(&job.worker).map(|w| w.cmd.clone())
-                };
-                match command {
-                    Some(cmd) => {
-                        let _ = cmd.send(ServerFrame::Job { id: job.id.clone(), body: session.body.clone() });
-                    }
-                    None => self.fail_session(&session, RelayError::new(502, "worker_disconnected",
-                        "The replacement worker disconnected.")),
-                }
+        Some(self.reissue_recalled(session, lease.worker.clone()))
+    }
+
+    /// The detached half of [`RelayCore::kill`]: find the recalled session
+    /// a slot off `recalled` and hand it over. A plain fn, not async, so
+    /// the spawned future does not sit inside reserve's own future type.
+    fn reissue_recalled(self: &Arc<Self>, session: Arc<Session>, recalled: String)
+        -> tokio::task::JoinHandle<()> {
+        let core = self.clone();
+        tokio::spawn(async move {
+            match core.reserve(session.clone(), false, REISSUE_WAIT, Some(recalled)).await {
+                Ok(job) => core.hand_over(&session, job),
+                Err(_) => core.fail_session(&session, RelayError::new(503, "preempted",
+                    "Preempted by the machine's owner and no other worker slot became free.")),
             }
-            Err(_) => self.fail_session(&session, RelayError::new(503, "preempted",
-                "Preempted by the machine's owner and no other worker slot became free.")),
-        }
+        })
     }
 
     /// Earned-credit bump preemption (§5.2): cancel one in-flight general job
@@ -2836,7 +3490,8 @@ impl RelayCore {
     /// anywhere (that is the bump trigger), so the bumped caller receives a
     /// retryable 503 "preempted" (same error shape as owner recall) and the
     /// freed slot is granted to the arriving credit request on the next pass.
-    async fn bump(&self, lease: &Arc<Lease>) {
+    /// The caller has claimed the victim under the core lock.
+    async fn bump(self: &Arc<Self>, lease: &Arc<Lease>) {
         let session = lease.session.clone();
         if !self.cancel_for_preempt(lease).await {
             return;
@@ -2852,14 +3507,176 @@ impl RelayCore {
             .cloned()
     }
 
-    async fn forward(&self, lease: &Arc<Lease>, item: Downstream) {
-        if matches!(item, Downstream::Headers { .. } | Downstream::Chunk(_)) {
-            lease.session.response_started.store(true, Ordering::Relaxed);
+    /// Send one item to the client without waiting: this runs on the
+    /// worker's frame loop, which must keep reading that worker's other
+    /// frames. A client that is gone (its receiver dropped) or so far behind
+    /// that its channel is full gets its job cancelled on the worker, and
+    /// its answer ends as failed once it catches up. A terminal item needs
+    /// no cancel, since the lease ends right after; it goes as the session's
+    /// last item (send_last).
+    fn forward(self: &Arc<Self>, lease: &Arc<Lease>, item: Downstream) {
+        let content = matches!(item, Downstream::Headers { .. } | Downstream::Chunk(_));
+        if !content {
+            send_last(&lease.session, item);
+            return;
         }
-        let outcome = tokio::time::timeout(Duration::from_secs(2), lease.session.tx.send(item)).await;
-        if outcome.is_err() {
-            lease.abandoned.store(true, Ordering::Relaxed);
+        lease.session.response_started.store(true, Ordering::Relaxed);
+        let session = &lease.session;
+        let mut backlog = session.backlog.lock().unwrap_or_else(|e| e.into_inner());
+        if backlog.draining {
+            let size = match &item { Downstream::Chunk(bytes) => bytes.len(), _ => 0 };
+            if backlog.bytes + size <= CLIENT_BACKLOG_CAP {
+                backlog.bytes += size;
+                backlog.items.push_back(item);
+                return;
+            }
+            // Too far behind: drop the waiting answer bytes, so the
+            // failure queued next reaches the client as soon as it reads.
+            backlog.items.retain(|item| !matches!(item, Downstream::Headers { .. } | Downstream::Chunk(_)));
+            backlog.bytes = 0;
+            drop(backlog);
+            self.client_too_slow(lease);
+            return;
         }
+        match session.tx.try_send(item) {
+            Ok(()) => {}
+            // A full channel: the client is behind. Main waited up to
+            // CLIENT_GRACE for room on the worker's frame loop. The wait
+            // now runs on its own task, with later items queued behind it
+            // in order, so a short pause in reading loses nothing.
+            Err(mpsc::error::TrySendError::Full(item)) => {
+                let size = match &item { Downstream::Chunk(bytes) => bytes.len(), _ => 0 };
+                backlog.bytes += size;
+                backlog.items.push_back(item);
+                backlog.draining = true;
+                drop(backlog);
+                let core = self.clone();
+                let lease = lease.clone();
+                tokio::spawn(async move { core.drain_backlog(&lease).await });
+            }
+            Err(mpsc::error::TrySendError::Closed(_)) => {
+                drop(backlog);
+                self.client_too_slow(lease);
+            }
+        }
+    }
+
+    /// Deliver a session's backlog in order. Content waits at most
+    /// CLIENT_GRACE per item; the item that ends the answer waits as long
+    /// as the client takes (see send_last).
+    async fn drain_backlog(self: &Arc<Self>, lease: &Arc<Lease>) {
+        let session = &lease.session;
+        loop {
+            let item = {
+                let mut backlog = session.backlog.lock().unwrap_or_else(|e| e.into_inner());
+                match backlog.items.pop_front() {
+                    Some(item) => {
+                        if let Downstream::Chunk(bytes) = &item {
+                            backlog.bytes = backlog.bytes.saturating_sub(bytes.len());
+                        }
+                        item
+                    }
+                    None => {
+                        backlog.draining = false;
+                        return;
+                    }
+                }
+            };
+            let content = matches!(item, Downstream::Headers { .. } | Downstream::Chunk(_));
+            if !content {
+                let _ = session.tx.send(item).await;
+                continue;
+            }
+            match tokio::time::timeout(CLIENT_GRACE, session.tx.send(item)).await {
+                Ok(Ok(())) => {}
+                _ => {
+                    // The client is too slow (or gone). Drop the waiting
+                    // answer bytes. If the answer's ending was already
+                    // queued (a failure, say), it still goes out;
+                    // otherwise the job stops and the answer ends as
+                    // client_too_slow.
+                    let ending = {
+                        let mut backlog = session.backlog.lock().unwrap_or_else(|e| e.into_inner());
+                        let ending = backlog.items.drain(..).find(|item|
+                            !matches!(item, Downstream::Headers { .. } | Downstream::Chunk(_)));
+                        backlog.bytes = 0;
+                        backlog.draining = false;
+                        ending
+                    };
+                    match ending {
+                        Some(item) => {
+                            if !lease.abandoned.load(Ordering::Relaxed) {
+                                self.client_gone(session);
+                            }
+                            send_last(session, item);
+                        }
+                        None if lease.abandoned.load(Ordering::Relaxed) =>
+                            self.fail_session(session, RelayError::new(502, "client_too_slow",
+                                "The answer was stopped because the client fell too far behind reading it.")),
+                        None => self.client_too_slow(lease),
+                    }
+                    return;
+                }
+            }
+        }
+    }
+
+    /// The client fell too far behind (or left): stop the job and end the
+    /// answer with client_too_slow.
+    fn client_too_slow(self: &Arc<Self>, lease: &Arc<Lease>) {
+        // An abandoned lease was already given up (release_held can forward
+        // a second item after the first found no room): end it only once.
+        if lease.abandoned.load(Ordering::Relaxed) {
+            return;
+        }
+        self.client_gone(&lease.session);
+        // The cancelled lease forwards nothing more, and the stream
+        // keeps the sender alive, so without this the client would read
+        // what is buffered and then wait forever.
+        self.fail_session(&lease.session, RelayError::new(502, "client_too_slow",
+            "The answer was stopped because the client fell too far behind reading it."));
+    }
+
+    /// Error-hold: while this lease's response is an HTTP error, keep its
+    /// body back so the terminal frame can judge it before anything reaches
+    /// the client. Returns true when `bytes` was held. A body that would
+    /// outgrow ERROR_HOLD_CAP is not held: the caller releases what is held
+    /// (release_held) and forwards `bytes` as usual.
+    fn hold_error_chunk(&self, lease: &Arc<Lease>, bytes: &[u8]) -> bool {
+        {
+            let mut held = lease.held_error.lock().unwrap_or_else(|e| e.into_inner());
+            match held.as_mut() {
+                Some(body) if body.len() + bytes.len() <= ERROR_HOLD_CAP =>
+                    body.extend_from_slice(bytes),
+                _ => return false,
+            }
+        }
+        // Keep the comms reply excerpt (the error text) like any other body.
+        self.accumulate(lease, bytes);
+        true
+    }
+
+    /// Deliver what the lease is holding back, in order: the stashed
+    /// Headers, then any held error body. A no-op once released.
+    fn release_held(self: &Arc<Self>, lease: &Arc<Lease>) {
+        let stashed = lease.stashed_headers.lock().unwrap_or_else(|e| e.into_inner()).take();
+        if let Some((status, content_type)) = stashed {
+            self.forward(lease, Downstream::Headers { status, content_type });
+        }
+        let held = lease.held_error.lock().unwrap_or_else(|e| e.into_inner()).take();
+        if let Some(body) = held.filter(|body| !body.is_empty()) {
+            self.forward(lease, Downstream::Chunk(body));
+        }
+    }
+
+    /// Take a held error response (stashed Headers plus held body) off the
+    /// lease, to hand to failover as the answer of last resort.
+    fn take_held_response(&self, lease: &Arc<Lease>) -> Option<HeldResponse> {
+        let (status, content_type) =
+            lease.stashed_headers.lock().unwrap_or_else(|e| e.into_inner()).take()?;
+        let body = lease.held_error.lock().unwrap_or_else(|e| e.into_inner())
+            .take().unwrap_or_default();
+        Some(HeldResponse { status, content_type, body })
     }
 
     pub fn backend_failed(&self) -> RelayError {
@@ -2868,42 +3685,37 @@ impl RelayCore {
     }
 
     pub fn dispatch(&self, lease: &Arc<Lease>) -> Result<(), RelayError> {
-        let core = self.lock();
-        match core.workers.get(&lease.worker) {
-            Some(worker) => {
-                // Mark the worker's record as dispatched now: tie-breaking
-                // uses least-recently-dispatched, and the record itself is
-                // only replaced on success (failures clear it instead).
-                let now = epoch();
-                // Cache stats: the record is still the PREVIOUS request's, so
-                // scoring now measures how warm this request arrived for this
-                // backend — exactly what the router's prefix-match picked.
-                if lease.kind == JobKind::Chat {
-                    let incoming = lease.session.body.get("messages")
-                        .and_then(serde_json::Value::as_array);
-                    let score = {
-                        let record = worker.record.lock().unwrap_or_else(|e| e.into_inner());
-                        let record = record.as_ref();
-                        if same_scope(record, lease.session.caller.as_deref(), &lease.session.model) {
-                            match incoming {
-                                Some(messages) => matching_prefix(record, messages),
-                                None => 0,
-                            }
-                        } else {
-                            0
-                        }
-                    };
-                    lease.warm_score.store(score, Ordering::Relaxed);
-                }
-                if let Some(record) = worker.record.lock().unwrap_or_else(|e| e.into_inner()).as_mut() {
-                    record.dispatched = now;
-                }
-                worker.cmd
-                    .send(ServerFrame::Job { id: lease.id.clone(), body: lease.session.body.clone() })
-                    .map_err(|_| RelayError::new(502, "worker_disconnected", "The worker disconnected."))
+        // Only the worker lookup needs the core lock. The prefix match and
+        // the body copy below can be large, so they run after it is let go.
+        let worker = self.lock().workers.get(&lease.worker).cloned();
+        let Some(worker) = worker else {
+            return Err(RelayError::new(502, "worker_disconnected", "The worker disconnected."));
+        };
+        // Cache stats: the record is still the PREVIOUS request's, so scoring
+        // now measures how warm this request arrived for this backend,
+        // exactly what the router's prefix-match picked. Then mark the record
+        // as dispatched now: tie-breaking uses least-recently-dispatched, and
+        // the record itself is only replaced on success (failures clear it).
+        {
+            let mut record = worker.record.lock().unwrap_or_else(|e| e.into_inner());
+            if lease.kind == JobKind::Chat {
+                let incoming = lease.session.body.get("messages")
+                    .and_then(serde_json::Value::as_array);
+                let score = match incoming {
+                    Some(messages) if same_scope(record.as_ref(), lease.session.caller.as_deref(),
+                                                 &lease.session.model) =>
+                        matching_prefix(record.as_ref(), messages),
+                    _ => 0,
+                };
+                lease.warm_score.store(score, Ordering::Relaxed);
             }
-            None => Err(RelayError::new(502, "worker_disconnected", "The worker disconnected.")),
+            if let Some(record) = record.as_mut() {
+                record.dispatched = epoch();
+            }
         }
+        worker.cmd
+            .send(ServerFrame::Job { id: lease.id.clone(), body: lease.session.body.clone() })
+            .map_err(|_| RelayError::new(502, "worker_disconnected", "The worker disconnected."))
     }
 
     /// Accumulate response bytes for reply assembly (capped; over-cap marks
@@ -2935,7 +3747,9 @@ impl RelayCore {
         }
         let bytes = lease.accumulated.lock().unwrap_or_else(|e| e.into_inner()).clone();
         let text = String::from_utf8_lossy(&bytes);
-        let reply = if text.contains("data:") {
+        // Go by the content type the worker reported, not the body text: a
+        // JSON answer can mention "data:" (as in "metadata:").
+        let reply = if lease.streaming.load(Ordering::Relaxed) {
             assemble_stream_reply(&text)
         } else {
             assemble_plain_reply(&text)
@@ -2965,7 +3779,7 @@ impl RelayCore {
         }
     }
 
-    async fn route_terminal(&self, worker_id: &str, id: &str, kind: TerminalKind) {
+    fn route_terminal(self: &Arc<Self>, worker_id: &str, id: &str, kind: TerminalKind) {
         let (lease, has_headers, abandoned) = {
             let core = self.lock();
             match core.jobs.get(id).filter(|lease| lease.worker == worker_id) {
@@ -2975,45 +3789,85 @@ impl RelayCore {
             }
         };
         if lease.session.kind == JobKind::Probe {
-            // Probe finished without a usable answer (or with an error frame):
-            // the spawn loop already drained/timeout-ed; just release accounting.
-            let mut core = self.lock();
-            core.probing.remove(&lease.id);
-            if let Some(set) = core.probing_models.get_mut(worker_id) {
-                set.remove(&lease.session.model);
-                if set.is_empty() {
-                    core.probing_models.remove(worker_id);
-                }
-            }
-            self.drop_lease(&lease, &mut core);
-            self.changed.notify_waiters();
+            // Only a held 4xx gets here still running (route() finishes a
+            // probe on any other Headers). A clean client error means the
+            // model takes no images; a resource failure, an Error frame or
+            // an End with no Headers records no answer.
+            let status = lease.status.load(Ordering::Relaxed);
+            let no_images = kind == TerminalKind::End && refuses_images(status) && {
+                let held = lease.held_error.lock().unwrap_or_else(|e| e.into_inner()).take();
+                !is_worker_fault(status, held.as_deref().unwrap_or_default())
+            };
+            self.finish_probe(&lease.id, no_images.then_some(false));
             return;
         }
-        let succeeded = !abandoned && kind == TerminalKind::End && has_headers;
+        // Error-hold verdict (Dec 24 2026): a job that ended cleanly (End)
+        // with an HTTP error status is either the caller's fault (a bad
+        // request: delivered as is, the worker is healthy) or the worker's
+        // (out of GPU memory, engine not ready). A worker fault is treated
+        // exactly like a worker Error frame: strike, hang failure,
+        // failover. relay-worker passes backend statuses through verbatim
+        // and ends with End, so the hub is where this must be judged.
+        let status = lease.status.load(Ordering::Relaxed);
+        let http_error = kind == TerminalKind::End && has_headers && status >= 400;
+        let fault = if http_error {
+            let held = lease.held_error.lock().unwrap_or_else(|e| e.into_inner());
+            judge_error(status, held.as_deref().unwrap_or_default())
+        } else {
+            Fault::Caller
+        };
+        let worker_fault = http_error && fault == Fault::Worker;
+        // The backend answered for itself: a real response reached the
+        // relay and was not the worker's fault (a genuine client error
+        // counts, the backend handled it correctly). Only this clears
+        // strikes. A Cancelled frame is just the worker acknowledging the
+        // relay's own Cancel (sent after abandon() or the reaper already
+        // struck it), and an End with no Headers carried no response, so
+        // neither is evidence of health. A benchmark is the hub's own
+        // request, so only a 2xx answer to it counts: a model refusing it
+        // with a 4xx measured nothing.
+        let healthy = !abandoned && kind == TerminalKind::End && has_headers && !worker_fault
+            && (lease.session.kind == JobKind::Chat || !http_error);
+        let succeeded = healthy && !http_error;
+        // Why the attempt failed on the worker's side (an Error frame or a
+        // worker-fault HTTP error); None when the worker is not to blame.
+        // Feeds the hang tracker and the comms outcome verbatim.
+        let failure_reason: Option<String> = match &kind {
+            TerminalKind::Error { budget: true, .. } => Some("timeout".to_string()),
+            TerminalKind::Error { reason, .. } =>
+                Some(reason.clone().unwrap_or_else(|| "backend_error".to_string())),
+            _ if worker_fault => Some(format!("http_{status}")),
+            _ => None,
+        };
         // Any terminal frame is proof of worker liveness at the relay
         // protocol level; the worker process is responsive. An explicit
-        // worker Error frame (backend failed / stream broke) is a backend
-        // failure: count a strike toward suspension. Success clears the
-        // strike counter. EXCEPTION: a "timeout" reason means the job simply
-        // exceeded the overall 300s budget while the backend stayed healthy
-        // (large fresh prefill — a long query, not a broken machine): no
-        // strike. Callers are already protected by the per-request budget.
+        // worker Error frame (backend failed / stream broke) or a
+        // worker-fault HTTP error is a backend failure: count a strike
+        // toward suspension. A healthy response (see `healthy` above)
+        // clears the strike counter; anything else leaves it alone.
+        // EXCEPTION: a "timeout" reason means the backend sent nothing for
+        // 300s. Once that is a long prefill, not a broken machine, so the
+        // first one is free; a run of them is a wedged backend and strikes
+        // (see note_timeout).
         let worker: Option<Arc<WorkerState>> = {
             let core = self.lock();
             let worker = core.workers.get(worker_id).cloned();
             drop(core);
             if let Some(worker) = &worker {
-                match kind {
-                    TerminalKind::Error { budget: true, .. } => {
-                        tracing::info!(
-                            worker = %worker.name,
-                            "job exceeded the overall time budget on a healthy backend (long query); not counted as a failure"
-                        );
-                    }
+                match &kind {
+                    TerminalKind::Error { budget: true, .. } => self.note_timeout(worker),
                     TerminalKind::Error { budget: false, .. } =>
                         self.note_failure(worker, "worker_error"),
-                    TerminalKind::End | TerminalKind::Cancelled => {
+                    TerminalKind::End if worker_fault =>
+                        self.note_failure(worker, failure_reason.as_deref().unwrap_or("http_error")),
+                    TerminalKind::End if healthy => {
                         self.note_success(worker);
+                        // A clean registration benchmark clears routing
+                        // strikes, as it cleared every strike on main. A
+                        // chat success does not (see STRIKE_EXPIRY_SECS).
+                        if succeeded && lease.session.kind == JobKind::Benchmark {
+                            worker.clear_rank_strikes();
+                        }
                         // Owner-affinity window (Feature 1): a healthy
                         // completion by the machine owner refreshes the
                         // window to completion time — long jobs anchor the
@@ -3025,6 +3879,9 @@ impl RelayCore {
                                 (epoch() * 1000.0) as u64, Ordering::Relaxed);
                         }
                     }
+                    // A Cancelled ack, an End without Headers, or an End
+                    // on an abandoned lease: no evidence either way.
+                    TerminalKind::End | TerminalKind::Cancelled => {}
                 }
             }
             worker
@@ -3033,51 +3890,42 @@ impl RelayCore {
         // counts — the worker's cumulative hang counter (never reset by a
         // success) and the query-signature failure tracker (same query
         // failing repeatedly => critical failure for admin payloads).
-        if matches!(&kind, TerminalKind::Error { .. }) {
-            if let Some(worker) = &worker {
-                let reason = match &kind {
-                    TerminalKind::Error { budget: true, .. } => "timeout",
-                    TerminalKind::Error { budget: false, reason } =>
-                        reason.as_deref().unwrap_or("backend_error"),
-                    _ => unreachable!(),
-                };
-                self.note_hang_failure(&lease, worker, reason);
-            }
+        if let (Some(reason), Some(worker)) = (&failure_reason, &worker) {
+            self.note_hang_failure(&lease, worker, reason);
         }
-        // Failover (Dec 22 2026): a worker Error frame of ANY reason, while
+        // Failover (Dec 22 2026): a failed attempt of ANY reason, while
         // nothing has reached the client yet (headers-hold keeps the whole
-        // prefill window eligible), reissues the SAME session on another
-        // worker instead of failing the caller. Strike rules above are
-        // unchanged. The lease must be dropped BEFORE awaiting failover —
-        // its wait_release polls for the lease leaving the jobs table.
-        if !abandoned
-            && matches!(&kind, TerminalKind::Error { .. })
-            && self.failover_eligible(&lease)
-        {
+        // prefill window eligible, error-hold keeps an error body back),
+        // reissues the SAME session on another worker instead of failing
+        // the caller. A worker-fault HTTP error hands its own response to
+        // failover, so the caller gets it if no other worker can serve.
+        // The lease must be dropped BEFORE the failover starts: its
+        // wait_release polls for the lease leaving the jobs table. The
+        // failover runs detached, so this worker's frame loop goes on.
+        if !abandoned && failure_reason.is_some() && self.failover_eligible(&lease) {
             let (code, message) = match &kind {
                 TerminalKind::Error { budget: true, .. } =>
                     ("timeout", "The worker did not respond in time."),
                 _ => ("backend_error", "The worker could not complete the local model request."),
             };
-            let outcome = match &kind {
-                TerminalKind::Error { budget: true, .. } => "timeout".to_string(),
-                TerminalKind::Error { reason, .. } =>
-                    reason.clone().unwrap_or_else(|| "backend_error".to_string()),
-                _ => unreachable!(),
-            };
-            self.set_outcome(&lease, &outcome);
+            self.set_outcome(&lease, failure_reason.as_deref().unwrap_or("backend_error"));
             // Failure: never trust the worker's cached conversation state.
             self.clear_record(&lease.worker);
+            let held = match &kind {
+                _ if worker_fault => self.take_held_response(&lease),
+                TerminalKind::Error { reply, .. } => reply.clone(),
+                _ => None,
+            };
             {
                 let mut core = self.lock();
                 self.drop_lease(&lease, &mut core);
             }
-            self.failover(&lease, code, message).await;
+            self.spawn_failover(lease, code, message, held);
             return;
         }
         if !abandoned {
             // Error frames now fail the caller immediately (504 for a
-            // healthy-backend time budget, 502 otherwise) instead of leaving
+            // worker time budget, 502 otherwise) instead of leaving
             // the session to the 300s job timeout — and failover-eligible
             // errors never reach here at all.
             let item = match &kind {
@@ -3086,17 +3934,30 @@ impl RelayCore {
                     Downstream::Failed(self.backend_failed()),
                 TerminalKind::Error { budget: true, .. } => Downstream::Failed(RelayError::new(
                     504, "timeout", "The worker did not respond in time.")),
+                // The worker sent the backend's own error reply and nothing
+                // has reached the caller: hand it over as the answer (a job
+                // pinned to this worker, or out of failover budget), so the
+                // caller sees the real status and message.
+                TerminalKind::Error { budget: false, reply: Some(reply), .. }
+                    if !lease.session.response_started.load(Ordering::Relaxed) => {
+                    self.forward(&lease, Downstream::Headers {
+                        status: reply.status, content_type: reply.content_type.clone() });
+                    if !reply.body.is_empty() {
+                        self.forward(&lease, Downstream::Chunk(reply.body.clone()));
+                    }
+                    Downstream::End
+                }
                 TerminalKind::Error { budget: false, .. } =>
                     Downstream::Failed(self.backend_failed()),
             };
-            // Headers-hold: deliver the stashed Headers right before the
-            // terminal item, so a lease that ended without any chunk still
-            // reaches the client as a real (possibly 200) response.
-            let stashed = lease.stashed_headers.lock().unwrap_or_else(|e| e.into_inner()).take();
-            if let Some((status, content_type)) = stashed {
-                self.forward(&lease, Downstream::Headers { status, content_type }).await;
-            }
-            self.forward(&lease, item).await;
+            // Headers-hold / error-hold: deliver the stashed Headers (and
+            // any held error body) right before the terminal item, so a
+            // lease that ended without a forwarded chunk still reaches the
+            // client as a real response: a 200, a client error, or a
+            // worker error that could not fail over (pinned, out of
+            // budget).
+            self.release_held(&lease);
+            self.forward(&lease, item);
         }
         if lease.session.kind == JobKind::Chat {
             if succeeded {
@@ -3116,20 +3977,18 @@ impl RelayCore {
                     tracker.prune(epoch());
                 }
             } else {
-                // Failure, cancellation, or disconnect: never trust the
-                // worker's cached conversation state again.
+                // Failure, cancellation, error status, or disconnect: never
+                // trust the worker's cached conversation state again.
                 self.clear_record(&lease.worker);
             }
         }
-        let outcome = match &kind {
-            TerminalKind::End if succeeded => "ok",
-            TerminalKind::End => "backend_error",
-            TerminalKind::Cancelled => "preempted",
-            TerminalKind::Error { budget: true, .. } => "timeout",
-            TerminalKind::Error { reason, .. } =>
-                reason.as_deref().unwrap_or("backend_error"),
-        };
-        self.set_outcome(&lease, outcome);
+        let outcome = failure_reason.unwrap_or_else(|| match kind {
+            TerminalKind::End if succeeded => "ok".to_string(),
+            TerminalKind::End if http_error => format!("http_{status}"),
+            TerminalKind::Cancelled => "preempted".to_string(),
+            _ => "backend_error".to_string(),
+        });
+        self.set_outcome(&lease, &outcome);
         let mut core = self.lock();
         self.drop_lease(&lease, &mut core);
     }
@@ -3139,6 +3998,7 @@ impl RelayCore {
             WorkerFrame::Register { .. } => {}
             WorkerFrame::Stats { id, tokens, seconds, prompt_tokens, cached_tokens, ttft_secs } => {
                 if let Some(lease) = self.lookup(worker_id, &id) {
+                    lease.touch();
                     let selection = lease.selection;
                     let snapshot = RelayStatsSnapshot {
                         tokens,
@@ -3172,32 +4032,36 @@ impl RelayCore {
                             }
                         });
                         let line = format!("data: {event}\n\n").into_bytes();
-                        // Ignore send errors: the client may already be gone.
-                        let _ = tokio::time::timeout(
-                            Duration::from_secs(2),
-                            lease.session.tx.send(Downstream::Chunk(line)),
-                        ).await;
+                        // Never wait on the client here (this is the worker's
+                        // frame loop), and ignore a send error: the client
+                        // may already be gone.
+                        // Behind any answer bytes still waiting for room.
+                        let mut backlog = lease.session.backlog.lock()
+                            .unwrap_or_else(|e| e.into_inner());
+                        if backlog.draining {
+                            backlog.items.push_back(Downstream::Chunk(line));
+                        } else {
+                            let _ = lease.session.tx.try_send(Downstream::Chunk(line));
+                        }
                     }
                 }
             }
             WorkerFrame::Headers { id, status, content_type } => {
                 let Some(lease) = self.lookup(worker_id, &id) else { return };
+                lease.touch();
                 if lease.session.kind == JobKind::Probe {
-                    // Probe answered: record the capability, release the lease.
-                    let model = lease.session.model.clone();
-                    let vision = (200..300).contains(&status);
-                    {
-                        let mut core = self.lock();
-                        core.probing.remove(&id);
-                        if let Some(set) = core.probing_models.get_mut(worker_id) {
-                            set.remove(&model);
-                            if set.is_empty() {
-                                core.probing_models.remove(worker_id);
-                            }
-                        }
-                        self.drop_lease(&lease, &mut core);
+                    if refuses_images(status) {
+                        // Either "this model takes no images" or a resource
+                        // failure dressed as a 4xx (llama.cpp's CUDA OOM is
+                        // a 400). Hold the body; the End frame decides.
+                        lease.status.store(status, Ordering::Relaxed);
+                        *lease.held_error.lock().unwrap_or_else(|e| e.into_inner()) = Some(Vec::new());
+                        return;
                     }
-                    self.finish_probe(worker_id, &model, vision).await;
+                    // A 2xx means vision. Anything else (5xx, 408, 429, a
+                    // 401 or 403 that refuses text too) says nothing about
+                    // the model: record no answer.
+                    self.finish_probe(&id, (200..300).contains(&status).then_some(true));
                     return;
                 }
                 lease.has_headers.store(true, Ordering::Relaxed);
@@ -3215,21 +4079,32 @@ impl RelayCore {
                 // here (handled above).
                 *lease.stashed_headers.lock().unwrap_or_else(|e| e.into_inner()) =
                     Some((status, media));
+                lease.status.store(status, Ordering::Relaxed);
+                if status >= 400 {
+                    *lease.held_error.lock().unwrap_or_else(|e| e.into_inner()) = Some(Vec::new());
+                }
             }
             WorkerFrame::Chunk { id, data } => {
                 let Some(lease) = self.lookup(worker_id, &id) else { return };
+                lease.touch();
+                // Workers split replies at CHUNK_SIZE, but relay-worker
+                // 0.8.7 and older send a whole non-streaming reply as one
+                // chunk, so accept anything up to MAX_FRAME. Those workers
+                // also send an empty reply as one empty chunk: it carries
+                // nothing, so it is skipped, and End delivers the Headers.
                 match STANDARD.decode(data.as_bytes()) {
-                    Ok(bytes) if !bytes.is_empty() && bytes.len() <= CHUNK_SIZE => {
-                        // Headers-hold: this is the first content byte of
-                        // the lease — release the stashed Headers right
-                        // before it, in order.
-                        let stashed = lease.stashed_headers
-                            .lock().unwrap_or_else(|e| e.into_inner()).take();
-                        if let Some((status, content_type)) = stashed {
-                            self.forward(&lease, Downstream::Headers { status, content_type }).await;
+                    Ok(bytes) if bytes.is_empty() => {}
+                    Ok(bytes) if bytes.len() <= MAX_FRAME => {
+                        if self.hold_error_chunk(&lease, &bytes) {
+                            return;
                         }
+                        // Headers-hold: this is the first content byte the
+                        // client will see — release the stashed Headers
+                        // (and any held error body) right before it, in
+                        // order.
+                        self.release_held(&lease);
                         self.accumulate(&lease, &bytes);
-                        self.forward(&lease, Downstream::Chunk(bytes)).await;
+                        self.forward(&lease, Downstream::Chunk(bytes));
                     }
                     _ => {
                         // A garbage chunk is a failed attempt on this worker:
@@ -3248,7 +4123,8 @@ impl RelayCore {
                                 let mut core = self.lock();
                                 self.drop_lease(&lease, &mut core);
                             }
-                            self.failover(&lease, "bad_chunk", "The worker sent an invalid chunk.").await;
+                            self.spawn_failover(lease, "bad_chunk",
+                                "The worker sent an invalid chunk.", None);
                         } else {
                             self.fail_session(&lease.session,
                                 RelayError::new(502, "bad_chunk", "The worker sent an invalid chunk."));
@@ -3257,23 +4133,58 @@ impl RelayCore {
                     }
                 }
             }
-            WorkerFrame::End { id } => self.route_terminal(worker_id, &id, TerminalKind::End).await,
-            WorkerFrame::Error { id, reason } => {
+            WorkerFrame::End { id } => self.route_terminal(worker_id, &id, TerminalKind::End),
+            WorkerFrame::Error { id, reason, reply } => {
                 // Only "timeout" is a healthy-but-long-query signal; anything
                 // else (or absent — old workers) is a plain backend failure.
                 let budget = reason.as_deref() == Some("timeout");
-                self.route_terminal(worker_id, &id, TerminalKind::Error { budget, reason }).await
+                let reply = reply.filter(|reply| (400..=599).contains(&reply.status))
+                    .map(|reply| HeldResponse {
+                        status: reply.status,
+                        content_type: if reply.content_type.is_empty() {
+                            "application/json".to_string()
+                        } else {
+                            reply.content_type
+                        },
+                        body: reply.body.into_bytes(),
+                    });
+                self.route_terminal(worker_id, &id, TerminalKind::Error { budget, reason, reply })
             }
             WorkerFrame::Cancelled { id } =>
-                self.route_terminal(worker_id, &id, TerminalKind::Cancelled).await,
+                self.route_terminal(worker_id, &id, TerminalKind::Cancelled),
         }
     }
 
+    /// Measure a worker that just registered, on its first model. A model
+    /// that refuses the chat request (a 4xx, as an embedding model gives)
+    /// says nothing about the machine's speed, so the next model is tried,
+    /// up to BENCHMARK_MODELS of them. The first job is sent before this
+    /// returns; the rest run in the background.
     pub async fn start_benchmark(self: &Arc<Self>, worker: &Arc<WorkerState>) {
+        let models: Vec<String> = worker.models.iter().take(BENCHMARK_MODELS).cloned().collect();
+        let mut models = models.into_iter();
+        let Some(model) = models.next() else { return };
+        let Some(mut attempt) = self.send_benchmark(worker, model).await else { return };
+        let core = self.clone();
+        let worker = worker.clone();
+        tokio::spawn(async move {
+            while core.benchmark_refused(attempt).await {
+                let Some(model) = models.next() else { break };
+                match core.send_benchmark(&worker, model).await {
+                    Some(next) => attempt = next,
+                    None => break,
+                }
+            }
+        });
+    }
+
+    /// Send one benchmark job for `model`, pinned to `worker`. None when the
+    /// worker is suspended, gone, or stays busy for the short wait.
+    async fn send_benchmark(self: &Arc<Self>, worker: &Arc<WorkerState>, model: String)
+        -> Option<BenchmarkJob> {
         if Self::suspended_now(worker) {
-            return; // suspended: no synthetic benchmark traffic either
+            return None; // suspended: no synthetic benchmark traffic either
         }
-        let Some(model) = worker.models.first().cloned() else { return };
         let body = serde_json::json!({
             "model": model,
             "messages": [{"role": "user", "content": "Reply with exactly one word: ok."}],
@@ -3281,33 +4192,42 @@ impl RelayCore {
             "stream": true,
             "temperature": 0,
         });
-        let (session, mut rx) = Session::new(
-            None, None, 0, SPEED_FASTEST.to_string(), None, false, model, body, JobKind::Benchmark);
-        let lease = match self.reserve(session, false, Duration::from_secs(2), None).await {
-            Ok(lease) => lease,
-            Err(_) => return,
-        };
+        // Pinned: the benchmark measures this worker, never whichever peer
+        // serving the same model happens to rank first. If it stays busy
+        // for the short wait, the benchmark is skipped.
+        let (session, rx) = Session::with_pin(
+            Some(worker.id.clone()), None, None, 0, SPEED_FASTEST.to_string(), None, false,
+            model, body, JobKind::Benchmark, false);
+        let lease = self.reserve(session, false, Duration::from_secs(2), None).await.ok()?;
         let command = {
             let core = self.lock();
             core.workers.get(&lease.worker).map(|worker| worker.cmd.clone())
         };
         let Some(command) = command else {
             self.abandon(&lease);
-            return;
+            return None;
         };
         let body = lease.session.body.clone();
         let _ = command.send(ServerFrame::Job { id: lease.id.clone(), body });
-        let core = self.clone();
-        tokio::spawn(async move {
-            let deadline = tokio::time::Instant::now() + BENCHMARK;
-            loop {
-                match tokio::time::timeout_at(deadline, rx.recv()).await {
-                    Ok(Some(Downstream::End)) | Ok(Some(Downstream::Failed(_))) | Err(_) | Ok(None) => break,
-                    Ok(Some(_)) => {}
-                }
+        Some((lease, rx))
+    }
+
+    /// Wait for a benchmark job to end, then free its lease. True when the
+    /// model refused the request with a 4xx, so another model may be tried;
+    /// a worker fault, a timeout or a success ends the benchmark.
+    async fn benchmark_refused(self: &Arc<Self>, (lease, mut rx): BenchmarkJob) -> bool {
+        let deadline = tokio::time::Instant::now() + BENCHMARK;
+        let mut status = 0;
+        let refused = loop {
+            match tokio::time::timeout_at(deadline, rx.recv()).await {
+                Ok(Some(Downstream::Headers { status: answered, .. })) => status = answered,
+                Ok(Some(Downstream::End)) => break (400..500).contains(&status),
+                Ok(Some(Downstream::Failed(_))) | Err(_) | Ok(None) => break false,
+                Ok(Some(_)) => {}
             }
-            core.abandon(&lease);
-        });
+        };
+        self.abandon(&lease);
+        refused
     }
 
     /// True while a worker is suspended (bad): synthetic traffic (vision
@@ -3319,13 +4239,12 @@ impl RelayCore {
 
     /// Send a 1x1-image chat completion to a worker's backend through the
     /// standard job channel. The worker forwards it verbatim to its OpenAI-
-    /// compatible backend; a 2xx response means the backend accepted image
-    /// input => vision-capable, anything else => not. The probe job never
-    /// reaches a client, so its session channel is drained here.
+    /// compatible backend. A 2xx means vision, a clean 400, 404, 415 or 422
+    /// means none, and anything else (out of memory, still loading, no
+    /// answer) records nothing so the vision retry asks again. The probe job never reaches
+    /// a client, so its session channel is drained here. Returns once the
+    /// probe is answered or has timed out.
     async fn send_probe(self: &Arc<Self>, worker: &Arc<WorkerState>, model: &str) {
-        if Self::suspended_now(worker) {
-            return; // suspended: do not probe a worker that may be wedged
-        }
         // Smallest valid PNG (1x1 transparent pixel), base64.
         const TINY_PNG: &str =
             "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8BQDwAEhQGAhKmMIQAAAABJRU5ErkJggg==";
@@ -3346,85 +4265,70 @@ impl RelayCore {
             body, JobKind::Probe);
         // Reserve WITHOUT competing with real traffic: probes may use a worker
         // even when busy, but never displace anything.
-        let lease = {
+        let (lease_id, job, command) = {
             let mut core = self.lock();
             let target = match core.workers.get(&worker.id) {
-                Some(w) if !w.closing.load(Ordering::Relaxed) => w.clone(),
-                _ => return,
+                // Suspended: do not probe a worker that may be wedged.
+                Some(w) if !w.closing.load(Ordering::Relaxed) && !Self::suspended_now(w) => w.clone(),
+                _ => {
+                    Self::clear_probing_model(&mut core, &worker.id, model);
+                    return;
+                }
             };
-            self.lease_locked(session.clone(), &target, Allocation::None, None, &mut core, None)
-        };
-        let command = { 
-            let core = self.lock();
-            core.workers.get(&worker.id).map(|w| w.cmd.clone())
-        };
-        let Some(command) = command else {
-            let mut core = self.lock();
-            Self::release_probe(&lease, &mut core);
-            return;
-        };
-        {
-            let mut core = self.lock();
+            let lease = self.lease_locked(session, &target, Allocation::None, None, &mut core, None);
             core.probing.insert(lease.id.clone(), (worker.id.clone(), model.to_string()));
+            let job = ServerFrame::Job { id: lease.id.clone(), body: lease.session.body.clone() };
+            (lease.id.clone(), job, target.cmd.clone())
+        };
+        if command.send(job).is_err() {
+            self.finish_probe(&lease_id, None);
+            return;
         }
-        let _ = command.send(ServerFrame::Job { id: lease.id.clone(), body: lease.session.body.clone() });
-        let core = self.clone();
-        let lease_id = lease.id.clone();
-        let worker_id = worker.id.clone();
-        let model_name = model.to_string();
-        tokio::spawn(async move {
-            // Drain the probe session; the first Headers frame decides.
-            let deadline = tokio::time::Instant::now() + PROBE;
-            let mut vision = false;
-            loop {
-                match tokio::time::timeout_at(deadline, rx.recv()).await {
-                    Ok(Some(Downstream::Headers { status, .. })) => {
-                        vision = (200..300).contains(&status);
-                        break;
-                    }
-                    Ok(Some(Downstream::Failed(_))) | Ok(None) | Err(_) => break,
-                    Ok(Some(_)) => {}
-                }
-            }
-            if vision {
-                // Headers already recorded + lease dropped in route(); done.
-                return;
-            }
-            // No Headers frame arrived (error/timeout/disconnect). route_terminal
-            // handles Error/End frames; this covers the silent-timeout case.
-            let mut core_lock = core.lock();
-            core_lock.probing.remove(&lease_id);
-            if let Some(set) = core_lock.probing_models.get_mut(&worker_id) {
-                set.remove(&model_name);
-                if set.is_empty() {
-                    core_lock.probing_models.remove(&worker_id);
-                }
-            }
-            if let Some(lease) = core_lock.jobs.get(&lease_id).cloned() {
-                // release_probe, not drop_lease: probing bookkeeping was already
-                // cleared above and drop_lease would notify again.
-                Self::release_probe(&lease, &mut core_lock);
-            }
-            core.changed.notify_waiters();
-        });
+        // route() finishes the probe when it answers, which drops the
+        // session's sender and closes this channel. Hold only the id,
+        // never the lease, or the channel could not close.
+        let deadline = tokio::time::Instant::now() + PROBE;
+        while let Ok(Some(_)) = tokio::time::timeout_at(deadline, rx.recv()).await {}
+        // A no-op when route() already finished it; otherwise the probe
+        // timed out or was dropped without an answer.
+        self.finish_probe(&lease_id, None);
     }
 
-    /// Record a probe result. Lease bookkeeping stays with route_terminal /
-    /// drop_lease so job counts are never double-decremented.
-    async fn finish_probe(&self, worker_id: &str, model: &str, vision: bool) {
-        if let Some(worker) = self.lock().workers.get(worker_id) {
-            let mut known = worker.vision.lock().unwrap_or_else(|e| e.into_inner());
-            known.insert(model.to_string(), vision);
+    /// End a probe exactly once: free its slot and its probing bookkeeping,
+    /// and record `answer` when there is one. None (the backend could not
+    /// answer) leaves the model unknown, so the vision retry asks again.
+    fn finish_probe(&self, lease_id: &str, answer: Option<bool>) {
+        {
+            let mut core = self.lock();
+            let Some((worker_id, model)) = core.probing.remove(lease_id) else { return };
+            Self::clear_probing_model(&mut core, &worker_id, &model);
+            if let Some(lease) = core.jobs.get(lease_id).cloned() {
+                Self::release_probe(&lease, &mut core);
+            }
+            if let (Some(vision), Some(worker)) = (answer, core.workers.get(&worker_id)) {
+                worker.vision.lock().unwrap_or_else(|e| e.into_inner())
+                    .insert(model, vision);
+            }
         }
         self.changed.notify_waiters();
     }
 
-    /// Remove a probe lease and free its slot (no double-notify).
-    fn release_probe(lease: &Arc<Lease>, core: &mut Core) {
-        if core.jobs.remove(&lease.id).is_some() {
-            if let Some(worker) = core.workers.get(&lease.worker) {
-                worker.job_count.fetch_sub(1, Ordering::Relaxed);
+    /// Mark `model` on `worker_id` as no longer being probed.
+    fn clear_probing_model(core: &mut Core, worker_id: &str, model: &str) {
+        if let Some(set) = core.probing_models.get_mut(worker_id) {
+            set.remove(model);
+            if set.is_empty() {
+                core.probing_models.remove(worker_id);
             }
+        }
+    }
+
+    /// Remove a probe lease and free its slot.
+    fn release_probe(lease: &Arc<Lease>, core: &mut Core) {
+        if core.jobs.remove(&lease.id).is_some()
+            && let Some(worker) = core.workers.get(&lease.worker)
+        {
+            worker.job_count.fetch_sub(1, Ordering::Relaxed);
         }
     }
 
@@ -3432,39 +4336,71 @@ impl RelayCore {
     /// probed in the background; already-known ones are skipped unless `force`.
     /// Never blocks the caller — returns immediately.
     pub fn discover_vision(self: &Arc<Self>, worker: &Arc<WorkerState>, force: bool) {
+        self.probe_models(worker, force, false);
+    }
+
+    /// discover_vision, or with `retry` the background vision retry: that
+    /// skips a worker with jobs running (a probe can make the backend load
+    /// another model) and backs off per model (see VISION_RETRY_MAX_SECS).
+    fn probe_models(self: &Arc<Self>, worker: &Arc<WorkerState>, force: bool, retry: bool) {
+        if Self::suspended_now(worker) || (retry && worker.busy() > 0) {
+            return;
+        }
+        // Pick and mark the models under one lock, so the vision retry and
+        // a registration running together never probe a model twice.
         let candidates: Vec<String> = {
-            let core = self.lock();
+            let mut core = self.lock();
             let known = worker.vision.lock().unwrap_or_else(|e| e.into_inner());
-            let busy = core.probing_models.get(&worker.id)
-                .map(|set| set.clone()).unwrap_or_default();
-            worker.models.iter()
-                .filter(|model| force || !known.contains_key(*model as &str))
-                .filter(|model| !busy.contains(*model))
+            let busy = core.probing_models.entry(worker.id.clone()).or_default();
+            let now = tokio::time::Instant::now();
+            let retrying = retry && !force;
+            let mut backoff = worker.vision_retry.lock().unwrap_or_else(|e| e.into_inner());
+            let candidates: Vec<String> = worker.models.iter()
+                .filter(|model| force || !known.contains_key(model.as_str()))
+                .filter(|model| !busy.contains(model.as_str()))
+                .filter(|model| !retrying || backoff.get(model.as_str()).is_none_or(|&(_, at)| at <= now))
                 .cloned()
-                .filter(|_| !Self::suspended_now(worker))
-                .collect()
+                .collect();
+            for model in &candidates {
+                if force {
+                    backoff.remove(model);
+                    continue;
+                }
+                if !retrying {
+                    continue;
+                }
+                let sent = backoff.get(model).map_or(0, |&(sent, _)| sent);
+                let wait = VISION_RETRY.as_secs()
+                    .saturating_mul(1u64 << sent.min(16)).min(VISION_RETRY_MAX_SECS);
+                // A little under the full wait, so the retry tick that
+                // lands on it is not skipped by a few milliseconds.
+                let wait = Duration::from_secs(wait).saturating_sub(Duration::from_secs(1));
+                backoff.insert(model.clone(), (sent + 1, now + wait));
+            }
+            drop(backoff);
+            busy.extend(candidates.iter().cloned());
+            if busy.is_empty() {
+                core.probing_models.remove(&worker.id);
+            }
+            candidates
         };
         if candidates.is_empty() {
             return;
         }
-        {
-            let mut core = self.lock();
-            let set = core.probing_models.entry(worker.id.clone()).or_default();
-            for model in &candidates {
-                set.insert(model.clone());
-            }
-        }
-        for model in candidates {
-            let worker = { 
-                let core = self.lock();
-                core.workers.get(&worker.id).cloned()
-            };
-            let Some(worker) = worker else { continue };
-            let core = self.clone();
-            tokio::spawn(async move {
-                core.send_probe(&worker, &model).await;
-            });
-        }
+        // A few at a time: each probe is an image chat that can make the
+        // backend load another model, and real requests wait meanwhile.
+        let core = self.clone();
+        let worker = worker.clone();
+        tokio::spawn(async move {
+            use futures::StreamExt as _;
+            futures::stream::iter(candidates)
+                .for_each_concurrent(VISION_PROBES_AT_ONCE, |model| {
+                    let core = &core;
+                    let worker = &worker;
+                    async move { core.send_probe(worker, &model).await }
+                })
+                .await;
+        });
     }
 
     /// Re-probe one model on one worker (badge click), forcing a fresh answer.
@@ -3488,12 +4424,34 @@ impl RelayCore {
 
     /// Rediscover vision for every connected worker (dashboard button).
     pub fn rediscover_all_vision(self: &Arc<Self>) {
+        self.discover_all_vision(true);
+    }
+
+    /// Run discover_vision for every connected worker.
+    fn discover_all_vision(self: &Arc<Self>, force: bool) {
+        self.probe_all_models(force, false);
+    }
+
+    fn probe_all_models(self: &Arc<Self>, force: bool, retry: bool) {
         let workers: Vec<Arc<WorkerState>> = {
             let core = self.lock();
             core.workers.values().cloned().collect()
         };
         for worker in workers {
-            self.discover_vision(&worker, true);
+            self.probe_models(&worker, force, retry);
+        }
+    }
+
+    /// Every VISION_RETRY, probe the models whose vision is still unknown.
+    /// A probe the backend could not answer (out of memory, still loading,
+    /// timed out) records nothing; this is where it is asked again, so a
+    /// machine that recovers gets its image traffic back.
+    async fn vision_task(self: Arc<Self>) {
+        let mut tick = tokio::time::interval(VISION_RETRY);
+        tick.tick().await; // fires at once; registration already probes
+        loop {
+            tick.tick().await;
+            self.probe_all_models(false, true);
         }
     }
 
@@ -3522,19 +4480,24 @@ impl RelayCore {
     /// without a Stats frame keep their nulls.
     fn correlate_activity(&self, lease: &Arc<Lease>, tokens: u64, seconds: f64,
                           ttft: Option<f64>) {
-        let id = lease.activity_id.load(Ordering::Relaxed);
-        if id == 0 {
-            return;
-        }
-        let sel = lease.selection;
+        // The id is read under the core lock, the same lock link_activity
+        // writes it under: one of the two always sees the other's data.
         let mut core = self.lock();
-        if let Some(entry) = core.activity.iter_mut().find(|entry| entry.id == id) {
-            entry.tokens = Some(tokens);
-            entry.secs = Some(seconds);
-            entry.ttft = ttft;
-            entry.queue_ms = sel.map(|s| s.queue_ms);
-            entry.select_ms = sel.map(|s| s.select_ms);
-            entry.cache_ms = sel.and_then(|s| s.cache_ms);
+        let id = lease.activity_id.load(Ordering::Relaxed);
+        enrich_activity(&mut core, id, tokens, seconds, ttft, lease.selection);
+    }
+
+    /// Feature B: tie activity entry `id` to the lease that served it. The
+    /// worker's Stats frame can arrive before the api task records the
+    /// entry; its values are already in the lease's stats snapshot then, so
+    /// they are applied here instead of being lost.
+    pub fn link_activity(&self, lease: &Arc<Lease>, id: u64) {
+        let mut core = self.lock();
+        lease.activity_id.store(id, Ordering::Relaxed);
+        let snapshot = *lease.stats_snapshot.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(stats) = snapshot {
+            enrich_activity(&mut core, id, stats.tokens, stats.seconds, stats.ttft_secs,
+                            lease.selection);
         }
     }
 
@@ -3600,6 +4563,8 @@ impl RelayCore {
             // clear its strikes, suspension, and the backoff ladder so it
             // starts from a clean 300s base, exactly like a fresh recovery.
             worker.failures.store(0, Ordering::Relaxed);
+            worker.clear_rank_strikes();
+            worker.timeouts.store(0, Ordering::Relaxed);
             worker.suspended_until.store(0, Ordering::Relaxed);
             worker.suspensions.store(0, Ordering::Relaxed);
             worker.generation.fetch_add(1, Ordering::Relaxed);
@@ -3607,7 +4572,9 @@ impl RelayCore {
                 "worker {} ({}) un-paused by the dashboard: strikes, suspension, and \
                  backoff ladder reset", worker.name, worker.id);
         }
+        let worker = worker.clone();
         drop(core);
+        self.remember_worker(&worker);
         self.changed.notify_waiters();
         Some(new_state)
     }
@@ -3671,11 +4638,7 @@ impl RelayCore {
             let failures = worker.failures.load(Ordering::Relaxed);
             let last_selection = *worker.last_selection.lock().unwrap_or_else(|e| e.into_inner());
             let suspended_until = worker.suspended_until.load(Ordering::Relaxed);
-            let suspended_remaining_secs = if suspended_until > now_epoch {
-                suspended_until - now_epoch
-            } else {
-                0
-            };
+            let suspended_remaining_secs = suspended_until.saturating_sub(now_epoch);
             let cache = {
                 let stats = worker.cache_stats.lock().unwrap_or_else(|e| e.into_inner());
                 serde_json::json!({
@@ -3747,6 +4710,8 @@ impl RelayCore {
                 "cooldown_remaining_secs": worker.cooldown_remaining(cooldown_minutes),
                 "last_client": worker.last_client.load(Ordering::Relaxed),
                 "failures": failures,
+                // Timeouts in a row (see WorkerState::timeouts).
+                "timeouts": worker.timeouts.load(Ordering::Relaxed),
                 // Cumulative lifetime hang failures (never reset by success,
                 // unlike the consecutive strikes above). Visible to all
                 // roles: your machine's reliability history.
@@ -3759,7 +4724,8 @@ impl RelayCore {
         let activity: Vec<serde_json::Value> = core.activity.iter().map(|entry| serde_json::json!({
             "timestamp": entry.timestamp, "model": entry.model, "preference": entry.preference,
             "caller": entry.caller, "client": entry.client, "cache_key": entry.cache_key,
-            "status": entry.status, "worker": entry.worker, "ms": entry.ms,
+            "status": entry.status, "worker": entry.worker, "worker_name": entry.worker_name,
+            "ms": entry.ms,
             // Feature B enriched fields (null until a Stats frame arrives).
             "tokens": entry.tokens, "secs": entry.secs, "ttft": entry.ttft,
             "queue_ms": entry.queue_ms, "select_ms": entry.select_ms, "cache_ms": entry.cache_ms,
@@ -3769,6 +4735,10 @@ impl RelayCore {
         // baseline flag. The ledger is a leaf store that never calls back into
         // the core, so reading it while holding the core lock is safe (same
         // pattern as `bar` above). Empty map until the first chat job lands.
+        let last_clients: std::collections::HashSet<u32> = workers.iter()
+            .map(|worker| worker.last_client.load(Ordering::Relaxed))
+            .filter(|number| *number != 0)
+            .collect();
         let models: serde_json::Map<String, serde_json::Value> = self.ledger.models_snapshot()
             .into_iter()
             .collect();
@@ -3782,8 +4752,10 @@ impl RelayCore {
             },
             "waiting": self.waiting.load(Ordering::Relaxed),
             "cache_entries": core.workers.values().filter(|w| w.record.lock().unwrap_or_else(|e| e.into_inner()).is_some()).count(),
-            "client_map": core.clients.iter()
-                .map(|(key, number)| serde_json::json!({"client": number, "key": key}))
+            // Only the keys behind each worker's "last client" chip: the
+            // dashboard needs nothing else from this map.
+            "client_map": core.clients.keys_for(&last_clients).into_iter()
+                .map(|(number, key)| serde_json::json!({"client": number, "key": key}))
                 .collect::<Vec<_>>(),
             "activity": activity,
             "models": models,
@@ -3821,10 +4793,14 @@ fn assemble_stream_reply(text: &str) -> Option<serde_json::Value> {
         }
         let Ok(value) = serde_json::from_str::<serde_json::Value>(payload) else { continue };
         let Some(choices) = value.get("choices").and_then(serde_json::Value::as_array) else { continue };
-        if choices.len() != 1 {
-            return None;
-        }
-        let choice = &choices[0];
+        // The usage-only tail chunk (stream_options.include_usage, which
+        // the worker always asks for) has no choices: nothing to assemble.
+        // More than one choice (n > 1) cannot be cached as one reply.
+        let choice = match choices.as_slice() {
+            [] => continue,
+            [choice] => choice,
+            _ => return None,
+        };
         saw_choice = true;
         if let Some(delta) = choice.get("delta") {
             if let Some(piece) = delta.get("content").and_then(serde_json::Value::as_str) {
@@ -3914,6 +4890,27 @@ mod reply_tests {
         let incomplete = line(&content_delta("hi"));
         assert!(assemble_stream_reply(&incomplete).is_none());
     }
+
+    /// The worker asks for stream_options.include_usage, so backends end
+    /// the stream with a usage-only chunk whose choices array is empty.
+    /// That chunk carries no reply text and must not void the reply.
+    #[test]
+    fn stream_reply_ignores_the_usage_only_tail_chunk() {
+        let line = |value: serde_json::Value| format!("data: {value}\n\n");
+        let mut stream = String::new();
+        stream.push_str(&line(serde_json::json!({"choices": [{"delta": {"content": "Hi"}}]})));
+        stream.push_str(&line(serde_json::json!({"choices": [{"delta": {}, "finish_reason": "stop"}]})));
+        stream.push_str(&line(serde_json::json!({"choices": [],
+            "usage": {"prompt_tokens": 5, "completion_tokens": 1, "total_tokens": 6}})));
+        stream.push_str("data: [DONE]\n\n");
+        let reply = assemble_stream_reply(&stream).expect("the usage tail is skipped");
+        assert_eq!(reply["content"], "Hi");
+        // More than one choice (n > 1) still cannot be cached.
+        let multi = line(serde_json::json!({"choices": [
+            {"delta": {"content": "a"}, "finish_reason": "stop"},
+            {"delta": {"content": "b"}, "finish_reason": "stop"}]}));
+        assert!(assemble_stream_reply(&multi).is_none());
+    }
 }
 
 #[cfg(test)]
@@ -3984,15 +4981,82 @@ mod speed_tests {
 }
 
 #[cfg(test)]
+pub(crate) use test_core::TestCore;
+
+#[cfg(test)]
+mod test_core {
+    use super::*;
+    use crate::test_support::TempDir;
+
+    /// A RelayCore built directly (no spawned tasks) over fresh store files
+    /// in a temp folder of its own, so unit tests can drive it step by step
+    /// and never share a file. The folder is removed when this is dropped.
+    /// It derefs to the `Arc<RelayCore>`.
+    pub(crate) struct TestCore {
+        // Declared before `dir` so it drops first: the stores flush on drop,
+        // then the folder goes.
+        pub core: Arc<RelayCore>,
+        pub dir: TempDir,
+    }
+
+    impl TestCore {
+        pub(crate) fn new(tag: &str) -> Self {
+            Self::with(tag, Arc::new(WorkerStateStore::in_memory()), 0)
+        }
+
+        pub(crate) fn with(
+            tag: &str,
+            worker_state: Arc<WorkerStateStore>,
+            auto_pause_suspensions: u32,
+        ) -> Self {
+            let dir = TempDir::new(&format!("sched-{tag}"));
+            let core = Arc::new(RelayCore {
+                inner: Mutex::new(Core::default()),
+                waiting: AtomicUsize::new(0),
+                cooldown_minutes: AtomicU64::new(0),
+                usage: Arc::new(UsageStore::open(dir.file("usage")).unwrap()),
+                ledger: Arc::new(LedgerStore::open(dir.file("ledger")).unwrap()),
+                exchange: Arc::new(ExchangeStore::open(dir.file("exchange")).unwrap()),
+                availability: Arc::new(AvailabilityStore::open(dir.file("avail")).unwrap()),
+                abuse: Arc::new(AbuseMonitor::open(dir.file("abuse")).unwrap()),
+                worker_state,
+                preempt_cooldown_ms: AtomicU64::new(30_000),
+                owner_affinity_ms: AtomicU64::new((OWNER_AFFINITY_SECS * 1000.0) as u64),
+                preempt_hold_ms: AtomicU64::new((PREEMPT_HOLD_SECS * 1000.0) as u64),
+                comms_tx: mpsc::unbounded_channel().0,
+                failover_attempts: 2,
+                auto_pause_suspensions,
+                changed: Notify::new(),
+            });
+            TestCore { core, dir }
+        }
+    }
+
+    impl std::ops::Deref for TestCore {
+        type Target = Arc<RelayCore>;
+        fn deref(&self) -> &Arc<RelayCore> {
+            &self.core
+        }
+    }
+
+    #[test]
+    fn same_tag_gets_separate_store_files_removed_on_drop() {
+        let a = TestCore::new("same");
+        let b = TestCore::new("same");
+        assert_ne!(a.dir.path(), b.dir.path());
+        a.ledger.record_consumption("bob", 100);
+        a.ledger.flush().unwrap();
+        assert!(a.dir.file("ledger").exists());
+        assert!(!b.dir.file("ledger").exists(), "b sees a's ledger file");
+        let folder = a.dir.path().to_path_buf();
+        drop(a);
+        assert!(!folder.exists(), "the store files outlived the test");
+    }
+}
+
+#[cfg(test)]
 mod timing_tests {
     use super::*;
-
-    fn temp_path(tag: &str) -> std::path::PathBuf {
-        let mut p = std::env::temp_dir();
-        p.push(format!("sched-timing-{tag}-{}.json", std::process::id()));
-        let _ = std::fs::remove_file(&p);
-        p
-    }
 
     #[test]
     fn timing_accumulates_prefill_and_generation() {
@@ -4044,24 +5108,9 @@ mod timing_tests {
         assert!((json["generation_tok_s"].as_f64().unwrap() - 20.0).abs() < 1e-9);
     }
 
-    /// Minimal RelayCore (same shape as the contribution fixture) for driving
-    /// record_stats/status deterministically.
-    fn fixture() -> Arc<RelayCore> {
-        Arc::new(RelayCore {
-            inner: Mutex::new(Core::default()),
-            waiting: AtomicUsize::new(0),
-            cooldown_minutes: AtomicU64::new(0),
-            usage: Arc::new(UsageStore::open(temp_path("usage")).unwrap()),
-            ledger: Arc::new(LedgerStore::open(temp_path("ledger")).unwrap()),
-            exchange: Arc::new(ExchangeStore::open(temp_path("exchange")).unwrap()),
-            availability: Arc::new(AvailabilityStore::open(temp_path("availability")).unwrap()),
-            abuse: Arc::new(AbuseMonitor::open(temp_path("abuse")).unwrap()),
-            preempt_cooldown_ms: AtomicU64::new(30_000),
-            comms_tx: mpsc::unbounded_channel().0,
-            failover_attempts: 2,
-            auto_pause_suspensions: 0,
-            changed: Notify::new(),
-        })
+    /// A RelayCore for driving record_stats/status deterministically.
+    fn fixture() -> TestCore {
+        TestCore::new("timing")
     }
 
     #[test]
@@ -4070,21 +5119,7 @@ mod timing_tests {
         // success must eventually be quarantined (paused, like a manual
         // dashboard pause) instead of being re-admitted forever at the
         // backoff ladder's 1h cap. Field case: aaron-pc burned jobs all day.
-        let core = Arc::new(RelayCore {
-            inner: Mutex::new(Core::default()),
-            waiting: AtomicUsize::new(0),
-            cooldown_minutes: AtomicU64::new(0),
-            usage: Arc::new(UsageStore::open(temp_path("usage-ap")).unwrap()),
-            ledger: Arc::new(LedgerStore::open(temp_path("ledger-ap")).unwrap()),
-            exchange: Arc::new(ExchangeStore::open(temp_path("exchange-ap")).unwrap()),
-            availability: Arc::new(AvailabilityStore::open(temp_path("avail-ap")).unwrap()),
-            abuse: Arc::new(AbuseMonitor::open(temp_path("abuse-ap")).unwrap()),
-            preempt_cooldown_ms: AtomicU64::new(30_000),
-            comms_tx: mpsc::unbounded_channel().0,
-            failover_attempts: 2,
-            auto_pause_suspensions: 3,
-            changed: Notify::new(),
-        });
+        let core = TestCore::with("auto-pause", Arc::new(WorkerStateStore::in_memory()), 3);
         let (tx, _rx) = mpsc::unbounded_channel();
         let worker = Arc::new(WorkerState::new(
             "w-auto-pause".to_string(), "owner".to_string(), 1,
@@ -4250,42 +5285,18 @@ mod timing_tests {
 mod contribution_tests {
     use super::*;
 
-    fn temp_path(tag: &str) -> std::path::PathBuf {
-        let mut p = std::env::temp_dir();
-        p.push(format!("sched-contrib-{tag}-{}.json", std::process::id()));
-        let _ = std::fs::remove_file(&p);
-        p
-    }
-
     struct Fixture {
-        core: Arc<RelayCore>,
         exchange: Arc<ExchangeStore>,
         availability: Arc<AvailabilityStore>,
+        // Last, so the stores above flush on drop before its folder goes.
+        core: TestCore,
     }
 
-    /// A RelayCore built directly (no spawned tasks) with fresh temp stores —
-    /// unit tests drive admit()/capacity() deterministically.
+    /// Unit tests drive admit()/capacity() deterministically.
     fn fixture(tag: &str) -> Fixture {
-        let ledger = Arc::new(LedgerStore::open(temp_path(&format!("{tag}-ledger"))).unwrap());
-        let exchange = Arc::new(ExchangeStore::open(temp_path(&format!("{tag}-exchange"))).unwrap());
-        let availability = Arc::new(AvailabilityStore::open(temp_path(&format!("{tag}-avail"))).unwrap());
-        let abuse = Arc::new(AbuseMonitor::open(temp_path(&format!("{tag}-abuse"))).unwrap());
-        let usage = Arc::new(UsageStore::open(temp_path(&format!("{tag}-usage"))).unwrap());
-        let core = Arc::new(RelayCore {
-            inner: Mutex::new(Core::default()),
-            waiting: AtomicUsize::new(0),
-            cooldown_minutes: AtomicU64::new(0),
-            usage,
-            ledger,
-            exchange: exchange.clone(),
-            availability: availability.clone(),
-            abuse,
-            preempt_cooldown_ms: AtomicU64::new(30_000),
-            comms_tx: mpsc::unbounded_channel().0,
-            failover_attempts: 2,
-            auto_pause_suspensions: 0,
-            changed: Notify::new(),
-        });
+        let core = TestCore::new(&format!("contrib-{tag}"));
+        let exchange = core.exchange.clone();
+        let availability = core.availability.clone();
         Fixture { core, exchange, availability }
     }
 
@@ -4306,6 +5317,55 @@ mod contribution_tests {
 
     fn load(avail: usize, credit: usize) -> CallerLoad {
         CallerLoad { active: avail + credit, avail, credit }
+    }
+
+    /// Give `owner` an availability score of exactly `tps * 100` that does
+    /// not move with the clock. An open segment from `epoch() - 100` scores
+    /// whatever time has passed since, so shares built on it change from run
+    /// to run. Here the score comes from one closed 100 s segment on whole
+    /// seconds, and the owner's tenure starts before the window, so the
+    /// tenure scaling is exactly 1.
+    fn fixed_score(f: &Fixture, owner: &str, tps: f64) {
+        let end = epoch().floor() - 100.0;
+        let joined = end - 2.0 * f.availability.window_secs();
+        // Zero throughput: sets the tenure anchor, adds nothing to the score.
+        f.availability.begin(owner, "tenure", 0.0, joined);
+        f.availability.end(owner, "tenure", joined + 1.0);
+        f.availability.begin(owner, "w", tps, end - 100.0);
+        f.availability.end(owner, "w", end);
+    }
+
+    /// A finished request runs record_stats on the worker's socket loop. It
+    /// used to rewrite the usage, ledger and abuse files there, one full
+    /// file write per store. It now changes memory only and the saver
+    /// writes the files later, off the runtime.
+    #[test]
+    fn record_stats_does_not_write_store_files() {
+        let tag = "no-inline-writes";
+        let f = fixture(tag);
+        let (tx, _rx) = mpsc::unbounded_channel();
+        let worker = f.core.attach(WorkerState::new(
+            "w1".to_string(), "bob".to_string(), 1,
+            vec!["m".to_string()], HashMap::new(), HashMap::new(), tx)).unwrap();
+        let (session, _rx) = Session::new(
+            Some("alice".to_string()), Some("key-1".to_string()), 0, "fast".to_string(), None,
+            false, "m".to_string(), serde_json::json!({"max_tokens": 100}), JobKind::Chat);
+        let lease = Arc::new(Lease::new(session, worker.id.clone()));
+        f.core.record_stats(&lease, 100, 4.0, Some(500), Some(200), Some(1.0));
+        // The request was counted in memory.
+        assert_eq!(f.core.usage.snapshot()["key-1"].requests, 1);
+        assert!(f.core.ledger.owner("bob").is_some());
+        let file = |store: &str| f.core.dir.file(store);
+        for store in ["usage", "ledger", "abuse"] {
+            assert!(!file(store).exists(), "record_stats wrote the {store} file inline");
+        }
+        // The saver writes them later.
+        f.core.usage.flush().unwrap();
+        f.core.ledger.flush().unwrap();
+        for store in ["usage", "ledger"] {
+            assert!(file(store).exists(), "flush did not write the {store} file");
+            let _ = std::fs::remove_file(file(store));
+        }
     }
 
     /// Spec test #1: a sole contributing requester can use ALL compatible spare
@@ -4501,9 +5561,8 @@ mod contribution_tests {
     fn admit_unused_share_redistributes_to_active_requester() {
         let f = fixture("redistrib");
         for i in 0..9 { add_worker(&f, "bob", &format!("w{i}"), 1); } // capacity 9
-        let now = epoch();
-        f.availability.begin("alice", "a1", 100.0, now - 100.0); // weight 1/3 => 3
-        f.availability.begin("bob", "b1", 200.0, now - 100.0);   // weight 2/3 => 6
+        fixed_score(&f, "alice", 100.0); // weight 1/3 => 3
+        fixed_score(&f, "bob", 200.0);   // weight 2/3 => 6
         let mut core = f.core.lock();
         core.caller_load.insert("alice".to_string(), load(1, 0));
         core.caller_load.insert("bob".to_string(), load(1, 0));
@@ -4528,9 +5587,8 @@ mod contribution_tests {
     fn admit_contribution_ratio_two_to_one_gets_two_to_one_service() {
         let f = fixture("ratio");
         for i in 0..9 { add_worker(&f, "bob", &format!("w{i}"), 1); } // capacity 9
-        let now = epoch();
-        f.availability.begin("alice", "a1", 100.0, now - 100.0); // score s
-        f.availability.begin("bob", "b1", 200.0, now - 100.0);   // score 2s
+        fixed_score(&f, "alice", 100.0); // score s
+        fixed_score(&f, "bob", 200.0);   // score 2s
         let mut core = f.core.lock();
         core.caller_load.insert("alice".to_string(), load(1, 0));
         core.caller_load.insert("bob".to_string(), load(1, 0));
@@ -4554,9 +5612,8 @@ mod contribution_tests {
     fn admit_additional_connections_do_not_increase_share() {
         let f = fixture("conns");
         for i in 0..4 { add_worker(&f, "bob", &format!("w{i}"), 1); }
-        let now = epoch();
-        f.availability.begin("alice", "a1", 100.0, now - 100.0);
-        f.availability.begin("bob", "b1", 100.0, now - 100.0);
+        fixed_score(&f, "alice", 100.0);
+        fixed_score(&f, "bob", 100.0);
         let mut core = f.core.lock();
         // alice opens three connections (three active leases); bob is active
         // with one connection, using 1 of his 2-slot entitlement.
@@ -4569,6 +5626,61 @@ mod contribution_tests {
             "extra connections must not raise entitlement (3 active == effective cap 3)");
         // bob keeps his share.
         assert!(matches!(f.core.admit("bob", &session("bob"), &core), Admit::Avail));
+    }
+
+    /// Shares are float fractions of capacity, so a whole-slot share can
+    /// come out as 3.0000000000000004. A member already at that share must
+    /// still wait. Scores 1:2 on 9 slots at 50 different scales give shares
+    /// of 3 and 6 that land on both sides of the whole number in floats;
+    /// every scale must give the same verdicts.
+    #[test]
+    fn admit_general_cap_is_exact_at_a_whole_share_for_any_score_scale() {
+        for k in 0..50 {
+            let tps = 100.0 + f64::from(k) * 0.731;
+            let f = fixture(&format!("scale-avail-{k}"));
+            for i in 0..9 { add_worker(&f, "bob", &format!("w{i}"), 1); } // capacity 9
+            fixed_score(&f, "alice", tps);
+            fixed_score(&f, "bob", 2.0 * tps);
+            let mut core = f.core.lock();
+            f.core.waiting.store(1, Ordering::Relaxed);
+            let verdict = |core: &Core, member: &str| {
+                matches!(f.core.admit(member, &session(member), core), Admit::Avail)
+            };
+            core.caller_load.insert("alice".to_string(), load(3, 0));
+            core.caller_load.insert("bob".to_string(), load(6, 0));
+            assert!(!verdict(&core, "alice"), "tps {tps}: alice at 3 of 3 must wait");
+            assert!(!verdict(&core, "bob"), "tps {tps}: bob at 6 of 6 must wait");
+            core.caller_load.insert("alice".to_string(), load(2, 0));
+            assert!(verdict(&core, "alice"), "tps {tps}: alice at 2 of 3 is admitted");
+            core.caller_load.insert("alice".to_string(), load(3, 0));
+            core.caller_load.insert("bob".to_string(), load(5, 0));
+            assert!(verdict(&core, "bob"), "tps {tps}: bob at 5 of 6 is admitted");
+        }
+    }
+
+    /// The credit-class cap has the same float edge: balances 1:2 on a
+    /// 9-slot credit claim give entitlements of 3 and 6.
+    #[test]
+    fn admit_credit_cap_is_exact_at_a_whole_share_for_any_balance_scale() {
+        for k in 0..50 {
+            let balance = 1000.0 + f64::from(k) * 7.31;
+            let f = fixture(&format!("scale-credit-{k}"));
+            add_worker(&f, "bob", "w1", 9); // capacity 9
+            f.exchange.record_exchange("carol", "bob", balance, &format!("c{k}"));
+            f.exchange.record_exchange("dave", "bob", 2.0 * balance, &format!("d{k}"));
+            let mut core = f.core.lock();
+            f.core.waiting.store(1, Ordering::Relaxed);
+            // Demand 3 + 6 + the arrival = 10, so the credit claim is all 9.
+            core.caller_load.insert("carol".to_string(), load(0, 3));
+            core.caller_load.insert("dave".to_string(), load(0, 6));
+            assert!(matches!(f.core.admit("carol", &session("carol"), &core), Admit::Wait),
+                "balance {balance}: carol at 3 of 3 must wait");
+            assert!(matches!(f.core.admit("dave", &session("dave"), &core), Admit::Wait),
+                "balance {balance}: dave at 6 of 6 must wait");
+            core.caller_load.insert("carol".to_string(), load(0, 2));
+            assert!(matches!(f.core.admit("carol", &session("carol"), &core), Admit::Credit(_)),
+                "balance {balance}: carol at 2 of 3 is admitted");
+        }
     }
 
     /// Spec test #15 (decision level): a new requester gets served under
@@ -4641,6 +5753,32 @@ mod contribution_tests {
         assert!((cap.idle_slots_pct - 75.0).abs() < 1e-9, "idle slots pct={}", cap.idle_slots_pct);
         assert!((cap.idle_tok_s_pct - 25.0 / 75.0 * 100.0).abs() < 1e-6,
             "idle tok/s pct={}", cap.idle_tok_s_pct);
+    }
+
+    /// The capacity card showed "169.1 / 47.3 tok/s free" (free above the
+    /// total, because the total was per worker and free per slot) and
+    /// "18/18 free" with two suspended workers that could take no job.
+    #[test]
+    fn capacity_free_never_exceeds_total_and_skips_suspended_workers() {
+        let f = fixture("capacity-slots");
+        add_worker(&f, "alice", "w1", 4);
+        add_worker(&f, "bob", "w2", 4);
+        {
+            let core = f.core.lock();
+            for w in core.workers.values() {
+                w.record(JobKind::Chat, 20.0);
+            }
+            let w2 = core.workers.values().find(|w| w.name == "w2").unwrap();
+            w2.suspended_until.store(epoch() as u64 + 300, Ordering::Relaxed);
+        }
+        let cap = f.core.capacity();
+        assert_eq!(cap.workers_online, 2, "a suspended worker is still online");
+        assert_eq!(cap.workers_available, 1);
+        assert_eq!(cap.total_slots, 4, "suspended slots are not capacity");
+        assert_eq!(cap.available_slots, 4);
+        assert!((cap.total_tok_s - 80.0).abs() < 1e-9, "total={}", cap.total_tok_s);
+        assert!(cap.available_tok_s <= cap.total_tok_s + 1e-9,
+            "free {} above total {}", cap.available_tok_s, cap.total_tok_s);
     }
 
     /// A benchmark probe alone never feeds the availability score.
@@ -4726,6 +5864,12 @@ mod contribution_tests {
         assert!((row["earned_breakdown"]["exchange"].as_f64().unwrap() - 300.0).abs() < 1e-9);
         assert!((row["earned_breakdown"]["contribution"].as_f64().unwrap() - contribution).abs() < 1e-9);
         assert!(row["uptime_pct"].is_number(), "Dec 20 uptime fields stay");
+        // The dashboard's abuse tags read these keys (tests/abuse_tags.rs).
+        let summary = &overview["abuse"]["summary"];
+        for key in ["duplicate_count", "self_service_count", "open_flags"] {
+            assert!(summary[key].is_u64(), "contribution.abuse.summary.{key}: {summary}");
+        }
+        assert!(overview["abuse"]["flags"].is_array(), "contribution.abuse.flags");
     }
 
     /// Attach a worker and hand back its command receiver so preemption tests
@@ -4753,6 +5897,32 @@ mod contribution_tests {
                 allocation: Allocation) -> Arc<Lease> {
         let mut c = core.lock();
         core.lease_locked(session, worker, allocation, None, &mut c, None)
+    }
+
+    /// The vision probe and benchmark the hub sends a newly connected worker
+    /// are not user requests. They must not set "Last request" or start the
+    /// cache cooldown, or a worker that never served anyone looks warm.
+    #[test]
+    fn probe_and_benchmark_leases_do_not_set_last_request() {
+        let f = fixture("last-request-kind");
+        let (worker, _rx) = add_worker_with_rx(&f, "bob", "w1", 2);
+        let kind_session = |kind: JobKind| Session::new(
+            None, None, 0, "fast".to_string(), None, false,
+            "m".to_string(), serde_json::json!({"max_tokens": 8}), kind).0;
+        for kind in [JobKind::Probe, JobKind::Benchmark] {
+            let lease = lease_on(&f.core, &worker, kind_session(kind), Allocation::None);
+            f.core.drop_lease(&lease, &mut f.core.lock());
+        }
+        assert_eq!(worker.last_request.load(Ordering::Relaxed), 0, "synthetic job set last_request");
+        assert_eq!(worker.cooldown_remaining(10), 0);
+        assert_eq!(worker.cooldown_free(10), 2, "synthetic job held a cooldown slot");
+        assert!(f.core.status()["workers"][0]["last_request"].is_null());
+
+        let lease = lease_on(&f.core, &worker, kind_session(JobKind::Chat), Allocation::None);
+        f.core.drop_lease(&lease, &mut f.core.lock());
+        assert!(worker.last_request.load(Ordering::Relaxed) > 0, "a chat sets last_request");
+        assert!(worker.cooldown_remaining(10) > 590, "a chat starts the 10 minute cooldown");
+        assert_eq!(worker.cooldown_free(10), 1);
     }
 
     /// §5.2 guard 1: never preempt a credit-class job — neither a lease
@@ -4991,24 +6161,12 @@ mod contribution_tests {
         assert_eq!(worker.job_count.load(Ordering::Relaxed), 1, "alice still running");
     }
 
-    /// Serializes the tests that mutate process-wide env vars (see the
-    /// ledger tests): cargo test runs tests in parallel threads, and the
-    /// affinity/hold windows are read from the environment at routing
-    /// time, so un-serialized mutation would flake the neighbours.
-    fn env_lock() -> std::sync::MutexGuard<'static, ()> {
-        static LOCK: std::sync::OnceLock<Mutex<()>> = std::sync::OnceLock::new();
-        LOCK.get_or_init(|| Mutex::new(()))
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-    }
-
     /// Feature 1: after the owner's own request uses their worker, a
     /// different caller (and an anonymous guest) cannot have it while the
     /// affinity window is live, even though the slot is idle; the owner
     /// himself stays eligible.
     #[tokio::test]
     async fn owner_affinity_reserves_own_worker_for_owner() {
-        let _env = env_lock();
         let f = fixture("affinity-own");
         let (worker, _rx) = add_worker_with_rx(&f, "bob", "aff-own-w1", 1);
         // bob's own request leases the worker => the affinity window opens.
@@ -5040,13 +6198,12 @@ mod contribution_tests {
             .expect("the owner is always eligible on his own worker");
     }
 
-    /// Feature 1: the affinity window expires — once
-    /// RELAY_OWNER_AFFINITY_SECS has elapsed, the guest is admitted again.
+    /// Feature 1: the affinity window expires: once the window (1s here)
+    /// has elapsed, the guest is admitted again.
     #[tokio::test]
     async fn owner_affinity_expires() {
-        let _env = env_lock();
-        unsafe { std::env::set_var("RELAY_OWNER_AFFINITY_SECS", "1") };
         let f = fixture("affinity-exp");
+        f.core.set_owner_affinity_ms(1000);
         let (worker, _rx) = add_worker_with_rx(&f, "bob", "aff-exp-w1", 1);
         let (s_bob, _rb) = session_with_rx("bob");
         let lease = f.core.reserve(s_bob, false, Duration::from_millis(100), None).await
@@ -5067,7 +6224,29 @@ mod contribution_tests {
         let lease = f.core.reserve(s_dave2, false, Duration::from_secs(2), None).await
             .expect("the affinity window expired => guest admitted");
         assert_eq!(lease.worker, worker.id);
-        unsafe { std::env::remove_var("RELAY_OWNER_AFFINITY_SECS") };
+    }
+
+    /// A short window set on one core does not change another core's
+    /// window, so tests running side by side do not see each other's
+    /// settings (they used to share RELAY_OWNER_AFFINITY_SECS).
+    #[tokio::test]
+    async fn owner_affinity_window_belongs_to_one_core() {
+        let short = fixture("affinity-short");
+        short.core.set_owner_affinity_ms(0);
+        let f = fixture("affinity-default");
+        let (_worker, _rx) = add_worker_with_rx(&f, "bob", "aff-default-w1", 1);
+        let (s_bob, _rb) = session_with_rx("bob");
+        let lease = f.core.reserve(s_bob, false, Duration::from_millis(100), None).await
+            .expect("owner leases own worker");
+        {
+            let mut c = f.core.lock();
+            f.core.drop_lease(&lease, &mut c);
+        }
+        let (s_dave, _rd) = session_with_rx("dave");
+        assert!(matches!(
+            f.core.reserve(s_dave, false, Duration::from_millis(50), None).await,
+            Err(ref e) if e.code == "workers_busy"),
+            "the other core keeps its default window");
     }
 
     /// Feature 2: an owner-recall preemption holds the victim worker's
@@ -5079,7 +6258,6 @@ mod contribution_tests {
     /// consumes the hold with its lease.
     #[tokio::test]
     async fn preempt_hold_gives_freed_slot_to_the_preemptor() {
-        let _env = env_lock();
         // --- Phase A: a live hold admits only the holding session. ---
         let f = fixture("preempt-hold-a");
         let (w2, _rx2) = add_worker_with_rx(&f, "bob", "hold-w2", 1);
@@ -5154,8 +6332,68 @@ mod contribution_tests {
             "a different session cannot take the held slot");
     }
 
+    /// Owner recall with the rest of the network full: the owner gets the
+    /// freed slot as soon as the victim's cancel is acknowledged. The
+    /// victim's reissue runs on its own and does not hold the owner back
+    /// for REISSUE_WAIT (8s), which outlasted the 5s slot-hold and let a
+    /// queued waiter take the owner's slot.
+    #[tokio::test]
+    async fn owner_recall_does_not_wait_for_the_victims_reissue() {
+        let f = fixture("preempt-no-reissue-wait");
+        let (bob_w, mut bob_cmd) = add_worker_with_rx(&f, "bob", "recall-bob", 1);
+        let (other_w, mut other_cmd) = add_worker_with_rx(&f, "carol", "recall-other", 1);
+        // alice's borrowed job holds bob's only slot; dave fills the rest.
+        let (s_alice, mut alice_rx) = session_with_rx("alice");
+        let victim = lease_on(&f.core, &bob_w, s_alice, Allocation::Avail);
+        let (s_dave, _rd) = session_with_rx("dave");
+        let dave = lease_on(&f.core, &other_w, s_dave, Allocation::Avail);
+        let acker = {
+            let core = f.core.clone();
+            let bob_id = bob_w.id.clone();
+            tokio::spawn(async move {
+                while let Some(frame) = bob_cmd.recv().await {
+                    if let ServerFrame::Cancel { id } = frame {
+                        core.route(&bob_id, WorkerFrame::Cancelled { id }).await;
+                    }
+                }
+            })
+        };
+        let (s_bob, _rb) = session_with_rx("bob");
+        let started = Instant::now();
+        let lease = tokio::time::timeout(Duration::from_secs(20),
+            f.core.reserve(s_bob, true, Duration::from_secs(20), None)).await
+            .expect("reserve returns")
+            .expect("the owner gets the freed slot");
+        let elapsed = started.elapsed();
+        assert_eq!(lease.worker, bob_w.id);
+        assert!(victim.preempted.load(Ordering::Relaxed), "alice's job was recalled");
+        assert!(elapsed < Duration::from_secs(2),
+            "the owner waited {elapsed:?} for the victim's reissue");
+        // The victim's reissue still runs: once a slot frees elsewhere,
+        // alice is moved onto it.
+        {
+            let mut c = f.core.lock();
+            f.core.drop_lease(&dave, &mut c);
+        }
+        f.core.changed.notify_waiters();
+        let moved = tokio::time::timeout(Duration::from_secs(5), async {
+            loop {
+                match alice_rx.recv().await {
+                    Some(Downstream::Moved(next)) => return next,
+                    Some(_) => continue,
+                    None => panic!("alice's channel closed without a replacement"),
+                }
+            }
+        }).await.expect("alice is reissued");
+        assert_eq!(moved.worker, other_w.id, "alice moves to the freed worker");
+        assert!(std::iter::from_fn(|| other_cmd.try_recv().ok())
+            .any(|frame| matches!(frame, ServerFrame::Job { ref id, .. } if *id == moved.id)),
+            "the replacement worker is sent alice's job");
+        acker.abort();
+    }
+
     /// Feature 3: the preempt loop is bounded by the request's wait
-    /// deadline. The slot-hold is disabled (RELAY_PREEMPT_HOLD_SECS=0) so
+    /// deadline. The slot-hold is disabled (set_preempt_hold_ms(0)) so
     /// freed slots really are stolen by parked guests — the pre-fix
     /// steady state — and new victims keep arriving; without the deadline
     /// gate the preemptor would loop until every guest was burned. With
@@ -5163,9 +6401,8 @@ mod contribution_tests {
     /// falls into Choice::Wait, and returns the 503 workers_busy.
     #[tokio::test]
     async fn preempt_loop_is_bounded_by_the_wait_deadline() {
-        let _env = env_lock();
-        unsafe { std::env::set_var("RELAY_PREEMPT_HOLD_SECS", "0") };
         let f = fixture("preempt-deadline");
+        f.core.set_preempt_hold_ms(0);
         let (worker, mut cmd_rx) = add_worker_with_rx(&f, "bob", "pd-bob", 8);
         // Eight borrowed jobs fill the worker's slots.
         for _ in 0..8 {
@@ -5219,7 +6456,68 @@ mod contribution_tests {
         for guest in guests {
             guest.abort();
         }
-        unsafe { std::env::remove_var("RELAY_PREEMPT_HOLD_SECS") };
+    }
+
+    /// An anonymous guest session: no caller, so no admission cap applies.
+    fn guest_session() -> (Arc<Session>, mpsc::Receiver<Downstream>) {
+        Session::new(
+            None, None, 0, "fast".to_string(), None, false,
+            "m".to_string(), serde_json::json!({"max_tokens": 100}), JobKind::Chat)
+    }
+
+    /// Reserve for a guest with a 3s wait and assert it lands on `worker`
+    /// well before the deadline. Nothing else happens meanwhile, so only a
+    /// wake-up at the skipped worker's expiry can let it in.
+    async fn assert_guest_gets_worker_before_deadline(f: &Fixture, worker: &Arc<WorkerState>) {
+        let (s, _r) = guest_session();
+        let started = Instant::now();
+        let lease = f.core.reserve(s, false, Duration::from_secs(3), None).await
+            .expect("the waiter is served once the skipped worker is eligible again");
+        assert_eq!(lease.worker, worker.id);
+        let elapsed = started.elapsed();
+        assert!(elapsed < Duration::from_secs(2),
+            "the waiter rescanned at the expiry, not the deadline: {elapsed:?}");
+    }
+
+    /// A waiter skipped because another session holds the worker is
+    /// served when the hold runs out, for example when the preemptor went
+    /// elsewhere and never came back for the slot.
+    #[tokio::test]
+    async fn waiter_rescans_when_a_preempt_hold_expires() {
+        let f = fixture("wake-hold");
+        let (worker, _rx) = add_worker_with_rx(&f, "bob", "wake-hold-w1", 1);
+        let (holder, _rh) = session_with_rx("bob");
+        {
+            let _guard = f.core.lock();
+            *worker.hold.lock().unwrap_or_else(|e| e.into_inner()) =
+                Some((holder.id.clone(), (epoch() * 1000.0) as u64 + 500));
+        }
+        assert_guest_gets_worker_before_deadline(&f, &worker).await;
+    }
+
+    /// A guest waiting behind an owner-affinity window is served when the
+    /// window closes.
+    #[tokio::test]
+    async fn waiter_rescans_when_owner_affinity_expires() {
+        let f = fixture("wake-affinity");
+        let (worker, _rx) = add_worker_with_rx(&f, "bob", "wake-aff-w1", 1);
+        let now_ms = (epoch() * 1000.0) as u64;
+        let window_ms = f.core.owner_affinity_ms.load(Ordering::Relaxed);
+        worker.owner_last_used_ms.store(now_ms + 500 - window_ms, Ordering::Relaxed);
+        assert_guest_gets_worker_before_deadline(&f, &worker).await;
+    }
+
+    /// A waiter queued behind a busy worker is served by a second worker
+    /// whose suspension ends while it waits.
+    #[tokio::test]
+    async fn waiter_rescans_when_a_suspension_expires() {
+        let f = fixture("wake-suspend");
+        let (busy, _rb) = add_worker_with_rx(&f, "bob", "wake-sus-busy", 1);
+        let (suspended, _rs) = add_worker_with_rx(&f, "bob", "wake-sus-back", 1);
+        let (s_busy, _r) = guest_session();
+        let _running = lease_on(&f.core, &busy, s_busy, Allocation::Avail);
+        suspended.suspended_until.store(epoch() as u64 + 1, Ordering::Relaxed);
+        assert_guest_gets_worker_before_deadline(&f, &suspended).await;
     }
 }
 
@@ -5227,30 +6525,9 @@ mod contribution_tests {
 mod normalization_tests {
     use super::*;
 
-    fn temp_path(tag: &str) -> std::path::PathBuf {
-        let mut p = std::env::temp_dir();
-        p.push(format!("sched-norm-{tag}-{}.json", std::process::id()));
-        let _ = std::fs::remove_file(&p);
-        p
-    }
-
     /// RelayCore with fresh temp stores, for driving record_stats/status.
-    fn fixture(tag: &str) -> Arc<RelayCore> {
-        Arc::new(RelayCore {
-            inner: Mutex::new(Core::default()),
-            waiting: AtomicUsize::new(0),
-            cooldown_minutes: AtomicU64::new(0),
-            usage: Arc::new(UsageStore::open(temp_path(&format!("{tag}-usage"))).unwrap()),
-            ledger: Arc::new(LedgerStore::open(temp_path(&format!("{tag}-ledger"))).unwrap()),
-            exchange: Arc::new(ExchangeStore::open(temp_path(&format!("{tag}-exchange"))).unwrap()),
-            availability: Arc::new(AvailabilityStore::open(temp_path(&format!("{tag}-avail"))).unwrap()),
-            abuse: Arc::new(AbuseMonitor::open(temp_path(&format!("{tag}-abuse"))).unwrap()),
-            preempt_cooldown_ms: AtomicU64::new(30_000),
-            comms_tx: mpsc::unbounded_channel().0,
-            failover_attempts: 2,
-            auto_pause_suspensions: 0,
-            changed: Notify::new(),
-        })
+    fn fixture(tag: &str) -> TestCore {
+        TestCore::new(&format!("norm-{tag}"))
     }
 
     /// Attach a worker serving `model` and return it.
@@ -5374,39 +6651,22 @@ mod normalization_tests {
 mod stats_features_tests {
     use super::*;
 
-    fn temp_path(tag: &str) -> std::path::PathBuf {
-        let mut p = std::env::temp_dir();
-        p.push(format!("sched-stats-{tag}-{}.json", std::process::id()));
-        let _ = std::fs::remove_file(&p);
-        p
+    pub(super) fn fixture(tag: &str) -> TestCore {
+        TestCore::new(&format!("stats-{tag}"))
     }
 
-    fn fixture(tag: &str) -> Arc<RelayCore> {
-        Arc::new(RelayCore {
-            inner: Mutex::new(Core::default()),
-            waiting: AtomicUsize::new(0),
-            cooldown_minutes: AtomicU64::new(0),
-            usage: Arc::new(UsageStore::open(temp_path(&format!("{tag}-usage"))).unwrap()),
-            ledger: Arc::new(LedgerStore::open(temp_path(&format!("{tag}-ledger"))).unwrap()),
-            exchange: Arc::new(ExchangeStore::open(temp_path(&format!("{tag}-exchange"))).unwrap()),
-            availability: Arc::new(AvailabilityStore::open(temp_path(&format!("{tag}-avail"))).unwrap()),
-            abuse: Arc::new(AbuseMonitor::open(temp_path(&format!("{tag}-abuse"))).unwrap()),
-            preempt_cooldown_ms: AtomicU64::new(30_000),
-            comms_tx: mpsc::unbounded_channel().0,
-            failover_attempts: 2,
-            auto_pause_suspensions: 0,
-            changed: Notify::new(),
-        })
+    fn fixture_with_state(tag: &str, worker_state: Arc<WorkerStateStore>) -> TestCore {
+        TestCore::with(&format!("stats-{tag}"), worker_state, 0)
     }
 
-    fn attach_worker(core: &Arc<RelayCore>, owner: &str, name: &str) -> Arc<WorkerState> {
+    pub(super) fn attach_worker(core: &Arc<RelayCore>, owner: &str, name: &str) -> Arc<WorkerState> {
         let (tx, _rx) = mpsc::unbounded_channel();
         core.attach(WorkerState::new(
             name.to_string(), owner.to_string(), 1,
             vec!["m".to_string()], HashMap::new(), HashMap::new(), tx)).unwrap()
     }
 
-    fn chat_session(stats_optin: bool) -> (Arc<Session>, mpsc::Receiver<Downstream>) {
+    pub(super) fn chat_session(stats_optin: bool) -> (Arc<Session>, mpsc::Receiver<Downstream>) {
         Session::with_pin(
             None, Some("alice".to_string()), None, 0, "fast".to_string(), None, false,
             "m".to_string(), serde_json::json!({"max_tokens": 100}), JobKind::Chat, stats_optin)
@@ -5560,7 +6820,8 @@ mod stats_features_tests {
         let id = core.record_completion(Activity {
             timestamp: epoch(), model: "m".into(), preference: "fast".into(),
             caller: Some("alice".into()), client: None, cache_key: None,
-            status: 200, worker: worker.id.clone(), ms: 12,
+            status: 200, worker: worker.id.clone(),
+            worker_name: worker.name.clone(), ms: 12,
             id: 0, tokens: None, secs: None, ttft: None,
             queue_ms: None, select_ms: None, cache_ms: None,
         }, 200);
@@ -5582,18 +6843,104 @@ mod stats_features_tests {
         assert!((a["cache_ms"].as_f64().unwrap() - 0.75).abs() < 1e-9);
         // Existing fields keep their names/values.
         assert_eq!(a["worker"], worker.id);
+        assert_eq!(a["worker_name"], "w1", "the entry names its worker: {a}");
         assert_eq!(a["status"], 200);
         // Entry recorded without Stats (e.g. an error) keeps nulls.
         core.record_completion(Activity {
             timestamp: epoch(), model: "m".into(), preference: "fast".into(),
             caller: None, client: None, cache_key: None,
-            status: 502, worker: worker.id.clone(), ms: 1,
+            status: 502, worker: worker.id.clone(),
+            worker_name: worker.name.clone(), ms: 1,
             id: 0, tokens: None, secs: None, ttft: None,
             queue_ms: None, select_ms: None, cache_ms: None,
         }, 502);
         let err = &core.status()["activity"][0];
         assert!(err["tokens"].is_null() && err["secs"].is_null() && err["ttft"].is_null());
         assert!(err["queue_ms"].is_null() && err["select_ms"].is_null() && err["cache_ms"].is_null());
+    }
+
+    /// Collects formatted tracing output for log-line assertions.
+    #[derive(Clone, Default)]
+    struct LogBuffer(Arc<Mutex<Vec<u8>>>);
+
+    impl std::io::Write for LogBuffer {
+        fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+            self.0.lock().unwrap().extend_from_slice(bytes);
+            Ok(bytes.len())
+        }
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn finished_chat_lease_logs_worker_status_and_outcome() {
+        let core = fixture("lease-log");
+        let worker = attach_worker(&core, "alice", "gpu-box");
+        let (session, _rx) = chat_session(false);
+        let lease = {
+            let mut c = core.lock();
+            core.lease_locked(session, &worker, Allocation::None, None, &mut c, None)
+        };
+        lease.status.store(400, Ordering::Relaxed);
+        core.set_outcome(&lease, "http_400");
+        let buffer = LogBuffer::default();
+        let writer = buffer.clone();
+        let subscriber = tracing_subscriber::fmt()
+            .with_writer(move || writer.clone())
+            .with_ansi(false)
+            .finish();
+        tracing::subscriber::with_default(subscriber, || {
+            let mut c = core.lock();
+            core.drop_lease(&lease, &mut c);
+        });
+        let log = String::from_utf8(buffer.0.lock().unwrap().clone()).unwrap();
+        let line = log.lines().find(|line| line.contains("chat lease finished"))
+            .unwrap_or_else(|| panic!("no lease log line in: {log}"));
+        assert!(line.contains("INFO"), "{line}");
+        assert!(line.contains("worker=gpu-box"), "{line}");
+        assert!(line.contains(&format!("worker_id={}", worker.id)), "{line}");
+        assert!(line.contains("status=400"), "{line}");
+        assert!(line.contains("attempt=1"), "{line}");
+        assert!(line.contains("outcome=http_400"), "{line}");
+        assert!(line.contains("ms="), "{line}");
+    }
+
+    #[test]
+    fn activity_entry_is_enriched_when_stats_arrive_before_it_is_recorded() {
+        let core = fixture("activity-stats-first");
+        let worker = attach_worker(&core, "alice", "w1");
+        let (session, _rx) = chat_session(false);
+        let selection = SelectionTiming { select_ms: 3.0, queue_ms: 7.0, cache_ms: Some(1.5) };
+        let lease = {
+            let mut c = core.lock();
+            core.lease_locked(session, &worker, Allocation::None, None, &mut c, Some(selection))
+        };
+        // The worker's Stats frame wins the race with the api task: route()
+        // stashes the snapshot, then record_stats finds no entry to enrich.
+        *lease.stats_snapshot.lock().unwrap() = Some(RelayStatsSnapshot {
+            tokens: 42, seconds: 2.5, ttft_secs: Some(0.5), ..Default::default()
+        });
+        core.record_stats(&lease, 42, 2.5, Some(5), None, Some(0.5));
+        // Only now does the api record the entry and link it to the lease.
+        let id = core.record_completion(Activity {
+            timestamp: epoch(), model: "m".into(), preference: "fast".into(),
+            caller: Some("alice".into()), client: None, cache_key: None,
+            status: 200, worker: worker.id.clone(),
+            worker_name: worker.name.clone(), ms: 12,
+            id: 0, tokens: None, secs: None, ttft: None,
+            queue_ms: None, select_ms: None, cache_ms: None,
+        }, 200);
+        core.link_activity(&lease, id);
+        let entry = &core.status()["activity"][0];
+        assert_eq!(entry["tokens"], 42, "late link still picks up the stats: {entry}");
+        assert!((entry["secs"].as_f64().unwrap() - 2.5).abs() < 1e-9);
+        assert!((entry["ttft"].as_f64().unwrap() - 0.5).abs() < 1e-9);
+        // The Find worker and Find cache columns come from the lease's
+        // selection timing and must not stay null either.
+        assert_eq!(entry["queue_ms"].as_f64(), Some(7.0), "{entry}");
+        assert_eq!(entry["select_ms"].as_f64(), Some(3.0), "{entry}");
+        assert_eq!(entry["cache_ms"].as_f64(), Some(1.5), "{entry}");
     }
 
     #[test]
@@ -5637,5 +6984,2270 @@ mod stats_features_tests {
         assert_eq!(worker.job_count.load(Ordering::Relaxed), 1, "in-flight job_count preserved");
         // Unknown worker id => false (404 at the HTTP layer).
         assert!(!core.reset_worker_stats("no-such-worker"));
+    }
+
+    fn mark_bad(worker: &WorkerState, until: u64) {
+        worker.paused.store(true, Ordering::Relaxed);
+        worker.failures.store(3, Ordering::Relaxed);
+        worker.timeouts.store(1, Ordering::Relaxed);
+        worker.suspended_until.store(until, Ordering::Relaxed);
+        worker.suspensions.store(2, Ordering::Relaxed);
+        worker.hang_failures.store(4, Ordering::Relaxed);
+        worker.owner_last_used_ms.store(1_234, Ordering::Relaxed);
+    }
+
+    fn assert_bad(worker: &WorkerState, until: u64) {
+        assert!(worker.paused.load(Ordering::Relaxed), "pause kept");
+        assert_eq!(worker.failures.load(Ordering::Relaxed), 3, "strikes kept");
+        assert_eq!(worker.timeouts.load(Ordering::Relaxed), 1, "timeout run kept");
+        assert_eq!(worker.suspended_until.load(Ordering::Relaxed), until, "suspension kept");
+        assert_eq!(worker.suspensions.load(Ordering::Relaxed), 2, "backoff ladder kept");
+        assert_eq!(worker.hang_failures.load(Ordering::Relaxed), 4, "hang failures kept");
+        assert_eq!(worker.owner_last_used_ms.load(Ordering::Relaxed), 1_234, "owner affinity kept");
+    }
+
+    /// ST-05: a worker that disconnects and reconnects later (no live twin
+    /// left in the registry) used to come back unpaused with no strikes, so
+    /// an owner's pause was lost and a quarantined worker was routed again.
+    #[test]
+    fn pause_and_strikes_survive_a_disconnect_then_reconnect() {
+        let core = fixture("st05-reconnect");
+        let until = epoch() as u64 + 3_600;
+        let first = attach_worker(&core, "alice", "gpu-box");
+        mark_bad(&first, until);
+        core.close_worker_sync(&first);
+        assert!(!core.has_worker(&first.id));
+
+        let second = attach_worker(&core, "alice", "gpu-box");
+        assert_bad(&second, until);
+        let other_owner = attach_worker(&core, "bob", "gpu-box");
+        assert!(!other_owner.paused.load(Ordering::Relaxed), "state is per owner");
+        assert_eq!(other_owner.failures.load(Ordering::Relaxed), 0);
+    }
+
+    /// ST-05: the state of a worker that is still connected when relayd
+    /// stops comes back when it reconnects to the new process.
+    #[test]
+    fn pause_and_strikes_survive_a_relayd_restart() {
+        let dir = crate::test_support::TempDir::new("st05-restart-state");
+        let path = dir.file("worker-state");
+        let until = epoch() as u64 + 3_600;
+        {
+            let core = fixture_with_state("st05-restart-a",
+                Arc::new(WorkerStateStore::open(&path).unwrap()));
+            let worker = attach_worker(&core, "alice", "gpu-box");
+            mark_bad(&worker, until);
+            core.remember_live_workers(); // the reap tick
+            core.worker_state.flush().unwrap(); // the saver
+        }
+        let core = fixture_with_state("st05-restart-b",
+            Arc::new(WorkerStateStore::open(&path).unwrap()));
+        let worker = attach_worker(&core, "alice", "gpu-box");
+        assert_bad(&worker, until);
+    }
+
+    /// ST-05: while a reconnect overlaps its old socket, the periodic save
+    /// takes the new connection's state, not the stale one's.
+    #[test]
+    fn periodic_save_prefers_the_newest_connection() {
+        let core = fixture("st05-overlap");
+        let ghost = attach_worker(&core, "alice", "gpu-box");
+        ghost.paused.store(true, Ordering::Relaxed);
+        let current = attach_worker(&core, "alice", "gpu-box");
+        assert_eq!(core.toggle_pause(&current.id), Some(false));
+        for _ in 0..8 {
+            core.remember_live_workers();
+            let saved = core.worker_state.recall("alice", "gpu-box", epoch() as u64).unwrap();
+            assert!(!saved.paused, "the ghost's old pause must not be saved");
+        }
+    }
+
+    /// ST-05: an un-pause from the dashboard is remembered too, so a later
+    /// reconnect does not bring back the old pause.
+    #[test]
+    fn unpause_is_remembered_across_a_reconnect() {
+        let core = fixture("st05-unpause");
+        let first = attach_worker(&core, "alice", "gpu-box");
+        mark_bad(&first, epoch() as u64 + 3_600);
+        core.close_worker_sync(&first);
+        let second = attach_worker(&core, "alice", "gpu-box");
+        assert_eq!(core.toggle_pause(&second.id), Some(false));
+        core.close_worker_sync(&second);
+        let third = attach_worker(&core, "alice", "gpu-box");
+        assert!(!third.paused.load(Ordering::Relaxed));
+        assert_eq!(third.failures.load(Ordering::Relaxed), 0);
+        assert_eq!(third.suspensions.load(Ordering::Relaxed), 0);
+    }
+}
+
+#[cfg(test)]
+mod http_fault_tests {
+    use super::*;
+
+    #[test]
+    fn server_side_statuses_are_worker_faults() {
+        for status in [502, 503, 504, 408, 429] {
+            assert!(is_worker_fault(status, b""), "{status} is the worker's fault");
+        }
+        let crashed = br#"{"error":{"message":"CUDA error: out of memory"}}"#;
+        assert!(is_worker_fault(500, crashed), "a 500 that names the GPU is the worker's");
+        let died = br#"{"error":"llama runner process has terminated: exit status 2"}"#;
+        assert!(is_worker_fault(500, died), "a 500 for a dead Ollama runner is the worker's");
+    }
+
+    /// A plain 500 used to strike every worker it was tried on. llama-server
+    /// sends one for a bad conversation, so one client retrying it could
+    /// suspend every worker for a model. A plain 500 and a 501 are the
+    /// caller's, as on main: no strike, the answer goes back as it is.
+    #[test]
+    fn a_plain_500_or_501_is_the_callers() {
+        let template = br#"{"error":{"code":500,"message":"Conversation roles must alternate user/assistant/user/assistant/...","type":"server_error"}}"#;
+        assert_eq!(judge_error(500, template), Fault::Caller);
+        assert_eq!(judge_error(500, b""), Fault::Caller);
+        assert_eq!(judge_error(505, b""), Fault::Caller);
+        assert_eq!(judge_error(501, b"not implemented"), Fault::Caller);
+        let metal = br#"{"error":{"message":"ggml_metal: command buffer failed: Insufficient Memory (00000008:kIOGPUCommandBufferCallbackErrorOutOfMemory)"}}"#;
+        assert_eq!(judge_error(500, metal), Fault::Worker);
+        assert!(!is_worker_fault(500, template));
+        assert!(!is_worker_fault(501, b""));
+    }
+
+    #[test]
+    fn resource_failures_dressed_as_400_are_worker_faults() {
+        let bodies: [&[u8]; 6] = [
+            br#"{"error":{"type":"invalid_request_error","message":"cudaMemGetInfo: out of memory"}}"#,
+            br#"{"error":{"message":"CUBLAS_STATUS_ALLOC_FAILED"}}"#,
+            br#"{"error":{"message":"ggml_backend_alloc: failed to allocate buffer"}}"#,
+            br#"{"error":{"message":"Model is loading, try again"}}"#,
+            br#"{"error":{"message":"no slots available"}}"#,
+            br#"{"error":{"message":"failed to find free space in the KV cache"}}"#,
+        ];
+        for body in bodies {
+            assert!(is_worker_fault(400, body), "{}", String::from_utf8_lossy(body));
+        }
+    }
+
+    #[test]
+    fn genuine_client_errors_are_not_worker_faults() {
+        let invalid = br#"{"error":{"type":"invalid_request_error","message":"'messages' is required"}}"#;
+        for status in [400, 401, 404, 413, 422] {
+            assert!(!is_worker_fault(status, invalid), "{status} is the caller's fault");
+        }
+        for status in [200, 204, 301] {
+            assert!(!is_worker_fault(status, b"out of memory"), "{status} is not an error");
+        }
+    }
+}
+
+#[cfg(test)]
+mod strike_tests {
+    use super::*;
+    use super::stats_features_tests::{attach_worker, chat_session, fixture};
+
+    fn lease_for(core: &Arc<RelayCore>, worker: &Arc<WorkerState>) -> Arc<Lease> {
+        let (session, _rx) = chat_session(false);
+        let mut c = core.lock();
+        core.lease_locked(session, worker, Allocation::None, None, &mut c, None)
+    }
+
+    fn strikes(worker: &WorkerState) -> u32 {
+        worker.failures.load(Ordering::Relaxed)
+    }
+
+    fn suspended(worker: &WorkerState) -> bool {
+        worker.suspended_until.load(Ordering::Relaxed) > epoch() as u64
+    }
+
+    /// The worker answers the relay's own Cancel with Cancelled even when its
+    /// backend is wedged. That ack is not evidence of health, so it must not
+    /// wipe the strike abandon() just gave it.
+    #[tokio::test]
+    async fn cancelled_ack_after_abandon_keeps_the_strike() {
+        let core = fixture("strike-cancelled");
+        let worker = attach_worker(&core, "alice", "w1");
+        for round in 1..=BAD_STRIKES {
+            let lease = lease_for(&core, &worker);
+            core.abandon(&lease);
+            assert_eq!(strikes(&worker), round, "abandon with no headers strikes");
+            core.route(&worker.id, WorkerFrame::Cancelled { id: lease.id.clone() }).await;
+            assert_eq!(strikes(&worker), round, "the Cancelled ack must not clear the strike");
+            assert!(!core.lock().jobs.contains_key(&lease.id), "the ack still frees the slot");
+        }
+        assert!(suspended(&worker), "{BAD_STRIKES} silent hangs suspend the worker");
+        assert_eq!(worker.suspensions.load(Ordering::Relaxed), 1);
+    }
+
+    /// An End with no Headers means the worker produced no response at all:
+    /// the caller gets a backend error, and the worker's strikes stay.
+    #[tokio::test]
+    async fn end_without_headers_does_not_clear_strikes() {
+        let core = fixture("strike-end-no-headers");
+        let worker = attach_worker(&core, "alice", "w1");
+        core.note_failure(&worker, "test");
+        let lease = lease_for(&core, &worker);
+        core.route(&worker.id, WorkerFrame::End { id: lease.id.clone() }).await;
+        assert_eq!(strikes(&worker), 1);
+    }
+
+    /// A preempted job is cancelled by the hub, not finished by the
+    /// backend. Its Cancelled ack proves nothing about the backend, even
+    /// after real Headers, so the worker keeps its strikes and its place on
+    /// the backoff ladder.
+    #[tokio::test]
+    async fn preempted_job_keeps_strikes_and_ladder() {
+        let core = fixture("strike-preempted");
+        let worker = attach_worker(&core, "alice", "w1");
+        core.note_failure(&worker, "test");
+        core.note_failure(&worker, "test");
+        worker.suspensions.store(1, Ordering::Relaxed);
+        let lease = lease_for(&core, &worker);
+        core.route(&worker.id, WorkerFrame::Headers {
+            id: lease.id.clone(), status: 200, content_type: "application/json".to_string() }).await;
+
+        let preempt = tokio::spawn({
+            let (core, lease) = (core.clone(), lease.clone());
+            async move { core.cancel_for_preempt(&lease).await }
+        });
+        while !lease.abandoned.load(Ordering::Relaxed) {
+            tokio::task::yield_now().await;
+        }
+        core.route(&worker.id, WorkerFrame::Cancelled { id: lease.id.clone() }).await;
+        assert!(preempt.await.unwrap(), "the ack releases the slot");
+
+        assert_eq!(strikes(&worker), 2, "a preempt must not clear strikes");
+        assert_eq!(worker.suspensions.load(Ordering::Relaxed), 1, "nor the backoff ladder");
+        assert_eq!(lease.outcome.lock().unwrap().as_deref(), Some("preempted"));
+    }
+
+    /// A worker with strikes ranks after a clean one. Before, a failure
+    /// cleared the worker's record, its dispatch time read as 0.0 and it
+    /// sorted FIRST, so a worker that kept failing (the OOM worker) kept
+    /// getting picked over a healthy one that had served recently.
+    #[tokio::test]
+    async fn a_striked_worker_ranks_after_a_clean_one() {
+        let core = fixture("strike-rank");
+        let clean = attach_worker(&core, "alice", "clean");
+        let striked = attach_worker(&core, "alice", "striked");
+        *clean.record.lock().unwrap() = Some(crate::routing::WorkerRecord::new(
+            (Some("alice".to_string()), "m".to_string()), Vec::new(), None, epoch()));
+        core.note_failure(&striked, "test");
+        core.note_failure(&striked, "test");
+        assert!(!suspended(&striked), "two strikes do not suspend");
+
+        let (session, _rx) = chat_session(false);
+        let lease = core.reserve(session, false, Duration::from_millis(50), None).await.unwrap();
+        assert_eq!(lease.worker, clean.id, "the clean worker is preferred");
+
+        // Still eligible as a last resort.
+        let (session, _rx) = chat_session(false);
+        let lease = core.reserve(session, false, Duration::from_millis(50), Some(clean.id.clone()))
+            .await.unwrap();
+        assert_eq!(lease.worker, striked.id, "a striked worker still serves when it is the only one");
+    }
+
+    /// A worker that drops mid-stream used to be logged as "abandoned" in
+    /// the hub log and the comms log, though the caller got the right
+    /// worker_disconnected error.
+    #[tokio::test]
+    async fn a_mid_stream_disconnect_is_logged_as_worker_disconnected() {
+        let core = fixture("drop-mid-stream");
+        let worker = attach_worker(&core, "alice", "w1");
+        let (session, _rx) = chat_session(false);
+        let lease = {
+            let mut c = core.lock();
+            core.lease_locked(session, &worker, Allocation::None, None, &mut c, None)
+        };
+        core.route(&worker.id, WorkerFrame::Headers {
+            id: lease.id.clone(), status: 200, content_type: "text/event-stream".to_string() }).await;
+        core.route(&worker.id, WorkerFrame::Chunk {
+            id: lease.id.clone(), data: STANDARD.encode("data: {\"choices\":[]}\n\n") }).await;
+        assert!(lease.session.response_started.load(Ordering::Relaxed), "bytes reached the client");
+        core.close_worker(&worker);
+        let outcome = lease.outcome.lock().unwrap().clone();
+        assert_eq!(outcome.as_deref(), Some("worker_disconnected"));
+    }
+
+    /// Routing strikes are sticky (Aaron, Dec 24 2026): a worker with a
+    /// real-fault strike still ranks behind a clean worker after many
+    /// successes and a few hours. The run of failures that drives
+    /// suspension still resets on a success, as on main.
+    #[tokio::test]
+    async fn a_strike_outlasts_many_successes_and_hours() {
+        let core = fixture("strike-rank-sticky");
+        let struck = attach_worker(&core, "alice", "a-struck");
+        let clean = attach_worker(&core, "alice", "b-clean");
+        // The clean worker was used most recently, so on dispatch order
+        // alone the struck one would come first.
+        *clean.record.lock().unwrap() = Some(crate::routing::WorkerRecord::new(
+            (Some("alice".to_string()), "m".to_string()), Vec::new(), None, epoch()));
+        let hours_ago = epoch() as u64 - 5 * 3600;
+        struck.add_rank_strike(hours_ago);
+        for _ in 0..20 {
+            core.note_success(&struck);
+        }
+        assert_eq!(strikes(&struck), 0, "the run of failures resets, as on main");
+        assert_eq!(struck.ranking_strikes(epoch() as u64), 1, "the routing strike stays");
+
+        let (session, _rx) = chat_session(false);
+        let lease = core.reserve(session, false, Duration::from_millis(50), None).await.unwrap();
+        assert_eq!(lease.worker, clean.id, "a struck worker ranks behind a clean one");
+        {
+            let mut c = core.lock();
+            core.drop_lease(&lease, &mut c);
+        }
+
+        // A real chat success through the frame loop does not clear it.
+        let lease = lease_for(&core, &struck);
+        answer(&core, &struck, &lease, 200, r#"{"choices":[]}"#).await;
+        assert_eq!(struck.ranking_strikes(epoch() as u64), 1, "a chat success leaves it");
+
+        // When the clean worker is busy, the struck one still gets traffic.
+        let (session, _rx) = chat_session(false);
+        let busy = core.reserve(session, false, Duration::from_millis(50), None).await.unwrap();
+        assert_eq!(busy.worker, clean.id);
+        let (session, _rx) = chat_session(false);
+        let lease = core.reserve(session, false, Duration::from_millis(50), None).await.unwrap();
+        assert_eq!(lease.worker, struck.id, "a struck worker still serves");
+    }
+
+    /// A strike older than STRIKE_EXPIRY_SECS (7 days) no longer counts.
+    #[tokio::test]
+    async fn a_strike_older_than_seven_days_stops_counting() {
+        assert_eq!(STRIKE_EXPIRY_SECS, 7 * 24 * 3600);
+        let core = fixture("strike-rank-expiry");
+        let struck = attach_worker(&core, "alice", "a-struck");
+        let clean = attach_worker(&core, "alice", "b-clean");
+        *clean.record.lock().unwrap() = Some(crate::routing::WorkerRecord::new(
+            (Some("alice".to_string()), "m".to_string()), Vec::new(), None, epoch()));
+        let now = epoch() as u64;
+        struck.add_rank_strike(now - STRIKE_EXPIRY_SECS - 1);
+        struck.add_rank_strike(now - STRIKE_EXPIRY_SECS + 3600);
+        assert_eq!(struck.ranking_strikes(now), 1, "only the one inside 7 days counts");
+        assert_eq!(struck.ranking_strikes(now + 3601), 0, "and then none");
+
+        *struck.strike_times.lock().unwrap() = vec![now - STRIKE_EXPIRY_SECS - 1];
+        let (session, _rx) = chat_session(false);
+        let lease = core.reserve(session, false, Duration::from_millis(50), None).await.unwrap();
+        assert_eq!(lease.worker, struck.id, "an expired strike ranks like a clean worker");
+    }
+
+    /// The clear paths kept from main: a dashboard un-pause and a clean
+    /// registration benchmark clear routing strikes.
+    #[tokio::test]
+    async fn unpause_and_a_clean_benchmark_clear_routing_strikes() {
+        let core = fixture("strike-rank-clear");
+        let worker = attach_worker(&core, "alice", "w1");
+        core.note_failure(&worker, "test");
+        assert_eq!(worker.ranking_strikes(epoch() as u64), 1);
+        assert_eq!(core.toggle_pause(&worker.id), Some(true));
+        assert_eq!(core.toggle_pause(&worker.id), Some(false));
+        assert_eq!(worker.ranking_strikes(epoch() as u64), 0, "un-pause clears");
+    }
+
+    /// HF-11: a reissue skips every worker this request already tried, not
+    /// only the one that just failed. Before, the second failover (away
+    /// from B) went straight back to A, so one client request struck the
+    /// same bad machine twice.
+    #[tokio::test]
+    async fn a_reissue_skips_every_worker_the_request_already_tried() {
+        let core = fixture("tried-skip");
+        let a = attach_worker(&core, "alice", "a");
+        let b = attach_worker(&core, "alice", "b");
+        let (session, _rx) = chat_session(false);
+        // The first attempt ran on A and the first failover on B.
+        for worker in [&a, &b] {
+            let mut c = core.lock();
+            let lease = core.lease_locked(session.clone(), worker, Allocation::None, None,
+                                          &mut c, None);
+            core.drop_lease(&lease, &mut c);
+        }
+
+        let outcome = core.reserve(session.clone(), false, Duration::from_millis(50),
+                                   Some(b.id.clone())).await;
+        assert!(outcome.is_err(), "A was already tried, so the reissue must not land there: {:?}",
+            outcome.map(|lease| lease.worker_name.clone()));
+
+        // A worker the request has not tried yet still takes it.
+        let c = attach_worker(&core, "alice", "c");
+        let lease = core.reserve(session, false, Duration::from_millis(50), Some(b.id.clone()))
+            .await.unwrap();
+        assert_eq!(lease.worker, c.id);
+    }
+
+    fn timeout_frame(lease: &Arc<Lease>) -> WorkerFrame {
+        WorkerFrame::Error { id: lease.id.clone(), reason: Some("timeout".to_string()), reply: None }
+    }
+
+    /// A lease that cannot fail over, so a test is not held up waiting
+    /// REISSUE_WAIT for a second worker that does not exist.
+    fn final_lease_for(core: &Arc<RelayCore>, worker: &Arc<WorkerState>) -> Arc<Lease> {
+        let lease = lease_for(core, worker);
+        lease.session.attempts.store(core.failover_attempts, Ordering::Relaxed);
+        lease
+    }
+
+    /// A worker that answers "timeout" (no bytes from its backend for 300s)
+    /// on every job has a wedged backend. One timeout is tolerated as a long
+    /// prefill, but a run of them must strike and then suspend it. Before,
+    /// every timeout was strike-free and a hung machine stayed in rotation.
+    #[tokio::test]
+    async fn consecutive_timeouts_suspend_a_hung_worker() {
+        let core = fixture("strike-timeouts");
+        let worker = attach_worker(&core, "alice", "w1");
+
+        let lease = final_lease_for(&core, &worker);
+        core.route(&worker.id, timeout_frame(&lease)).await;
+        assert_eq!(strikes(&worker), 0, "one timeout may be a long prefill");
+        assert_eq!(worker.timeouts.load(Ordering::Relaxed), 1);
+        assert!(!suspended(&worker));
+
+        let lease = final_lease_for(&core, &worker);
+        core.route(&worker.id, timeout_frame(&lease)).await;
+        assert_eq!(strikes(&worker), 2, "a second timeout in a row counts both as strikes");
+        assert!(!suspended(&worker));
+
+        let lease = final_lease_for(&core, &worker);
+        core.route(&worker.id, timeout_frame(&lease)).await;
+        assert_eq!(strikes(&worker), BAD_STRIKES);
+        assert!(suspended(&worker), "{BAD_STRIKES} timeouts in a row suspend the worker");
+        assert_eq!(core.status()["workers"][0]["timeouts"].as_u64(), Some(3),
+            "the dashboard sees the run of timeouts");
+
+        // Suspended: routing skips it.
+        let (session, _rx) = chat_session(false);
+        assert!(core.reserve(session, false, Duration::from_millis(50), None).await.is_err());
+    }
+
+    /// A worker that is only slow, with a real answer between timeouts, is
+    /// never struck: the success ends the run.
+    #[tokio::test]
+    async fn a_success_between_timeouts_keeps_a_slow_worker_clean() {
+        let core = fixture("strike-timeouts-ok");
+        let worker = attach_worker(&core, "alice", "w1");
+        for _ in 0..(BAD_STRIKES * 2) {
+            let lease = final_lease_for(&core, &worker);
+            core.route(&worker.id, timeout_frame(&lease)).await;
+            let lease = lease_for(&core, &worker);
+            core.route(&worker.id, WorkerFrame::Headers {
+                id: lease.id.clone(), status: 200, content_type: "application/json".to_string() }).await;
+            core.route(&worker.id, WorkerFrame::End { id: lease.id.clone() }).await;
+            assert_eq!(worker.timeouts.load(Ordering::Relaxed), 0, "a success clears the run");
+        }
+        assert_eq!(strikes(&worker), 0);
+        assert!(!suspended(&worker));
+    }
+
+    /// Every worker for the model is connected but suspended. The caller
+    /// must hear that, with when to retry, not "No connected worker serves
+    /// the model", which sent operators looking for a missing machine.
+    #[tokio::test]
+    async fn all_suspended_workers_report_workers_unhealthy() {
+        let core = fixture("strike-all-suspended");
+        let a = attach_worker(&core, "alice", "a");
+        let b = attach_worker(&core, "alice", "b");
+        let now = epoch() as u64;
+        a.suspended_until.store(now + 300, Ordering::Relaxed);
+        b.suspended_until.store(now + 120, Ordering::Relaxed);
+
+        let (session, _rx) = chat_session(false);
+        let err = core.reserve(session, false, Duration::from_millis(50), None).await.unwrap_err();
+        assert_eq!((err.status, err.code), (503, "workers_unhealthy"));
+        let retry = err.retry_after.expect("tells the caller when to retry");
+        assert!((119..=120).contains(&retry), "the earliest suspension ends first: {retry}");
+        assert!(err.message.contains("suspended"), "{}", err.message);
+    }
+
+    /// Control: a model nobody serves is still "no worker", and so is a model
+    /// only a paused worker serves (paused is the owner's choice, not a fault).
+    #[tokio::test]
+    async fn no_worker_still_reported_for_missing_or_paused_only() {
+        let core = fixture("strike-none");
+        let paused = attach_worker(&core, "alice", "p");
+        paused.paused.store(true, Ordering::Relaxed);
+        let (session, _rx) = chat_session(false);
+        let err = core.reserve(session, false, Duration::from_millis(50), None).await.unwrap_err();
+        assert_eq!(err.code, "no_worker", "only a paused worker matches");
+        assert_eq!(err.retry_after, None);
+
+        let empty = fixture("strike-none-empty");
+        let (session, _rx) = chat_session(false);
+        let err = empty.reserve(session, false, Duration::from_millis(50), None).await.unwrap_err();
+        assert_eq!(err.code, "no_worker");
+    }
+
+    /// A new worker reports a backend failure as an Error frame that carries
+    /// the backend's own reply. A job that cannot move (pinned here) used to
+    /// get a generic 502 backend_error; the caller now gets the real status
+    /// and message, and the worker still takes its strike.
+    #[tokio::test]
+    async fn a_pinned_job_gets_the_reply_from_a_worker_error_frame() {
+        let core = fixture("error-reply-pinned");
+        let worker = attach_worker(&core, "alice", "w1");
+        let (session, mut rx) = Session::with_pin(
+            Some(worker.id.clone()), Some("alice".to_string()), None, 0, "fast".to_string(),
+            None, false, "m".to_string(), serde_json::json!({}), JobKind::Chat, false);
+        let lease = {
+            let mut c = core.lock();
+            core.lease_locked(session, &worker, Allocation::None, None, &mut c, None)
+        };
+        let oom = r#"{"error":{"type":"invalid_request_error","message":"cudaMemGetInfo: out of memory"}}"#;
+        core.route(&worker.id, WorkerFrame::Error {
+            id: lease.id.clone(), reason: Some("backend_oom".to_string()),
+            reply: Some(crate::protocol::ErrorReply {
+                status: 400, content_type: "application/json".to_string(), body: oom.to_string() }),
+        }).await;
+        let mut items = Vec::new();
+        while let Ok(item) = rx.try_recv() {
+            items.push(item);
+        }
+        assert!(matches!(items.first(), Some(Downstream::Headers { status: 400, .. })),
+            "the backend's status: {:?}", items.len());
+        let body: Vec<u8> = items.iter().filter_map(|item| match item {
+            Downstream::Chunk(bytes) => Some(bytes.clone()),
+            _ => None,
+        }).flatten().collect();
+        assert_eq!(String::from_utf8(body).unwrap(), oom);
+        assert!(matches!(items.last(), Some(Downstream::End)));
+        assert_eq!(strikes(&worker), 1, "still a strike");
+    }
+
+    /// Control: a real response (Headers, then End) clears strikes and the
+    /// suspension ladder.
+    #[tokio::test]
+    async fn end_after_headers_clears_strikes() {
+        let core = fixture("strike-end-ok");
+        let worker = attach_worker(&core, "alice", "w1");
+        for _ in 0..BAD_STRIKES {
+            core.note_failure(&worker, "test");
+        }
+        assert!(suspended(&worker));
+        let lease = lease_for(&core, &worker);
+        core.route(&worker.id, WorkerFrame::Headers {
+            id: lease.id.clone(), status: 200, content_type: "application/json".to_string() }).await;
+        core.route(&worker.id, WorkerFrame::End { id: lease.id.clone() }).await;
+        assert_eq!(strikes(&worker), 0);
+        assert!(!suspended(&worker));
+        assert_eq!(worker.suspensions.load(Ordering::Relaxed), 0);
+    }
+
+    /// The worker answers a chat lease with `status` and `body`, then End.
+    async fn answer(core: &Arc<RelayCore>, worker: &WorkerState, lease: &Lease,
+                    status: u16, body: &str) {
+        core.route(&worker.id, WorkerFrame::Headers {
+            id: lease.id.clone(), status, content_type: "application/json".to_string() }).await;
+        core.route(&worker.id, WorkerFrame::Chunk {
+            id: lease.id.clone(), data: STANDARD.encode(body) }).await;
+        core.route(&worker.id, WorkerFrame::End { id: lease.id.clone() }).await;
+    }
+
+    /// A backend that answers 503 failed the job, even though the worker
+    /// ended it with End: a strike and a hang failure, never a success, and
+    /// BAD_STRIKES of them suspend the worker.
+    #[tokio::test]
+    async fn headers_503_then_end_is_a_strike() {
+        let core = fixture("strike-http-503");
+        let worker = attach_worker(&core, "alice", "w1");
+        for round in 1..=BAD_STRIKES {
+            let lease = lease_for(&core, &worker);
+            answer(&core, &worker, &lease, 503, r#"{"error":"loading"}"#).await;
+            assert_eq!(strikes(&worker), round, "a 503 is a strike");
+            assert_eq!(worker.hang_failures.load(Ordering::Relaxed), round);
+        }
+        assert!(suspended(&worker), "{BAD_STRIKES} failed answers suspend the worker");
+    }
+
+    /// A plain 500 may be the request's fault (llama-server's answer to a
+    /// bad chat template), so a worker that gives one is not struck,
+    /// however many arrive. As on main, the backend answered for itself,
+    /// so it counts as a real answer and resets the run of failures.
+    #[tokio::test]
+    async fn a_plain_500_with_nobody_else_to_ask_is_no_strike() {
+        let core = fixture("strike-http-500");
+        let worker = attach_worker(&core, "alice", "w1");
+        core.note_failure(&worker, "earlier");
+        for _ in 0..(BAD_STRIKES * 2) {
+            let lease = lease_for(&core, &worker);
+            answer(&core, &worker, &lease, 500, r#"{"error":"internal"}"#).await;
+            for _ in 0..100 {
+                if core.lock().jobs.is_empty() { break; }
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        }
+        assert_eq!(strikes(&worker), 0, "no new strike; a real answer resets the run, as on main");
+        assert_eq!(worker.hang_failures.load(Ordering::Relaxed), 0);
+        assert!(!suspended(&worker));
+    }
+
+    /// A plain 400 is the caller's fault: the backend answered correctly,
+    /// so no strike, however many arrive.
+    #[tokio::test]
+    async fn a_client_400_never_strikes() {
+        let core = fixture("strike-http-400");
+        let worker = attach_worker(&core, "alice", "w1");
+        let too_long = r#"{"error":{"type":"invalid_request_error","message":"the request exceeds the available context size"}}"#;
+        for _ in 0..20 {
+            let lease = lease_for(&core, &worker);
+            answer(&core, &worker, &lease, 400, too_long).await;
+        }
+        assert_eq!(strikes(&worker), 0);
+        assert_eq!(worker.hang_failures.load(Ordering::Relaxed), 0);
+        assert!(!suspended(&worker));
+    }
+}
+
+#[cfg(test)]
+mod client_gone_tests {
+    use super::*;
+    use super::stats_features_tests::{chat_session, fixture};
+
+    /// Attach a one-slot worker and keep its command receiver, so a test
+    /// can see the Cancel frames the hub sends it.
+    fn worker_with_rx(core: &Arc<RelayCore>, name: &str)
+        -> (Arc<WorkerState>, mpsc::UnboundedReceiver<ServerFrame>) {
+        let (tx, rx) = mpsc::unbounded_channel();
+        let worker = core.attach(WorkerState::new(
+            name.to_string(), "alice".to_string(), 1,
+            vec!["m".to_string()], HashMap::new(), HashMap::new(), tx)).unwrap();
+        (worker, rx)
+    }
+
+    fn lease_on(core: &Arc<RelayCore>, worker: &Arc<WorkerState>, session: Arc<Session>)
+        -> Arc<Lease> {
+        let mut c = core.lock();
+        core.lease_locked(session, worker, Allocation::None, None, &mut c, None)
+    }
+
+    fn cancels(rx: &mut mpsc::UnboundedReceiver<ServerFrame>, lease: &Lease) -> usize {
+        let mut count = 0;
+        while let Ok(frame) = rx.try_recv() {
+            if matches!(frame, ServerFrame::Cancel { ref id } if *id == lease.id) {
+                count += 1;
+            }
+        }
+        count
+    }
+
+    async fn stream_chunk(core: &Arc<RelayCore>, worker: &WorkerState, lease: &Lease) {
+        core.route(&worker.id, WorkerFrame::Chunk {
+            id: lease.id.clone(), data: STANDARD.encode(b"data: x\n\n") }).await;
+    }
+
+    /// A client that stops reading fills its channel, and forward() finds
+    /// no room. The worker must be told to stop: before, forward() only marked
+    /// the lease abandoned, which turned every later abandon() into a no-op
+    /// and left the slot held until the backend finished (or forever, if
+    /// it then hung).
+    #[tokio::test(start_paused = true)]
+    async fn a_client_that_stops_reading_cancels_the_job() {
+        let core = fixture("client-gone-slow");
+        let (worker, mut cmd) = worker_with_rx(&core, "w1");
+        let (session, _rx_never_read) = chat_session(false);
+        let lease = lease_on(&core, &worker, session);
+        core.route(&worker.id, WorkerFrame::Headers {
+            id: lease.id.clone(), status: 200, content_type: "text/event-stream".to_string() }).await;
+        // Headers plus CHANNEL_CAPACITY chunks: one more than the channel holds.
+        for _ in 0..CHANNEL_CAPACITY {
+            stream_chunk(&core, &worker, &lease).await;
+        }
+        assert!(!lease.abandoned.load(Ordering::Relaxed), "a short pause is allowed, as on main");
+        tokio::time::sleep(CLIENT_GRACE + Duration::from_secs(1)).await;
+        assert!(lease.abandoned.load(Ordering::Relaxed), "the stuck client gives the lease up");
+        assert_eq!(cancels(&mut cmd, &lease), 1, "the worker is told to stop");
+        assert_eq!(worker.failures.load(Ordering::Relaxed), 0,
+            "a slow client is not the worker's fault");
+        core.route(&worker.id, WorkerFrame::Cancelled { id: lease.id.clone() }).await;
+        assert!(!core.lock().jobs.contains_key(&lease.id), "the slot is free again");
+    }
+
+    /// Read everything a client's channel still delivers and return the
+    /// last item and how many came. A channel that goes quiet for 30
+    /// seconds while its sender is still alive is a stream that would hang.
+    async fn drain(rx: &mut mpsc::Receiver<Downstream>) -> (Downstream, usize) {
+        let mut items = 0;
+        loop {
+            let item = tokio::time::timeout(Duration::from_secs(30), rx.recv()).await
+                .expect("the stream ends instead of hanging").expect("the channel is open");
+            items += 1;
+            if !matches!(item, Downstream::Headers { .. } | Downstream::Chunk(_)) {
+                return (item, items);
+            }
+        }
+    }
+
+    /// A client that fell so far behind that its job was cancelled must
+    /// still see its answer end once it reads again. Before, nothing
+    /// terminal was ever sent: the cancelled lease forwards nothing more,
+    /// and the stream's guard keeps the sender alive, so the client read
+    /// the 64 buffered items and then waited forever.
+    #[tokio::test(start_paused = true)]
+    async fn a_client_that_fell_behind_sees_its_answer_fail() {
+        let core = fixture("client-gone-slow-ends");
+        let (worker, _cmd) = worker_with_rx(&core, "w1");
+        let (session, mut rx) = chat_session(false);
+        let lease = lease_on(&core, &worker, session);
+        core.route(&worker.id, WorkerFrame::Headers {
+            id: lease.id.clone(), status: 200, content_type: "text/event-stream".to_string() }).await;
+        for _ in 0..CHANNEL_CAPACITY {
+            stream_chunk(&core, &worker, &lease).await;
+        }
+        tokio::time::sleep(CLIENT_GRACE + Duration::from_secs(1)).await;
+        assert!(lease.abandoned.load(Ordering::Relaxed), "the stuck client gives the lease up");
+        core.route(&worker.id, WorkerFrame::Cancelled { id: lease.id.clone() }).await;
+        let (last, items) = drain(&mut rx).await;
+        assert!(matches!(last, Downstream::Failed(_)), "the answer ends as failed");
+        assert_eq!(items, CHANNEL_CAPACITY + 1, "what was buffered, then the failure");
+    }
+
+    /// A client that pauses reading for a moment still gets its whole
+    /// answer, in order. Main waited up to 2 seconds for room; the branch
+    /// once cut the answer off the moment the 64-item channel was full.
+    #[tokio::test(start_paused = true)]
+    async fn a_client_that_pauses_reading_still_gets_the_whole_answer() {
+        let core = fixture("client-pause");
+        let (worker, mut cmd) = worker_with_rx(&core, "w1");
+        let (session, mut rx) = chat_session(false);
+        let lease = lease_on(&core, &worker, session);
+        core.route(&worker.id, WorkerFrame::Headers {
+            id: lease.id.clone(), status: 200, content_type: "text/event-stream".to_string() }).await;
+        for n in 0..200 {
+            core.route(&worker.id, WorkerFrame::Chunk {
+                id: lease.id.clone(), data: STANDARD.encode(format!("data: {n}\n\n")) }).await;
+        }
+        core.route(&worker.id, WorkerFrame::End { id: lease.id.clone() }).await;
+        // The client reads nothing for a second, then catches up.
+        tokio::time::sleep(Duration::from_secs(1)).await;
+        assert!(!lease.abandoned.load(Ordering::Relaxed), "not given up");
+        assert!(matches!(rx.recv().await, Some(Downstream::Headers { status: 200, .. })));
+        for n in 0..200 {
+            match rx.recv().await {
+                Some(Downstream::Chunk(bytes)) =>
+                    assert_eq!(bytes, format!("data: {n}\n\n").into_bytes(), "in order"),
+                _ => panic!("chunk {n} missing"),
+            }
+        }
+        assert!(matches!(rx.recv().await, Some(Downstream::End)), "a clean End");
+        assert_eq!(cancels(&mut cmd, &lease), 0, "the worker was not told to stop");
+    }
+
+    /// A terminal item that finds the channel full waits for the client
+    /// however long it takes to read. Before, it gave up after 2 seconds,
+    /// and a client that caught up later never got its End.
+    #[tokio::test(start_paused = true)]
+    async fn a_full_channel_gets_the_end_after_a_long_pause() {
+        let core = fixture("client-gone-end-late");
+        let (worker, _cmd) = worker_with_rx(&core, "w1");
+        let (session, mut rx) = chat_session(false);
+        let lease = lease_on(&core, &worker, session);
+        core.route(&worker.id, WorkerFrame::Headers {
+            id: lease.id.clone(), status: 200, content_type: "text/event-stream".to_string() }).await;
+        for _ in 1..CHANNEL_CAPACITY {
+            stream_chunk(&core, &worker, &lease).await;
+        }
+        core.route(&worker.id, WorkerFrame::End { id: lease.id.clone() }).await;
+        tokio::time::sleep(Duration::from_secs(10)).await;
+        let (last, items) = drain(&mut rx).await;
+        assert!(matches!(last, Downstream::End), "the client gets a clean End");
+        assert_eq!(items, CHANNEL_CAPACITY + 1, "nothing was dropped");
+    }
+
+    /// A client that stops reading must not stall its worker's frame loop.
+    /// Before, forward() waited up to 2s per chunk for room in the client's
+    /// channel, and every other frame from that worker waited behind it.
+    #[tokio::test]
+    async fn a_full_client_channel_does_not_stall_the_worker_loop() {
+        let core = fixture("client-gone-no-stall");
+        let (worker, mut cmd) = worker_with_rx(&core, "w1");
+        let (session, _rx_never_read) = chat_session(true);
+        let lease = lease_on(&core, &worker, session);
+        core.route(&worker.id, WorkerFrame::Headers {
+            id: lease.id.clone(), status: 200, content_type: "text/event-stream".to_string() }).await;
+        // Headers plus CHANNEL_CAPACITY - 1 chunks fill the channel.
+        for _ in 1..CHANNEL_CAPACITY {
+            stream_chunk(&core, &worker, &lease).await;
+        }
+        assert!(!lease.abandoned.load(Ordering::Relaxed), "a full channel is not a stall yet");
+        let started = Instant::now();
+        stream_chunk(&core, &worker, &lease).await;
+        let elapsed = started.elapsed();
+        assert!(elapsed < Duration::from_millis(500), "the chunk blocked the loop for {elapsed:?}");
+        tokio::time::sleep(CLIENT_GRACE + Duration::from_millis(500)).await;
+        assert!(lease.abandoned.load(Ordering::Relaxed), "the stuck client gives the lease up");
+        assert_eq!(cancels(&mut cmd, &lease), 1, "the worker is told to stop");
+    }
+
+    /// A slow client whose channel is full when the job ends still gets
+    /// the End once it catches up: the terminal item waits for room off
+    /// the worker's frame loop.
+    #[tokio::test]
+    async fn a_full_channel_still_gets_the_end_off_the_loop() {
+        let core = fixture("client-gone-end-full");
+        let (worker, _cmd) = worker_with_rx(&core, "w1");
+        let (session, mut rx) = chat_session(false);
+        let lease = lease_on(&core, &worker, session);
+        core.route(&worker.id, WorkerFrame::Headers {
+            id: lease.id.clone(), status: 200, content_type: "text/event-stream".to_string() }).await;
+        for _ in 1..CHANNEL_CAPACITY {
+            stream_chunk(&core, &worker, &lease).await;
+        }
+        let started = Instant::now();
+        core.route(&worker.id, WorkerFrame::End { id: lease.id.clone() }).await;
+        assert!(started.elapsed() < Duration::from_millis(500), "End blocked the loop");
+        let mut items = 0;
+        let last = loop {
+            let item = tokio::time::timeout(Duration::from_secs(1), rx.recv()).await
+                .expect("the channel keeps delivering").expect("the channel is open");
+            items += 1;
+            if !matches!(item, Downstream::Headers { .. } | Downstream::Chunk(_)) {
+                break item;
+            }
+        };
+        assert!(matches!(last, Downstream::End), "the client gets a clean End");
+        assert_eq!(items, CHANNEL_CAPACITY + 1, "nothing was dropped");
+    }
+
+    /// The opt-in relay_stats event is sent the same way: it never waits
+    /// on a client that is not reading.
+    #[tokio::test]
+    async fn a_relay_stats_event_does_not_stall_the_worker_loop() {
+        let core = fixture("client-gone-stats-no-stall");
+        let (worker, _cmd) = worker_with_rx(&core, "w1");
+        let (session, _rx_never_read) = chat_session(true);
+        let lease = lease_on(&core, &worker, session);
+        lease.streaming.store(true, Ordering::Relaxed);
+        for _ in 0..CHANNEL_CAPACITY {
+            lease.session.tx.try_send(Downstream::Chunk(b"data: x\n\n".to_vec())).unwrap();
+        }
+        let started = Instant::now();
+        core.route(&worker.id, WorkerFrame::Stats {
+            id: lease.id.clone(), tokens: 10, seconds: 1.0,
+            prompt_tokens: None, cached_tokens: None, ttft_secs: None }).await;
+        let elapsed = started.elapsed();
+        assert!(elapsed < Duration::from_millis(500), "Stats blocked the loop for {elapsed:?}");
+    }
+
+    /// A client that is gone (its receiver dropped) is noticed at the next
+    /// content frame, even if nothing else cancelled the job.
+    #[tokio::test]
+    async fn a_closed_client_channel_cancels_the_job() {
+        let core = fixture("client-gone-closed");
+        let (worker, mut cmd) = worker_with_rx(&core, "w1");
+        let (session, rx) = chat_session(false);
+        let lease = lease_on(&core, &worker, session);
+        drop(rx);
+        core.route(&worker.id, WorkerFrame::Headers {
+            id: lease.id.clone(), status: 200, content_type: "text/event-stream".to_string() }).await;
+        stream_chunk(&core, &worker, &lease).await;
+        assert_eq!(cancels(&mut cmd, &lease), 1, "the worker is told to stop");
+        stream_chunk(&core, &worker, &lease).await;
+        assert_eq!(cancels(&mut cmd, &lease), 0, "and only once");
+    }
+
+    /// A client that leaves while a failover is finding a replacement must
+    /// not get one: before, the replacement was reserved and sent the job
+    /// anyway, and generated for nobody until the reaper (315s).
+    #[tokio::test]
+    async fn a_failover_for_a_departed_client_sends_no_job() {
+        let core = fixture("client-gone-failover");
+        let (w1, mut cmd1) = worker_with_rx(&core, "w1");
+        let (_w2, mut cmd2) = worker_with_rx(&core, "w2");
+        let (session, rx) = chat_session(false);
+        let lease = lease_on(&core, &w1, session);
+        // The client leaves before the failover hands over.
+        drop(rx);
+        // w1 acknowledges the failover's Cancel, as a live worker does.
+        let acker = {
+            let core = core.clone();
+            let w1_id = w1.id.clone();
+            tokio::spawn(async move {
+                while let Some(frame) = cmd1.recv().await {
+                    if let ServerFrame::Cancel { id } = frame {
+                        core.route(&w1_id, WorkerFrame::Cancelled { id }).await;
+                    }
+                }
+            })
+        };
+        core.failover(&lease, "timeout", "The worker did not respond in time.").await;
+        acker.abort();
+        let jobs: Vec<String> = std::iter::from_fn(|| cmd2.try_recv().ok())
+            .filter_map(|frame| match frame {
+                ServerFrame::Job { id, .. } => Some(id),
+                _ => None,
+            })
+            .collect();
+        assert!(jobs.is_empty(), "the replacement is not sent the job: {jobs:?}");
+        assert!(core.lock().jobs.is_empty(), "no slot is held for the departed client");
+    }
+
+    /// P6: a client that leaves during prefill (nothing sent back yet) has
+    /// its job cancelled. If the worker is slow to acknowledge and the
+    /// reaper runs first, the reaper must neither strike the worker nor
+    /// reissue the request on another one: the abandon was the client's
+    /// doing, and a reissue would burn a second GPU for nobody.
+    #[tokio::test]
+    async fn the_reaper_does_not_reissue_or_strike_after_the_client_left() {
+        let core = fixture("client-gone-reap");
+        let (w1, mut cmd1) = worker_with_rx(&core, "w1");
+        let (_w2, mut cmd2) = worker_with_rx(&core, "w2");
+        let (session, rx) = chat_session(false);
+        let lease = lease_on(&core, &w1, session.clone());
+        let attempts = session.attempts.load(Ordering::Relaxed);
+        drop(rx);
+        core.client_gone(&session);
+        assert_eq!(cancels(&mut cmd1, &lease), 1, "the worker is told to stop");
+        // w1 has not acknowledged yet; the reaper sees a silent lease.
+        core.reap(Duration::ZERO, LEASE_MAX).await;
+        let jobs: Vec<String> = std::iter::from_fn(|| cmd2.try_recv().ok())
+            .filter_map(|frame| match frame {
+                ServerFrame::Job { id, .. } => Some(id),
+                _ => None,
+            })
+            .collect();
+        assert!(jobs.is_empty(), "no reissue for a departed client: {jobs:?}");
+        assert_eq!(w1.failures.load(Ordering::Relaxed), 0, "a client leaving is no strike");
+        assert_eq!(session.attempts.load(Ordering::Relaxed), attempts, "no failover attempt is made");
+        assert_eq!(cancels(&mut cmd1, &lease), 0, "the Cancel is not sent twice");
+    }
+
+    /// A reissued attempt gets the same dispatch bookkeeping as a first
+    /// attempt: its warm score (the dashboard's "routed warm" cache stat)
+    /// and the replacement worker's least-recently-dispatched stamp. Before,
+    /// the reissue sent a bare Job frame, so a warm replacement counted as
+    /// cold and kept ranking as if it had not just been used.
+    #[tokio::test]
+    async fn a_failover_replacement_is_dispatched_like_a_first_attempt() {
+        let core = fixture("failover-dispatch");
+        let (w1, mut cmd1) = worker_with_rx(&core, "w1");
+        let (w2, mut cmd2) = worker_with_rx(&core, "w2");
+        let messages = vec![serde_json::json!({"role": "user", "content": "hello"})];
+        *w2.record.lock().unwrap() = Some(WorkerRecord::new(
+            (Some("alice".to_string()), "m".to_string()), messages.clone(), None, 0.0));
+        let (session, mut rx) = Session::with_pin(
+            None, Some("alice".to_string()), None, 0, "fast".to_string(), None, false,
+            "m".to_string(), serde_json::json!({"messages": messages}), JobKind::Chat, false);
+        let lease = lease_on(&core, &w1, session);
+        let acker = {
+            let core = core.clone();
+            let w1_id = w1.id.clone();
+            tokio::spawn(async move {
+                while let Some(frame) = cmd1.recv().await {
+                    if let ServerFrame::Cancel { id } = frame {
+                        core.route(&w1_id, WorkerFrame::Cancelled { id }).await;
+                    }
+                }
+            })
+        };
+        core.failover(&lease, "timeout", "The worker did not respond in time.").await;
+        acker.abort();
+        let replacement = std::iter::from_fn(|| rx.try_recv().ok())
+            .find_map(|item| match item {
+                Downstream::Moved(next) => Some(next),
+                _ => None,
+            })
+            .expect("the caller is handed the replacement lease");
+        assert_eq!(replacement.worker, w2.id);
+        assert!(std::iter::from_fn(|| cmd2.try_recv().ok())
+            .any(|frame| matches!(frame, ServerFrame::Job { ref id, .. } if *id == replacement.id)),
+            "the replacement worker is sent the job");
+        assert_eq!(replacement.warm_score.load(Ordering::Relaxed), 1,
+            "the replacement's warm score is measured");
+        let dispatched = w2.record.lock().unwrap().as_ref().map(|r| r.dispatched);
+        assert!(dispatched.is_some_and(|at| at > 0.0),
+            "the replacement worker is stamped as just dispatched: {dispatched:?}");
+    }
+
+    /// Owner recall (kill) reissues a borrowed job on another worker. The
+    /// caller is handed the replacement lease, the replacement is
+    /// dispatched like a first attempt, and a client that then leaves
+    /// cancels the replacement, not only the recalled job.
+    #[tokio::test]
+    async fn a_client_leaving_after_owner_recall_cancels_the_replacement() {
+        let core = fixture("client-gone-recall");
+        let (bob_tx, mut bob_cmd) = mpsc::unbounded_channel();
+        let bob = core.attach(WorkerState::new(
+            "bob-w".to_string(), "bob".to_string(), 1,
+            vec!["m".to_string()], HashMap::new(), HashMap::new(), bob_tx)).unwrap();
+        let (other, mut other_cmd) = worker_with_rx(&core, "other-w");
+        let messages = vec![serde_json::json!({"role": "user", "content": "hello"})];
+        *other.record.lock().unwrap() = Some(WorkerRecord::new(
+            (Some("alice".to_string()), "m".to_string()), messages.clone(), None, 0.0));
+        let (session, mut rx) = Session::with_pin(
+            None, Some("alice".to_string()), None, 0, "fast".to_string(), None, false,
+            "m".to_string(), serde_json::json!({"messages": messages}), JobKind::Chat, false);
+        // alice's borrowed job holds bob's only slot.
+        let borrowed = lease_on(&core, &bob, session.clone());
+        let acker = {
+            let core = core.clone();
+            let bob_id = bob.id.clone();
+            tokio::spawn(async move {
+                while let Some(frame) = bob_cmd.recv().await {
+                    if let ServerFrame::Cancel { id } = frame {
+                        core.route(&bob_id, WorkerFrame::Cancelled { id }).await;
+                    }
+                }
+            })
+        };
+        core.kill(&borrowed).await.expect("the recalled job is reissued")
+            .await.expect("reissue task");
+        acker.abort();
+        let replacement = std::iter::from_fn(|| rx.try_recv().ok())
+            .find_map(|item| match item {
+                Downstream::Moved(next) => Some(next),
+                _ => None,
+            })
+            .expect("the caller is handed the replacement lease");
+        assert_eq!(replacement.worker, other.id, "the job moves off the recalled machine");
+        assert!(std::iter::from_fn(|| other_cmd.try_recv().ok())
+            .any(|frame| matches!(frame, ServerFrame::Job { ref id, .. } if *id == replacement.id)),
+            "the replacement worker is sent the job");
+        assert_eq!(replacement.warm_score.load(Ordering::Relaxed), 1,
+            "the replacement's warm score is measured");
+
+        // The client leaves (the api layer's guard calls client_gone).
+        core.client_gone(&session);
+        assert_eq!(cancels(&mut other_cmd, &replacement), 1,
+            "the replacement worker is told to stop");
+        assert_eq!(other.failures.load(Ordering::Relaxed), 0,
+            "a client leaving is not the worker's fault");
+    }
+
+    /// Two owner recalls of the same borrowed job, at once, cancel and
+    /// reissue it once. Before, the victim was only flagged after the core
+    /// lock was released, so two preemptors could both pick it: two
+    /// Cancels, and the one request reissued onto two workers.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn two_recalls_of_one_job_cancel_and_reissue_it_once() {
+        let core = fixture("double-recall");
+        let (bob_tx, mut bob_cmd) = mpsc::unbounded_channel();
+        let bob = core.attach(WorkerState::new(
+            "bob-w".to_string(), "bob".to_string(), 1,
+            vec!["m".to_string()], HashMap::new(), HashMap::new(), bob_tx)).unwrap();
+        // Room for two reissues, so a double reissue would show.
+        let (other_tx, _other_cmd) = mpsc::unbounded_channel();
+        let other = core.attach(WorkerState::new(
+            "other-w".to_string(), "alice".to_string(), 2,
+            vec!["m".to_string()], HashMap::new(), HashMap::new(), other_tx)).unwrap();
+        let (session, mut rx) = chat_session(false);
+        let borrowed = lease_on(&core, &bob, session.clone());
+        let cancels_seen = Arc::new(AtomicUsize::new(0));
+        let acker = {
+            let core = core.clone();
+            let bob_id = bob.id.clone();
+            let cancels_seen = cancels_seen.clone();
+            tokio::spawn(async move {
+                while let Some(frame) = bob_cmd.recv().await {
+                    if let ServerFrame::Cancel { id } = frame {
+                        cancels_seen.fetch_add(1, Ordering::Relaxed);
+                        core.route(&bob_id, WorkerFrame::Cancelled { id }).await;
+                    }
+                }
+            })
+        };
+        let recall = |core: Arc<RelayCore>, lease: Arc<Lease>| tokio::spawn(async move {
+            if let Some(reissue) = core.kill(&lease).await {
+                reissue.await.expect("reissue task");
+            }
+        });
+        let (first, second) = tokio::join!(
+            recall(core.clone(), borrowed.clone()),
+            recall(core.clone(), borrowed.clone()));
+        first.expect("first recall");
+        second.expect("second recall");
+        acker.abort();
+        assert_eq!(cancels_seen.load(Ordering::Relaxed), 1, "the victim is cancelled once");
+        let moved = std::iter::from_fn(|| rx.try_recv().ok())
+            .filter(|item| matches!(item, Downstream::Moved(_)))
+            .count();
+        assert_eq!(moved, 1, "the caller is moved once");
+        assert_eq!(core.lock().counters.reissued, 1, "the request is reissued once");
+        assert_eq!(other.busy(), 1, "the request runs on one worker, not two");
+    }
+}
+
+#[cfg(test)]
+mod reaper_tests {
+    use super::*;
+    use super::stats_features_tests::{chat_session, fixture};
+
+    const IDLE: Duration = Duration::from_millis(200);
+
+    fn worker_with_rx(core: &Arc<RelayCore>)
+        -> (Arc<WorkerState>, mpsc::UnboundedReceiver<ServerFrame>) {
+        let (tx, rx) = mpsc::unbounded_channel();
+        let worker = core.attach(WorkerState::new(
+            "w1".to_string(), "alice".to_string(), 1,
+            vec!["m".to_string()], HashMap::new(), HashMap::new(), tx)).unwrap();
+        (worker, rx)
+    }
+
+    /// A lease on `worker` that has sent its headers and one content chunk,
+    /// so the client has seen bytes and the lease can no longer fail over.
+    async fn streaming_lease(core: &Arc<RelayCore>, worker: &Arc<WorkerState>)
+        -> (Arc<Lease>, mpsc::Receiver<Downstream>) {
+        let (session, rx) = chat_session(false);
+        let lease = {
+            let mut c = core.lock();
+            core.lease_locked(session, worker, Allocation::None, None, &mut c, None)
+        };
+        core.route(&worker.id, WorkerFrame::Headers {
+            id: lease.id.clone(), status: 200, content_type: "text/event-stream".to_string() }).await;
+        chunk(core, worker, &lease).await;
+        (lease, rx)
+    }
+
+    async fn chunk(core: &Arc<RelayCore>, worker: &WorkerState, lease: &Lease) {
+        core.route(&worker.id, WorkerFrame::Chunk {
+            id: lease.id.clone(), data: STANDARD.encode(b"data: x\n\n") }).await;
+    }
+
+    fn failed(rx: &mut mpsc::Receiver<Downstream>) -> Option<RelayError> {
+        std::iter::from_fn(|| rx.try_recv().ok()).find_map(|item| match item {
+            Downstream::Failed(err) => Some(err),
+            _ => None,
+        })
+    }
+
+    /// A long answer that keeps streaming outlives the idle limit: the
+    /// reaper measures silence, not total age. Before, a healthy job was
+    /// cut off once it had run for LEASE_REAP, however busy it was.
+    #[tokio::test]
+    async fn a_lease_that_keeps_streaming_is_not_reaped() {
+        let core = fixture("reap-streaming");
+        let (worker, _cmd) = worker_with_rx(&core);
+        let (lease, mut rx) = streaming_lease(&core, &worker).await;
+        for _ in 0..12 {
+            tokio::time::sleep(Duration::from_millis(50)).await;
+            chunk(&core, &worker, &lease).await;
+            core.reap(IDLE, LEASE_MAX).await;
+        }
+        assert!(lease.started.elapsed() > IDLE * 2, "the job ran well past the idle limit");
+        assert!(core.lock().jobs.contains_key(&lease.id), "the streaming job is kept");
+        assert!(!lease.abandoned.load(Ordering::Relaxed));
+        assert!(failed(&mut rx).is_none(), "the client gets no error");
+    }
+
+    /// A worker that goes silent mid-answer is reaped once it has been
+    /// quiet for the idle limit: the client gets a 504, the worker a Cancel.
+    #[tokio::test]
+    async fn a_silent_lease_is_reaped() {
+        let core = fixture("reap-silent");
+        let (worker, mut cmd) = worker_with_rx(&core);
+        let (lease, mut rx) = streaming_lease(&core, &worker).await;
+        core.reap(IDLE, LEASE_MAX).await;
+        assert!(!lease.abandoned.load(Ordering::Relaxed), "not silent long enough yet");
+        tokio::time::sleep(IDLE + Duration::from_millis(100)).await;
+        core.reap(IDLE, LEASE_MAX).await;
+        assert!(lease.abandoned.load(Ordering::Relaxed), "the silent job is given up");
+        assert_eq!(failed(&mut rx).map(|err| err.status), Some(504));
+        let cancelled = std::iter::from_fn(|| cmd.try_recv().ok())
+            .any(|frame| matches!(frame, ServerFrame::Cancel { ref id } if *id == lease.id));
+        assert!(cancelled, "the worker is told to stop");
+        core.route(&worker.id, WorkerFrame::Cancelled { id: lease.id.clone() }).await;
+        assert!(!core.lock().jobs.contains_key(&lease.id), "the slot is free again");
+    }
+
+    /// A job that never stops streaming is still reaped at the age cap.
+    #[tokio::test]
+    async fn a_lease_past_the_age_cap_is_reaped_even_while_streaming() {
+        let core = fixture("reap-age");
+        let (worker, _cmd) = worker_with_rx(&core);
+        let (lease, mut rx) = streaming_lease(&core, &worker).await;
+        tokio::time::sleep(Duration::from_millis(60)).await;
+        chunk(&core, &worker, &lease).await;
+        core.reap(LEASE_REAP, Duration::from_millis(50)).await;
+        assert!(lease.abandoned.load(Ordering::Relaxed), "the endless job is given up");
+        assert_eq!(failed(&mut rx).map(|err| err.status), Some(504));
+    }
+}
+
+#[cfg(test)]
+mod probe_tests {
+    use super::*;
+    use super::stats_features_tests::fixture;
+
+    /// A worker serving model "m" whose command channel the test can read.
+    fn worker_with_rx(core: &Arc<RelayCore>) -> (Arc<WorkerState>, mpsc::UnboundedReceiver<ServerFrame>) {
+        let (tx, rx) = mpsc::unbounded_channel();
+        let worker = core.attach(WorkerState::new(
+            "w1".to_string(), "alice".to_string(), 1,
+            vec!["m".to_string()], HashMap::new(), HashMap::new(), tx)).unwrap();
+        (worker, rx)
+    }
+
+    /// The id of the next probe job the hub sends the worker.
+    async fn next_probe(cmd: &mut mpsc::UnboundedReceiver<ServerFrame>) -> Option<String> {
+        loop {
+            match tokio::time::timeout(Duration::from_secs(1), cmd.recv()).await {
+                Ok(Some(ServerFrame::Job { id, .. })) => return Some(id),
+                Ok(Some(_)) => {}
+                _ => return None,
+            }
+        }
+    }
+
+    /// The id of the next probe job, waiting as long as it takes.
+    async fn next_probe_after(cmd: &mut mpsc::UnboundedReceiver<ServerFrame>) -> Option<String> {
+        while let Some(frame) = cmd.recv().await {
+            if let ServerFrame::Job { id, .. } = frame {
+                return Some(id);
+            }
+        }
+        None
+    }
+
+    /// The worker answers a probe with `status` and `body`, then End.
+    async fn answer(core: &Arc<RelayCore>, worker: &WorkerState, id: &str, status: u16, body: &str) {
+        core.route(&worker.id, WorkerFrame::Headers {
+            id: id.to_string(), status, content_type: "application/json".to_string() }).await;
+        if !body.is_empty() {
+            core.route(&worker.id, WorkerFrame::Chunk {
+                id: id.to_string(), data: STANDARD.encode(body) }).await;
+        }
+        core.route(&worker.id, WorkerFrame::End { id: id.to_string() }).await;
+    }
+
+    fn vision(worker: &WorkerState) -> Option<bool> {
+        worker.vision.lock().unwrap().get("m").copied()
+    }
+
+    /// The live OOM worker answered every request with a 400 naming a CUDA
+    /// out-of-memory. Its probe must not record "no vision": that answer
+    /// says nothing about the model, and recording it locked image requests
+    /// out of the machine after it recovered.
+    #[tokio::test]
+    async fn a_probe_the_backend_could_not_answer_records_nothing() {
+        let oom = r#"{"error":{"type":"invalid_request_error","message":"cudaMemGetInfo: out of memory"}}"#;
+        for (status, body) in [(503, "loading model"), (500, ""), (429, ""), (400, oom)] {
+            let core = fixture(&format!("probe-unknown-{status}"));
+            let (worker, mut cmd) = worker_with_rx(&core);
+            core.discover_vision(&worker, false);
+            let id = next_probe(&mut cmd).await.expect("a probe is sent");
+            answer(&core, &worker, &id, status, body).await;
+            assert_eq!(vision(&worker), None, "a {status} probe answer leaves the model unknown");
+            assert!(!core.lock().jobs.contains_key(&id), "the probe's slot is free again");
+
+            core.discover_vision(&worker, false);
+            assert!(next_probe(&mut cmd).await.is_some(), "an unknown model is probed again");
+        }
+    }
+
+    /// A probe is the hub's own request, so its answer never judges the
+    /// worker: a text-only model's clean 400 and an OOM 400 both leave the
+    /// strike count alone (a 2xx does not clear it either).
+    #[tokio::test]
+    async fn a_probe_answer_never_strikes_or_clears_strikes() {
+        let oom = r#"{"error":{"type":"invalid_request_error","message":"cudaMemGetInfo: out of memory"}}"#;
+        let text_only = r#"{"error":{"type":"invalid_request_error","message":"model does not support image inputs"}}"#;
+        for (status, body) in [(400, text_only), (400, oom), (500, ""), (200, "{}")] {
+            let core = fixture(&format!("probe-strike-{status}-{}", body.len()));
+            let (worker, mut cmd) = worker_with_rx(&core);
+            core.note_failure(&worker, "test");
+            core.discover_vision(&worker, false);
+            let id = next_probe(&mut cmd).await.expect("a probe is sent");
+            answer(&core, &worker, &id, status, body).await;
+            assert_eq!(worker.failures.load(Ordering::Relaxed), 1, "{status} {body}");
+            assert_eq!(worker.hang_failures.load(Ordering::Relaxed), 0, "{status} {body}");
+        }
+    }
+
+    /// A 503 while the model loads, then the backend's real answer.
+    #[tokio::test]
+    async fn a_retried_probe_records_the_real_answer() {
+        let core = fixture("probe-retry");
+        let (worker, mut cmd) = worker_with_rx(&core);
+        core.discover_vision(&worker, false);
+        let id = next_probe(&mut cmd).await.unwrap();
+        answer(&core, &worker, &id, 503, "").await;
+        assert_eq!(vision(&worker), None);
+
+        core.discover_vision(&worker, false);
+        let id = next_probe(&mut cmd).await.unwrap();
+        answer(&core, &worker, &id, 400,
+            r#"{"error":{"message":"this model does not support image inputs"}}"#).await;
+        assert_eq!(vision(&worker), Some(false), "a clean 400 means no vision");
+
+        core.discover_vision(&worker, false);
+        assert!(next_probe(&mut cmd).await.is_none(), "a known model is not probed again");
+    }
+
+    /// Only the statuses a backend uses to refuse a request it cannot
+    /// handle mean "no images". A 401 or 403 (a backend whose key is set
+    /// wrong) refuses every request, text too, so it says nothing about
+    /// vision and must not mark the model text-only.
+    #[tokio::test]
+    async fn only_a_clean_rejection_records_no_vision() {
+        for (status, expected) in [(400, Some(false)), (404, Some(false)), (415, Some(false)),
+                                   (422, Some(false)), (401, None), (403, None), (409, None)] {
+            let core = fixture(&format!("probe-reject-{status}"));
+            let (worker, mut cmd) = worker_with_rx(&core);
+            core.discover_vision(&worker, false);
+            let id = next_probe(&mut cmd).await.expect("a probe is sent");
+            answer(&core, &worker, &id, status, r#"{"error":{"message":"no"}}"#).await;
+            assert_eq!(vision(&worker), expected, "a {status} probe answer");
+            assert!(!core.lock().jobs.contains_key(&id), "the probe's slot is free again");
+        }
+    }
+
+    /// The finding as it happened: the probe sent at registration gets a
+    /// 503 while the backend loads, and the background retry, with no
+    /// click and no reconnect, later records the real answer.
+    #[tokio::test(start_paused = true)]
+    async fn the_vision_retry_recovers_a_probe_that_got_503() {
+        let core = fixture("probe-retry-timer");
+        let (worker, mut cmd) = worker_with_rx(&core);
+        tokio::spawn(core.clone().vision_task());
+        core.discover_vision(&worker, false);
+        let id = next_probe(&mut cmd).await.expect("registration probes");
+        answer(&core, &worker, &id, 503, "loading model").await;
+        assert_eq!(vision(&worker), None, "a 503 leaves the model unknown");
+
+        let retry = tokio::time::timeout(VISION_RETRY + Duration::from_secs(1), next_probe_after(&mut cmd));
+        let id = retry.await.expect("the retry probes within VISION_RETRY").expect("a probe");
+        answer(&core, &worker, &id, 200, r#"{"choices":[]}"#).await;
+        assert_eq!(vision(&worker), Some(true), "the retried probe records vision");
+    }
+
+    /// A model that never answers its probe (it never fits in memory) is
+    /// retried less and less often: 60s, then 120s, 240s, ... Before, it
+    /// was probed every minute forever, and on a backend that loads models
+    /// on demand each probe evicted the model serving real traffic.
+    #[tokio::test(start_paused = true)]
+    async fn the_vision_retry_backs_off_for_a_model_that_never_answers() {
+        let core = fixture("probe-backoff");
+        let (worker, mut cmd) = worker_with_rx(&core);
+        tokio::spawn(core.clone().vision_task());
+        core.discover_vision(&worker, false);
+        let started = tokio::time::Instant::now();
+        let mut sent = Vec::new();
+        while started.elapsed() < Duration::from_secs(15 * 60) {
+            let left = Duration::from_secs(15 * 60).saturating_sub(started.elapsed());
+            let Ok(Some(id)) = tokio::time::timeout(left, next_probe_after(&mut cmd)).await
+                else { break };
+            sent.push(started.elapsed().as_secs());
+            answer(&core, &worker, &id, 503, "loading model").await;
+        }
+        // Registration at 0, then retries near 60, 180, 420 and 900 seconds.
+        assert!(sent.len() <= 5, "probes at {sent:?}");
+        assert!(sent.len() >= 4, "it is still retried: {sent:?}");
+        assert_eq!(vision(&worker), None);
+    }
+
+    /// The background retry leaves a worker with jobs running alone.
+    #[tokio::test(start_paused = true)]
+    async fn the_vision_retry_skips_a_busy_worker() {
+        let core = fixture("probe-busy");
+        let (worker, mut cmd) = worker_with_rx(&core);
+        worker.job_count.fetch_add(1, Ordering::Relaxed);
+        tokio::spawn(core.clone().vision_task());
+        let probe = tokio::time::timeout(VISION_RETRY * 3, next_probe_after(&mut cmd)).await;
+        assert!(probe.is_err(), "no probe while the worker is busy");
+        worker.job_count.fetch_sub(1, Ordering::Relaxed);
+        let probe = tokio::time::timeout(VISION_RETRY * 2, next_probe_after(&mut cmd)).await;
+        assert!(matches!(probe, Ok(Some(_))), "probed once it is idle");
+    }
+
+    /// A probe that ends with no answer (an Error frame, or its lease
+    /// dropped by the reaper) leaves the model unknown and free to probe.
+    #[tokio::test]
+    async fn a_probe_with_no_answer_can_be_asked_again() {
+        let core = fixture("probe-no-answer");
+        let (worker, mut cmd) = worker_with_rx(&core);
+        core.discover_vision(&worker, false);
+        let id = next_probe(&mut cmd).await.unwrap();
+        core.route(&worker.id, WorkerFrame::Error { id: id.clone(), reason: None, reply: None }).await;
+        assert_eq!(vision(&worker), None);
+
+        core.discover_vision(&worker, false);
+        let id = next_probe(&mut cmd).await.expect("probed again after an Error frame");
+        let lease = core.lock().jobs.get(&id).cloned().unwrap();
+        core.abandon(&lease);
+        core.route(&worker.id, WorkerFrame::Cancelled { id: id.clone() }).await;
+        assert!(!core.lock().jobs.contains_key(&id), "the probe's slot is free again");
+        core.discover_vision(&worker, false);
+        assert!(next_probe(&mut cmd).await.is_some(), "probed again after the lease was dropped");
+        assert_eq!(vision(&worker), None);
+    }
+
+    /// A backend that never answers the probe: at PROBE the drain loop
+    /// frees the slot, records nothing, and the model can be probed again.
+    #[tokio::test(start_paused = true)]
+    async fn a_probe_that_times_out_can_be_asked_again() {
+        let core = fixture("probe-timeout");
+        let (worker, mut cmd) = worker_with_rx(&core);
+        core.discover_vision(&worker, false);
+        let id = next_probe(&mut cmd).await.unwrap();
+        tokio::time::sleep(PROBE + Duration::from_secs(1)).await;
+        assert!(!core.lock().jobs.contains_key(&id), "the timed-out probe's slot is free");
+        assert_eq!(vision(&worker), None);
+        core.discover_vision(&worker, false);
+        assert!(next_probe(&mut cmd).await.is_some(), "probed again after the timeout");
+    }
+
+    /// W8: every advertised model got its own probe at once, so a worker
+    /// with 20 pulled models drew 20 image chats on each reconnect, and
+    /// the backend swapped models in and out of VRAM while real requests
+    /// waited. Probes now run a few at a time.
+    #[tokio::test]
+    async fn vision_probes_run_a_few_at_a_time() {
+        let core = fixture("probe-few");
+        let models: Vec<String> = (0..6).map(|n| format!("m{n}")).collect();
+        let (tx, mut cmd) = mpsc::unbounded_channel();
+        let worker = core.attach(WorkerState::new(
+            "w1".to_string(), "alice".to_string(), 1,
+            models.clone(), HashMap::new(), HashMap::new(), tx)).unwrap();
+        core.discover_vision(&worker, false);
+        let mut sent = Vec::new();
+        while let Some(id) = next_probe(&mut cmd).await {
+            sent.push(id);
+        }
+        assert_eq!(sent.len(), VISION_PROBES_AT_ONCE, "only a few probes are in flight");
+
+        let mut answered = 0;
+        while let Some(id) = sent.pop() {
+            answer(&core, &worker, &id, 200, r#"{"choices":[]}"#).await;
+            answered += 1;
+            if let Some(next) = next_probe(&mut cmd).await {
+                sent.push(next);
+            }
+        }
+        assert_eq!(answered, models.len(), "every model is probed in the end");
+        let known = worker.vision.lock().unwrap().len();
+        assert_eq!(known, models.len());
+    }
+
+    #[tokio::test]
+    async fn a_probe_answered_200_records_vision() {
+        let core = fixture("probe-200");
+        let (worker, mut cmd) = worker_with_rx(&core);
+        core.discover_vision(&worker, false);
+        let id = next_probe(&mut cmd).await.unwrap();
+        answer(&core, &worker, &id, 200, r#"{"choices":[]}"#).await;
+        assert_eq!(vision(&worker), Some(true));
+        assert!(!core.lock().jobs.contains_key(&id), "the probe's slot is free again");
+    }
+
+    /// The background retry probes models with no answer yet, and only them.
+    #[tokio::test]
+    async fn the_vision_retry_probes_unknown_models_only() {
+        let core = fixture("probe-ticker");
+        let (worker, mut cmd) = worker_with_rx(&core);
+        core.discover_all_vision(false);
+        let id = next_probe(&mut cmd).await.expect("an unknown model is probed");
+        answer(&core, &worker, &id, 200, "").await;
+        assert_eq!(vision(&worker), Some(true));
+        core.discover_all_vision(false);
+        assert!(next_probe(&mut cmd).await.is_none(), "a known model is left alone");
+    }
+}
+
+#[cfg(test)]
+mod share_tests {
+    use super::*;
+
+    #[test]
+    fn a_member_at_a_whole_share_is_not_under_it() {
+        // Scores 1:2 on 9 slots. In floats this share is 3.0000000000000004.
+        let score = 71838178614.55016_f64;
+        let share = score / (score + 2.0 * score) * 9.0;
+        assert!(!below_share(3, share), "at 3 of a share of 3: {share}");
+        assert!(below_share(2, share));
+        let share = 2.0 * score / (score + 2.0 * score) * 9.0;
+        assert!(!below_share(6, share), "at 6 of a share of 6: {share}");
+        assert!(below_share(5, share));
+    }
+}
+
+#[cfg(test)]
+mod queue_tests {
+    use super::*;
+    use super::stats_features_tests::{attach_worker, chat_session, fixture};
+
+    /// A core whose only worker is already busy, so every new chat
+    /// request has to queue.
+    async fn busy_core(tag: &str) -> (TestCore, Arc<Lease>) {
+        let core = fixture(tag);
+        attach_worker(&core, "alice", "w1");
+        let (session, _rx) = chat_session(false);
+        let busy = core.reserve(session, false, Duration::from_millis(100), None).await.unwrap();
+        (core, busy)
+    }
+
+    /// Queue `n` requests that would wait a long time, and return once
+    /// every one of them is counted as waiting.
+    async fn queue_requests(core: &Arc<RelayCore>, n: usize) -> Vec<tokio::task::JoinHandle<()>> {
+        let target = core.waiting.load(Ordering::Relaxed) + n;
+        let tasks: Vec<_> = (0..n).map(|_| {
+            let core = core.clone();
+            tokio::spawn(async move {
+                let (session, _rx) = chat_session(false);
+                let _ = core.reserve(session, false, Duration::from_secs(60), None).await;
+            })
+        }).collect();
+        for _ in 0..1000 {
+            if core.waiting.load(Ordering::Relaxed) == target { break; }
+            tokio::time::sleep(Duration::from_millis(1)).await;
+        }
+        assert_eq!(core.waiting.load(Ordering::Relaxed), target, "every request is queued");
+        tasks
+    }
+
+    /// Drop queued requests the way a client disconnect drops the handler
+    /// future, and wait for the drops to finish.
+    async fn abort_all(tasks: Vec<tokio::task::JoinHandle<()>>) {
+        for task in &tasks { task.abort(); }
+        for task in tasks {
+            assert!(task.await.unwrap_err().is_cancelled());
+        }
+    }
+
+    #[tokio::test]
+    async fn a_queued_request_dropped_by_its_client_leaves_the_queue() {
+        let (core, _busy) = busy_core("queue-drop").await;
+        abort_all(queue_requests(&core, 5).await).await;
+        assert_eq!(core.waiting.load(Ordering::Relaxed), 0);
+    }
+
+    #[tokio::test]
+    async fn many_dropped_requests_do_not_fill_the_queue() {
+        let (core, _busy) = busy_core("queue-full").await;
+        for _ in 0..3 {
+            abort_all(queue_requests(&core, MAX_WAITING / 2 + 1).await).await;
+        }
+        let (session, _rx) = chat_session(false);
+        let err = core.reserve(session, false, Duration::from_millis(20), None).await.unwrap_err();
+        assert_eq!(err.code, "workers_busy", "a fresh request waits, it is not refused as queue_full");
+        assert_eq!(core.waiting.load(Ordering::Relaxed), 0);
+    }
+
+    #[tokio::test]
+    async fn a_timed_out_request_leaves_the_queue_once() {
+        let (core, _busy) = busy_core("queue-timeout").await;
+        let (session, _rx) = chat_session(false);
+        let err = core.reserve(session, false, Duration::from_millis(20), None).await.unwrap_err();
+        assert_eq!(err.code, "workers_busy");
+        assert_eq!(core.waiting.load(Ordering::Relaxed), 0);
+    }
+
+    #[tokio::test]
+    async fn a_woken_request_leaves_the_queue_once() {
+        let (core, busy) = busy_core("queue-wake").await;
+        let core2 = core.clone();
+        let waiter = tokio::spawn(async move {
+            let (session, _rx) = chat_session(false);
+            core2.reserve(session, false, Duration::from_secs(5), None).await
+        });
+        for _ in 0..1000 {
+            if core.waiting.load(Ordering::Relaxed) == 1 { break; }
+            tokio::time::sleep(Duration::from_millis(1)).await;
+        }
+        assert_eq!(core.waiting.load(Ordering::Relaxed), 1);
+        {
+            let mut c = core.lock();
+            core.drop_lease(&busy, &mut c);
+        }
+        waiter.await.unwrap().expect("the freed slot goes to the waiter");
+        assert_eq!(core.waiting.load(Ordering::Relaxed), 0);
+    }
+}
+
+#[cfg(test)]
+mod pinned_tests {
+    use super::*;
+    use super::stats_features_tests::{attach_worker, fixture};
+
+    /// A chat request from alice pinned to `worker`, as the dashboard chat
+    /// popup sends it.
+    fn pinned_to(worker: &WorkerState) -> Arc<Session> {
+        let (session, _rx) = Session::with_pin(
+            Some(worker.id.clone()), Some("alice".to_string()), None, 0, "fast".to_string(),
+            None, false, "m".to_string(), serde_json::json!({"max_tokens": 100}),
+            JobKind::Chat, false);
+        session
+    }
+
+    /// Fill `worker`'s only slot with a job from `caller`.
+    fn occupy(core: &Arc<RelayCore>, worker: &Arc<WorkerState>, caller: &str) -> Arc<Lease> {
+        let (session, _rx) = Session::with_pin(
+            None, Some(caller.to_string()), None, 0, "fast".to_string(), None, false,
+            "m".to_string(), serde_json::json!({"max_tokens": 100}), JobKind::Chat, false);
+        let mut c = core.lock();
+        core.lease_locked(session, worker, Allocation::None, None, &mut c, None)
+    }
+
+    fn jobs_on(core: &Arc<RelayCore>, worker: &WorkerState) -> usize {
+        core.lock().jobs.values().filter(|job| job.worker == worker.id).count()
+    }
+
+    /// A pinned request whose worker is busy waits for that worker. Before,
+    /// it fell through to normal routing and took a free slot elsewhere, so
+    /// the dashboard chat popup ran on the wrong machine.
+    #[tokio::test]
+    async fn a_pinned_request_does_not_spill_to_a_free_network_worker() {
+        let core = fixture("pinned-spill-rest");
+        let a = attach_worker(&core, "bob", "a");
+        let b = attach_worker(&core, "carol", "b");
+        occupy(&core, &a, "dave");
+        let err = core.reserve(pinned_to(&a), true, Duration::from_millis(50), None)
+            .await.unwrap_err();
+        assert_eq!(err.code, "workers_busy");
+        assert_eq!(jobs_on(&core, &b), 0, "the free worker b was not used");
+    }
+
+    /// The same holds when the free worker is the caller's own machine.
+    #[tokio::test]
+    async fn a_pinned_request_does_not_spill_to_the_callers_own_worker() {
+        let core = fixture("pinned-spill-own");
+        let a = attach_worker(&core, "bob", "a");
+        let b = attach_worker(&core, "alice", "b");
+        occupy(&core, &a, "dave");
+        let err = core.reserve(pinned_to(&a), true, Duration::from_millis(50), None)
+            .await.unwrap_err();
+        assert_eq!(err.code, "workers_busy");
+        assert_eq!(jobs_on(&core, &b), 0, "alice's own free worker b was not used");
+    }
+
+    /// A pinned request never preempts a job on another worker, even one
+    /// the caller owns and could recall.
+    #[tokio::test]
+    async fn a_pinned_request_does_not_preempt_another_worker() {
+        let core = fixture("pinned-no-preempt");
+        let a = attach_worker(&core, "bob", "a");
+        let b = attach_worker(&core, "alice", "b");
+        occupy(&core, &a, "dave");
+        let borrowed = occupy(&core, &b, "carol");
+        let err = core.reserve(pinned_to(&a), true, Duration::from_millis(50), None)
+            .await.unwrap_err();
+        assert_eq!(err.code, "workers_busy");
+        assert!(!borrowed.preempted.load(Ordering::Relaxed), "carol's job on b was left alone");
+    }
+
+    /// Once the pinned worker frees its slot, the waiting request gets it.
+    #[tokio::test]
+    async fn a_pinned_request_gets_its_worker_when_the_slot_frees() {
+        let core = fixture("pinned-wait-then-lease");
+        let a = attach_worker(&core, "bob", "a");
+        attach_worker(&core, "carol", "b");
+        let busy = occupy(&core, &a, "dave");
+        let waiter = {
+            let core = core.clone();
+            let session = pinned_to(&a);
+            tokio::spawn(async move {
+                core.reserve(session, true, Duration::from_secs(5), None).await
+            })
+        };
+        for _ in 0..1000 {
+            if core.waiting.load(Ordering::Relaxed) == 1 { break; }
+            tokio::time::sleep(Duration::from_millis(1)).await;
+        }
+        assert_eq!(core.waiting.load(Ordering::Relaxed), 1, "the pinned request queues");
+        {
+            let mut c = core.lock();
+            core.drop_lease(&busy, &mut c);
+        }
+        let lease = waiter.await.unwrap().expect("the freed slot goes to the pinned request");
+        assert_eq!(lease.worker, a.id);
+    }
+}
+
+#[cfg(test)]
+mod benchmark_tests {
+    use super::*;
+    use super::stats_features_tests::fixture;
+
+    /// Attach a one-slot worker serving "m" and keep its command receiver,
+    /// so a test can see which Job frames the hub sends it.
+    fn worker_with_rx(core: &Arc<RelayCore>, name: &str)
+        -> (Arc<WorkerState>, mpsc::UnboundedReceiver<ServerFrame>) {
+        worker_serving(core, name, &["m"])
+    }
+
+    /// Attach a one-slot worker serving `models`, in that order.
+    fn worker_serving(core: &Arc<RelayCore>, name: &str, models: &[&str])
+        -> (Arc<WorkerState>, mpsc::UnboundedReceiver<ServerFrame>) {
+        let (tx, rx) = mpsc::unbounded_channel();
+        let worker = core.attach(WorkerState::new(
+            name.to_string(), "alice".to_string(), 1,
+            models.iter().map(|model| model.to_string()).collect(),
+            HashMap::new(), HashMap::new(), tx)).unwrap();
+        (worker, rx)
+    }
+
+    /// The id and model of the next Job frame the hub sends, if one comes.
+    async fn next_job(rx: &mut mpsc::UnboundedReceiver<ServerFrame>) -> Option<(String, String)> {
+        loop {
+            match tokio::time::timeout(Duration::from_secs(1), rx.recv()).await {
+                Ok(Some(ServerFrame::Job { id, body })) => {
+                    let model = body["model"].as_str().unwrap_or_default().to_string();
+                    return Some((id, model));
+                }
+                Ok(Some(_)) => {}
+                _ => return None,
+            }
+        }
+    }
+
+    /// The id of the one Job frame waiting on `rx`, if there is one.
+    fn job_id(rx: &mut mpsc::UnboundedReceiver<ServerFrame>) -> Option<String> {
+        let mut found = None;
+        while let Ok(frame) = rx.try_recv() {
+            if let ServerFrame::Job { id, .. } = frame {
+                assert!(found.is_none(), "at most one Job frame");
+                found = Some(id);
+            }
+        }
+        found
+    }
+
+    /// A benchmark measures the worker that just registered. Before, it
+    /// went to whichever worker ranked first, so with a-first and b-second
+    /// on the same model, registering b-second benchmarked a-first.
+    #[tokio::test]
+    async fn the_benchmark_goes_to_the_registering_worker() {
+        let core = fixture("bench-pin");
+        let (a, mut a_cmd) = worker_with_rx(&core, "a-first");
+        let (b, mut b_cmd) = worker_with_rx(&core, "b-second");
+        core.start_benchmark(&b).await;
+        assert_eq!(job_id(&mut a_cmd), None, "a-first was not benchmarked");
+        let id = job_id(&mut b_cmd).expect("b-second got the benchmark");
+        core.route(&b.id, WorkerFrame::Headers {
+            id: id.clone(), status: 200, content_type: "text/event-stream".to_string() }).await;
+        core.route(&b.id, WorkerFrame::Stats {
+            id: id.clone(), tokens: 40, seconds: 1.0,
+            prompt_tokens: None, cached_tokens: None, ttft_secs: None }).await;
+        core.route(&b.id, WorkerFrame::End { id }).await;
+        assert!(b.benchmark_tok_s() > 0.0, "b-second's benchmark is recorded");
+        assert_eq!(a.benchmark_tok_s(), 0.0, "a-first's benchmark is untouched");
+    }
+
+    /// A clean registration benchmark clears routing strikes, the clear
+    /// path main had (there it cleared every strike).
+    #[tokio::test]
+    async fn a_clean_benchmark_clears_routing_strikes() {
+        let core = fixture("bench-clears-strikes");
+        let (w, mut cmd) = worker_with_rx(&core, "w1");
+        w.add_rank_strike(epoch() as u64);
+        core.start_benchmark(&w).await;
+        let id = job_id(&mut cmd).expect("benchmarked");
+        core.route(&w.id, WorkerFrame::Headers {
+            id: id.clone(), status: 200, content_type: "text/event-stream".to_string() }).await;
+        core.route(&w.id, WorkerFrame::Stats {
+            id: id.clone(), tokens: 40, seconds: 1.0,
+            prompt_tokens: None, cached_tokens: None, ttft_secs: None }).await;
+        core.route(&w.id, WorkerFrame::End { id }).await;
+        assert_eq!(w.ranking_strikes(epoch() as u64), 0);
+    }
+
+    /// When the registering worker is busy the benchmark is skipped, not
+    /// sent to another worker that serves the same model.
+    #[tokio::test(start_paused = true)]
+    async fn a_busy_registering_worker_is_not_benchmarked_elsewhere() {
+        let core = fixture("bench-pin-busy");
+        let (_a, mut a_cmd) = worker_with_rx(&core, "a-first");
+        let (b, mut b_cmd) = worker_with_rx(&core, "b-second");
+        let (session, _rx) = super::stats_features_tests::chat_session(false);
+        {
+            let mut c = core.lock();
+            core.lease_locked(session, &b, Allocation::None, None, &mut c, None);
+        }
+        core.start_benchmark(&b).await;
+        assert_eq!(job_id(&mut a_cmd), None, "a-first was not benchmarked");
+        assert_eq!(job_id(&mut b_cmd), None, "busy b-second was not sent a job");
+        assert_eq!(core.lock().jobs.len(), 1, "no benchmark lease is left behind");
+    }
+
+    /// W8: the benchmark went to the first advertised model only. When
+    /// that model refuses a chat request (an embedding model an old worker
+    /// still advertises), the machine's speed was never measured. The next
+    /// model is tried instead.
+    #[tokio::test]
+    async fn a_model_that_refuses_the_benchmark_hands_it_to_the_next_one() {
+        use base64::{engine::general_purpose::STANDARD, Engine as _};
+        let core = fixture("bench-next-model");
+        let (worker, mut cmd) = worker_serving(&core, "w", &["all-minilm", "qwen3"]);
+        core.start_benchmark(&worker).await;
+        let (id, model) = next_job(&mut cmd).await.expect("the first model is benchmarked");
+        assert_eq!(model, "all-minilm");
+        core.route(&worker.id, WorkerFrame::Headers {
+            id: id.clone(), status: 400, content_type: "application/json".to_string() }).await;
+        core.route(&worker.id, WorkerFrame::Chunk { id: id.clone(),
+            data: STANDARD.encode(r#"{"error":"\"all-minilm\" does not support chat"}"#) }).await;
+        core.route(&worker.id, WorkerFrame::End { id }).await;
+
+        let (id, model) = next_job(&mut cmd).await.expect("the next model is benchmarked");
+        assert_eq!(model, "qwen3");
+        core.route(&worker.id, WorkerFrame::Headers {
+            id: id.clone(), status: 200, content_type: "text/event-stream".to_string() }).await;
+        core.route(&worker.id, WorkerFrame::Stats {
+            id: id.clone(), tokens: 40, seconds: 1.0,
+            prompt_tokens: None, cached_tokens: None, ttft_secs: None }).await;
+        core.route(&worker.id, WorkerFrame::End { id }).await;
+        assert!(worker.benchmark_tok_s() > 0.0, "the speed is measured on qwen3");
+        assert!(next_job(&mut cmd).await.is_none(), "one good benchmark is enough");
+    }
+
+    /// A benchmark the model refused with a 4xx measured nothing, so it is
+    /// no evidence the worker is healthy: its strikes stay. Before, any End
+    /// after Headers cleared them, so a struck worker that refused the
+    /// benchmark looked healthy again.
+    #[tokio::test]
+    async fn a_refused_benchmark_does_not_clear_strikes() {
+        let core = fixture("bench-400-strikes");
+        let (worker, mut cmd) = worker_serving(&core, "w", &["all-minilm"]);
+        core.note_failure(&worker, "test");
+        core.start_benchmark(&worker).await;
+        let (id, _) = next_job(&mut cmd).await.expect("benchmarked");
+        core.route(&worker.id, WorkerFrame::Headers {
+            id: id.clone(), status: 400, content_type: "application/json".to_string() }).await;
+        core.route(&worker.id, WorkerFrame::Chunk { id: id.clone(),
+            data: STANDARD.encode(r#"{"error":"\"all-minilm\" does not support chat"}"#) }).await;
+        core.route(&worker.id, WorkerFrame::End { id }).await;
+        assert!(next_job(&mut cmd).await.is_none(), "no other model to try");
+        assert_eq!(worker.failures.load(Ordering::Relaxed), 1, "a refusal is not a success");
+        assert_eq!(worker.benchmark_tok_s(), 0.0, "nothing was measured");
+    }
+
+    /// A worker fault (out of memory) is not the model's fault: the
+    /// benchmark stops rather than strike the machine once per model.
+    #[tokio::test]
+    async fn a_worker_fault_ends_the_benchmark() {
+        let core = fixture("bench-fault");
+        let (worker, mut cmd) = worker_serving(&core, "w", &["a", "b", "c"]);
+        core.start_benchmark(&worker).await;
+        let (id, _) = next_job(&mut cmd).await.expect("benchmarked");
+        core.route(&worker.id, WorkerFrame::Error {
+            id, reason: Some("backend_oom".to_string()), reply: None }).await;
+        assert!(next_job(&mut cmd).await.is_none(), "no other model is tried");
+        assert!(core.lock().jobs.is_empty(), "no benchmark lease is left behind");
+    }
+}
+
+#[cfg(test)]
+mod worker_loop_tests {
+    use super::*;
+    use super::stats_features_tests::{chat_session, fixture};
+
+    fn worker_with_rx(core: &Arc<RelayCore>, name: &str, slots: u32)
+        -> (Arc<WorkerState>, mpsc::UnboundedReceiver<ServerFrame>) {
+        let (tx, rx) = mpsc::unbounded_channel();
+        let worker = core.attach(WorkerState::new(
+            name.to_string(), "alice".to_string(), slots,
+            vec!["m".to_string()], HashMap::new(), HashMap::new(), tx)).unwrap();
+        (worker, rx)
+    }
+
+    fn lease_on(core: &Arc<RelayCore>, worker: &Arc<WorkerState>, session: Arc<Session>)
+        -> Arc<Lease> {
+        let mut c = core.lock();
+        core.lease_locked(session, worker, Allocation::None, None, &mut c, None)
+    }
+
+    /// A failover must not block the worker's frame loop. handle_worker
+    /// routes one frame at a time, so before, an Error frame whose failover
+    /// waited REISSUE_WAIT (8s) for a slot on a full network held up every
+    /// other frame from that worker. A Cancel ack for its second lease then
+    /// went unread, wait_release gave up after 5s, and a healthy worker was
+    /// torn down with all its leases.
+    #[tokio::test]
+    async fn a_failover_does_not_block_the_worker_frame_loop() {
+        let core = fixture("loop-failover");
+        let (w1, mut w1_cmd) = worker_with_rx(&core, "w1", 2);
+        let (w2, _w2_cmd) = worker_with_rx(&core, "w2", 1);
+        // The rest of the network is full, so a reissue has to wait.
+        let (s_full, _r_full) = chat_session(false);
+        let full = lease_on(&core, &w2, s_full);
+        let (s_a, mut rx_a) = chat_session(false);
+        let a = lease_on(&core, &w1, s_a);
+        let (s_b, _rx_b) = chat_session(false);
+        let b = lease_on(&core, &w1, s_b);
+        // w1's socket: one loop routes its frames in order, as
+        // handle_worker does, and w1 acknowledges every Cancel on it.
+        let (frames, mut frames_rx) = mpsc::unbounded_channel::<WorkerFrame>();
+        let frame_loop = {
+            let core = core.clone();
+            let w1_id = w1.id.clone();
+            tokio::spawn(async move {
+                while let Some(frame) = frames_rx.recv().await {
+                    core.route(&w1_id, frame).await;
+                }
+            })
+        };
+        let acker = {
+            let frames = frames.clone();
+            tokio::spawn(async move {
+                while let Some(frame) = w1_cmd.recv().await {
+                    if let ServerFrame::Cancel { id } = frame {
+                        let _ = frames.send(WorkerFrame::Cancelled { id });
+                    }
+                }
+            })
+        };
+        frames.send(WorkerFrame::Error { id: a.id.clone(), reason: None, reply: None }).unwrap();
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        let started = Instant::now();
+        let released = core.cancel_for_preempt(&b).await;
+        let elapsed = started.elapsed();
+        assert!(released, "w1 acknowledged the cancel for its other lease");
+        assert!(elapsed < Duration::from_secs(1), "the ack waited {elapsed:?} behind a failover");
+        assert!(core.lock().workers.contains_key(&w1.id), "the healthy worker stays registered");
+        // The failover still runs: once a slot frees, A moves onto it.
+        {
+            let mut c = core.lock();
+            core.drop_lease(&full, &mut c);
+        }
+        core.changed.notify_waiters();
+        let moved = tokio::time::timeout(Duration::from_secs(5), async {
+            loop {
+                match rx_a.recv().await {
+                    Some(Downstream::Moved(next)) => return next,
+                    Some(_) => continue,
+                    None => panic!("A's channel closed without a replacement"),
+                }
+            }
+        }).await.expect("A is reissued");
+        assert_eq!(moved.worker, w2.id);
+        frame_loop.abort();
+        acker.abort();
+    }
+}
+
+#[cfg(test)]
+mod reconnect_tests {
+    use super::*;
+    use super::stats_features_tests::{attach_worker, fixture};
+    use futures::FutureExt;
+
+    /// True when the hub asked this connection to prove it is still alive.
+    fn asked_to_prove_alive(worker: &WorkerState) -> bool {
+        worker.liveness_check.notified().now_or_never().is_some()
+    }
+
+    /// A worker that reconnects after a network drop or sleep can leave its
+    /// old connection registered as a ghost with free slots until the 75s
+    /// ping stall closes it. A new registration under the same name and
+    /// owner must ask that older connection to answer a ping right away,
+    /// and only that one: other owners and other names are left alone.
+    #[test]
+    fn a_reconnect_asks_the_older_connection_to_prove_it_is_alive() {
+        let core = fixture("reconnect-liveness");
+        let old = attach_worker(&core, "alice", "w1");
+        let other_owner = attach_worker(&core, "bob", "w1");
+        let other_name = attach_worker(&core, "alice", "w2");
+        let new = attach_worker(&core, "alice", "w1");
+
+        assert!(asked_to_prove_alive(&old));
+        assert!(!asked_to_prove_alive(&other_owner));
+        assert!(!asked_to_prove_alive(&other_name));
+        assert!(!asked_to_prove_alive(&new));
+        // Nothing is dropped yet: two live machines may share a name, so
+        // only a connection that fails to answer is closed.
+        assert_eq!(core.lock().workers.len(), 4);
+        assert_eq!(new.generation.load(Ordering::Relaxed),
+                   old.generation.load(Ordering::Relaxed) + 1);
+    }
+
+    /// State is keyed by owner and name, which is why each machine needs its
+    /// own default name: a reconnect under the same name inherits the
+    /// suspension and pause, while a second machine of the same owner under
+    /// a different name starts clean.
+    #[test]
+    fn only_the_same_name_inherits_suspension_and_pause() {
+        let core = fixture("reconnect-names");
+        let bad = attach_worker(&core, "alice", "gpu-box");
+        bad.suspended_until.store(epoch() as u64 + 600, Ordering::Relaxed);
+        bad.failures.store(3, Ordering::Relaxed);
+        bad.paused.store(true, Ordering::Relaxed);
+
+        let other_machine = attach_worker(&core, "alice", "laptop");
+        assert_eq!(other_machine.suspended_until.load(Ordering::Relaxed), 0);
+        assert_eq!(other_machine.failures.load(Ordering::Relaxed), 0);
+        assert!(!other_machine.paused.load(Ordering::Relaxed));
+
+        let reconnect = attach_worker(&core, "alice", "gpu-box");
+        assert_eq!(reconnect.suspended_until.load(Ordering::Relaxed),
+                   bad.suspended_until.load(Ordering::Relaxed));
+        assert_eq!(reconnect.failures.load(Ordering::Relaxed), 3);
+        assert!(reconnect.paused.load(Ordering::Relaxed));
+    }
+}
+
+/// The worker's prefix-cache record after a whole request goes through
+/// route(): Headers, Chunks, End.
+#[cfg(test)]
+mod record_tests {
+    use super::*;
+    use super::stats_features_tests::fixture;
+
+    fn session_with_messages(stream: bool) -> (Arc<Session>, mpsc::Receiver<Downstream>) {
+        Session::with_pin(
+            None, Some("alice".to_string()), None, 0, "fast".to_string(), None, false,
+            "m".to_string(),
+            serde_json::json!({"stream": stream, "messages": [{"role": "user", "content": "hi"}]}),
+            JobKind::Chat, false)
+    }
+
+    /// Run one request to completion on a fresh worker and say whether the
+    /// worker kept a cache record afterwards.
+    async fn record_kept_after(tag: &str, stream: bool, content_type: &str, body: &[u8]) -> bool {
+        let core = fixture(tag);
+        let (tx, _cmd) = mpsc::unbounded_channel();
+        let worker = core.attach(WorkerState::new(
+            "w1".to_string(), "alice".to_string(), 1,
+            vec!["m".to_string()], HashMap::new(), HashMap::new(), tx)).unwrap();
+        let (session, _rx) = session_with_messages(stream);
+        let lease = {
+            let mut c = core.lock();
+            core.lease_locked(session, &worker, Allocation::None, None, &mut c, None)
+        };
+        core.route(&worker.id, WorkerFrame::Headers {
+            id: lease.id.clone(), status: 200, content_type: content_type.to_string() }).await;
+        core.route(&worker.id, WorkerFrame::Chunk {
+            id: lease.id.clone(), data: STANDARD.encode(body) }).await;
+        core.route(&worker.id, WorkerFrame::End { id: lease.id.clone() }).await;
+        worker.record.lock().unwrap().is_some()
+    }
+
+    /// A streaming answer that ends with the usage-only chunk the worker
+    /// asks for keeps its record, so the next turn is routed back here.
+    #[tokio::test]
+    async fn a_stream_with_a_usage_tail_keeps_the_record() {
+        let line = |value: serde_json::Value| format!("data: {value}\n\n");
+        let mut body = String::new();
+        body.push_str(&line(serde_json::json!({"choices": [{"delta": {"content": "Hello"}}]})));
+        body.push_str(&line(serde_json::json!({"choices": [{"delta": {}, "finish_reason": "stop"}]})));
+        body.push_str(&line(serde_json::json!({"choices": [],
+            "usage": {"prompt_tokens": 5, "completion_tokens": 1, "total_tokens": 6}})));
+        body.push_str("data: [DONE]\n\n");
+        assert!(record_kept_after("record-usage-tail", true, "text/event-stream", body.as_bytes()).await);
+    }
+
+    /// A plain JSON answer is parsed as JSON even when its text contains
+    /// "data:" (here inside "metadata:"). Before, that text made the hub
+    /// treat it as a stream, fail to assemble it, and clear the record.
+    #[tokio::test]
+    async fn a_json_answer_mentioning_data_keeps_the_record() {
+        let body = serde_json::json!({"choices": [{"finish_reason": "stop",
+            "message": {"role": "assistant", "content": "Read the metadata: it lists the size."}}]});
+        assert!(record_kept_after("record-json-data", false, "application/json",
+            body.to_string().as_bytes()).await);
+    }
+}
+
+#[cfg(test)]
+mod rank_tests {
+    use super::*;
+    use super::stats_features_tests::{attach_worker, fixture};
+    use crate::routing::MATCH_CALLS;
+    use serde_json::json;
+
+    /// Give `worker` a record of the first `len` messages of `conversation`,
+    /// in `caller`'s scope, dispatched `age` seconds ago.
+    fn warm(worker: &WorkerState, caller: &str, conversation: &[serde_json::Value], len: usize, age: f64) {
+        *worker.record.lock().unwrap() = Some(WorkerRecord::new(
+            (Some(caller.to_string()), "m".to_string()),
+            conversation[..len].to_vec(), None, epoch() - age));
+    }
+
+    /// Ranking runs the prefix match once per worker, not once per
+    /// comparison, and still orders by score (highest first), then least
+    /// recently dispatched, then name. Before, the sort comparator re-ran
+    /// the full prefix match for both sides of every comparison, all under
+    /// the core lock.
+    #[tokio::test]
+    async fn reserve_matches_each_worker_once_and_keeps_the_order() {
+        let core = fixture("rank-once");
+        let conversation: Vec<serde_json::Value> = (0..4)
+            .map(|i| json!({"role": "user", "content": format!("message {i}")}))
+            .collect();
+        let names = ["w-a", "w-b", "w-c", "w-d", "w-e", "w-f", "w-h"];
+        let workers: HashMap<&str, Arc<WorkerState>> = names.iter()
+            .map(|name| (*name, attach_worker(&core, "alice", name)))
+            .collect();
+        warm(&workers["w-a"], "alice", &conversation, 3, 50.0);
+        warm(&workers["w-b"], "alice", &conversation, 3, 100.0);
+        warm(&workers["w-c"], "alice", &conversation, 1, 10.0);
+        warm(&workers["w-d"], "alice", &conversation, 1, 10.0);
+        warm(&workers["w-f"], "alice", &conversation, 4, 5.0);
+        // Another caller's record scores zero; w-e has no record at all.
+        warm(&workers["w-h"], "carol", &conversation, 4, 200.0);
+        let in_scope = 5;
+
+        let mut order = Vec::new();
+        let mut leases = Vec::new();
+        for attempt in 0..names.len() {
+            let (session, _rx) = Session::with_pin(
+                None, Some("alice".to_string()), None, 0, "fast".to_string(), None, false,
+                "m".to_string(), json!({"messages": conversation}), JobKind::Chat, false);
+            MATCH_CALLS.with(|calls| calls.set(0));
+            let lease = core.reserve(session, false, Duration::from_millis(100), None)
+                .await.expect("a free worker");
+            if attempt == 0 {
+                assert_eq!(MATCH_CALLS.with(|calls| calls.get()), in_scope,
+                    "one prefix match per in-scope worker");
+            }
+            order.push(core.lock().workers[&lease.worker].name.clone());
+            leases.push(lease);
+        }
+        assert_eq!(order, ["w-f", "w-b", "w-a", "w-c", "w-d", "w-e", "w-h"]);
+    }
+
+    /// dispatch() reads the worker's record (a prefix match) and copies the
+    /// request body, both of which can be large. Neither needs the core
+    /// lock, so dispatch must not hold it while it does them. Here the
+    /// record lock is held so dispatch stalls on it; the core must stay
+    /// free for everyone else meanwhile.
+    #[test]
+    fn dispatch_does_not_hold_the_core_lock_while_it_reads_the_record() {
+        let core = fixture("dispatch-unlocked");
+        let worker = attach_worker(&core, "alice", "w1");
+        let messages = vec![json!({"role": "user", "content": "hello"})];
+        warm(&worker, "alice", &messages, 1, 5.0);
+        let (session, _rx) = Session::with_pin(
+            None, Some("alice".to_string()), None, 0, "fast".to_string(), None, false,
+            "m".to_string(), json!({"messages": messages}), JobKind::Chat, false);
+        let lease = {
+            let mut c = core.lock();
+            core.lease_locked(session, &worker, Allocation::None, None, &mut c, None)
+        };
+        let record = worker.record.lock().unwrap();
+        let dispatcher = {
+            let (core, lease) = (core.clone(), lease.clone());
+            std::thread::spawn(move || core.dispatch(&lease).is_ok())
+        };
+        std::thread::sleep(Duration::from_millis(200));
+        let core_free = core.inner.try_lock().is_ok();
+        drop(record);
+        // The worker's command receiver is gone, so the send itself fails;
+        // only the lock scope matters here.
+        let _ = dispatcher.join();
+        assert!(core_free, "the core lock is free while dispatch waits on the record");
+        assert_eq!(lease.warm_score.load(Ordering::Relaxed), 1, "the warm score is still measured");
+    }
+}
+
+#[cfg(test)]
+mod client_number_tests {
+    use super::*;
+    use super::stats_features_tests::{attach_worker, fixture};
+
+    #[test]
+    fn client_numbers_stay_bounded_and_status_lists_only_live_ones() {
+        let core = fixture("clients-bounded");
+        let worker = attach_worker(&core, "alice", "w1");
+        for i in 0..10_000 {
+            core.client_number(&format!("key-{i}"));
+        }
+        let last = core.client_number("key-9999");
+        worker.last_client.store(last, Ordering::Relaxed);
+        assert!(core.lock().clients.len() <= MAX_CLIENT_KEYS,
+                "the cache-key map is bounded");
+        let status = core.status();
+        let map = status["client_map"].as_array().unwrap();
+        assert_eq!(map.len(), 1, "status lists only the keys workers show");
+        assert_eq!(map[0]["client"].as_u64(), Some(u64::from(last)));
+        assert_eq!(map[0]["key"].as_str(), Some("key-9999"));
+    }
+
+    #[test]
+    fn a_key_in_use_keeps_its_number_while_old_ones_are_dropped() {
+        let core = fixture("clients-lru");
+        let kept = core.client_number("busy-conversation");
+        let first_idle = core.client_number("idle-conversation");
+        for i in 0..(2 * MAX_CLIENT_KEYS) {
+            core.client_number(&format!("key-{i}"));
+            if i % 100 == 0 {
+                assert_eq!(core.client_number("busy-conversation"), kept);
+            }
+        }
+        assert_eq!(core.client_number("busy-conversation"), kept,
+                   "a key seen recently keeps its dashboard number");
+        assert_ne!(core.client_number("idle-conversation"), first_idle,
+                   "a key not seen for a long time was dropped and renumbered");
+        assert!(core.lock().clients.len() <= MAX_CLIENT_KEYS);
+    }
+
+    #[test]
+    fn worker_checks_answer_without_the_status_payload() {
+        let core = fixture("clients-worker-checks");
+        for i in 0..5_000 {
+            core.client_number(&format!("key-{i}"));
+        }
+        let mine = attach_worker(&core, "alice", "w1");
+        let theirs = attach_worker(&core, "bob", "w2");
+        assert!(core.has_worker(&mine.id));
+        assert!(core.has_worker(&theirs.id));
+        assert!(!core.has_worker("no-such-worker"));
+        assert!(core.has_unpaused_worker_for("alice"));
+        assert!(!core.has_unpaused_worker_for("carol"));
+        mine.paused.store(true, Ordering::Relaxed);
+        assert!(!core.has_unpaused_worker_for("alice"),
+                "a paused worker is not the owner's own capacity");
+        assert!(core.has_worker(&mine.id), "a paused worker is still connected");
+    }
+
+    /// The checks the chat path used before `has_worker` and
+    /// `has_unpaused_worker_for`: scan the dashboard status payload.
+    fn status_has_worker(core: &RelayCore, id: &str) -> bool {
+        core.status()["workers"].as_array().unwrap().iter()
+            .any(|w| w["id"].as_str() == Some(id))
+    }
+
+    fn status_has_unpaused_worker_for(core: &RelayCore, owner: &str) -> bool {
+        core.status()["workers"].as_array().unwrap().iter()
+            .any(|w| w["owner"].as_str() == Some(owner) && !w["paused"].as_bool().unwrap_or(false))
+    }
+
+    #[test]
+    fn worker_checks_agree_with_the_status_payload() {
+        let core = fixture("clients-worker-checks-agree");
+        let plain = attach_worker(&core, "alice", "plain");
+        let paused = attach_worker(&core, "bob", "paused");
+        let suspended = attach_worker(&core, "carol", "suspended");
+        let closing = attach_worker(&core, "dave", "closing");
+        let paused_and_up = attach_worker(&core, "erin", "paused-one");
+        attach_worker(&core, "erin", "running-one");
+        paused.paused.store(true, Ordering::Relaxed);
+        paused_and_up.paused.store(true, Ordering::Relaxed);
+        suspended.suspended_until.store(epoch() as u64 + 600, Ordering::Relaxed);
+        closing.closing.store(true, Ordering::Relaxed);
+
+        for id in [plain.id.as_str(), paused.id.as_str(), suspended.id.as_str(),
+                   closing.id.as_str(), paused_and_up.id.as_str(), "no-such-worker"] {
+            assert_eq!(core.has_worker(id), status_has_worker(&core, id), "worker {id}");
+        }
+        for owner in ["alice", "bob", "carol", "dave", "erin", "nobody"] {
+            assert_eq!(core.has_unpaused_worker_for(owner),
+                       status_has_unpaused_worker_for(&core, owner), "owner {owner}");
+        }
+        assert!(!core.has_unpaused_worker_for("bob"), "a paused worker is not own capacity");
+        assert!(core.has_unpaused_worker_for("carol"), "a suspended worker is still own capacity");
+        assert!(core.has_unpaused_worker_for("erin"), "one running worker is enough");
+    }
+
+    #[test]
+    fn worker_checks_stay_cheap_with_many_workers() {
+        let core = fixture("clients-worker-checks-cheap");
+        let workers: Vec<_> = (0..50)
+            .map(|i| attach_worker(&core, &format!("owner-{i}"), &format!("w{i}")))
+            .collect();
+        let last = &workers.last().unwrap().id;
+        let checks = 1_000;
+
+        let started = Instant::now();
+        for _ in 0..checks {
+            assert!(core.has_worker(last));
+            assert!(!core.has_unpaused_worker_for("nobody"));
+        }
+        let cheap = started.elapsed();
+
+        let started = Instant::now();
+        for _ in 0..checks {
+            assert!(status_has_worker(&core, last));
+            assert!(!status_has_unpaused_worker_for(&core, "nobody"));
+        }
+        let via_status = started.elapsed();
+
+        assert!(cheap < Duration::from_millis(200),
+                "{checks} admission checks over 50 workers took {cheap:?}");
+        assert!(cheap < via_status,
+                "the direct checks ({cheap:?}) must beat building the status ({via_status:?})");
     }
 }

@@ -53,7 +53,7 @@ never need to re-download by hand.
 
 ### Build from source instead
 
-The repo is public — `github.com/Dougie777/model-relay`. With Rust 1.85+
+The repo is public — `github.com/Dougie777/model-relay`. With Rust 1.89+
 (edition 2024):
 
 ```bash
@@ -95,7 +95,16 @@ chmod +x relay-worker
 - `--token` is the **API key** from the dashboard. Owner passwords never work
   here; keys are the only machine credential.
 - `--models` is optional: when omitted, models are auto-detected from the
-  backend's `/models` endpoint.
+  backend's `/models` endpoint. If the backend is not up yet the worker
+  waits and retries, and it checks the list every 5 minutes
+  (`RELAY_WORKER_MODEL_REFRESH_SECS`, 0 turns it off), re-registering once
+  idle when a model is pulled or swapped.
+- The worker also checks every 30 seconds that the backend still answers
+  `/models` (`RELAY_WORKER_BACKEND_CHECK_SECS`, 0 turns it off). If it
+  misses two checks in a row, say after a GPU or driver hang, the worker
+  leaves the relay so no jobs wait on it, and rejoins once the backend
+  answers again. The check pauses while a job is running, because a
+  backend that serves one request at a time cannot answer it then.
 
 The worker connects outbound, auto-detects your models, and reconnects with
 exponential backoff if the network drops. Keep the terminal open for a first
@@ -130,14 +139,14 @@ placement, tuned flags, benchmarking, and a pre-flight checklist.
 
 | Flag | Default | Meaning |
 |---|---|---|
-| `--server` | `wss://127.0.0.1:8395/worker` | Relay URL (`wss://` required except loopback; a root path auto-completes to `/worker`) |
+| `--server` | `ws://127.0.0.1:8395/worker` | Relay URL (`wss://` required except loopback; a root path auto-completes to `/worker`) |
 | `--owner` | -- | Your account name (must match the key's owner) |
 | `--token` | `$RELAY_OWNER_PASSWORD` | An API key (`relay-…`) — the only machine credential |
 | `--backend` | `http://127.0.0.1:11434/v1` | Your local model server's OpenAI-compatible base URL |
 | `--models` | auto-detect | Comma-separated model IDs to advertise instead of auto-detecting |
 | `--name` | hostname | Friendly machine name on the dashboard |
 | `--slots` | `1` | Max simultaneous jobs (1-8) |
-| `--context` | auto-detect | Pin a context window as `NAME=SIZE` (e.g. `qwen4=1m` or `my-model=262144`); comma-separate for several. Auto-detection covers llama.cpp/llama-swap and Ollama backends |
+| `--context` | auto-detect | Pin a context window as `NAME=SIZE` (e.g. `qwen4=1m` or `my-model=262144`); comma-separate for several. Auto-detection covers llama.cpp/llama-swap and Ollama backends. On Ollama it reads `num_ctx` from the Modelfile, then the loaded model in `ollama ps`, and otherwise assumes Ollama's default of 4096, so pin it if you raised `OLLAMA_CONTEXT_LENGTH` |
 | `--no-auto-update` | off | Disable self-update polling (`RELAY_WORKER_AUTOUPDATE=0` also disables it) |
 | `--update-interval-minutes` | `60` | Minutes between release-manifest checks (env `RELAY_WORKER_UPDATE_INTERVAL_MINUTES`) |
 
