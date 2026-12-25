@@ -203,7 +203,7 @@
         if (pinned) {
           // Restrict to models the pinned worker actually serves.
           try {
-            const status = await api('/api/status');
+            const status = await (await api('/api/status')).json();
             const worker = (status.workers || []).find(w => w.id === workerId);
             if (worker) {
               const served = new Set(worker.models || []);

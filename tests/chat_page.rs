@@ -1,8 +1,9 @@
-//! The dashboard chat page's stream reader, run under node.
+//! The dashboard chat page's script, run under node.
 //!
 //! `readAnswer` is lifted out of static/chat.html as it ships and fed fake
-//! stream readers, so the page's real code is what is checked. The test is
-//! skipped (with a note) on a machine without node.
+//! stream readers. The other tests run the page's whole script against a
+//! small fake DOM and a stubbed `fetch`, so the page's real code is what is
+//! checked. Each test is skipped (with a note) on a machine without node.
 
 use std::io::Write;
 use std::process::{Command, Stdio};
@@ -62,21 +63,27 @@ const cases = {
 })();
 "#;
 
-#[test]
-fn chat_page_reports_an_answer_that_fails_partway() {
-    let script = format!("{}\n{HARNESS}", read_answer_source());
+/// Runs a script under node and returns its stdout, or None (with a note)
+/// when node is not installed.
+fn run_node(script: &str) -> Option<String> {
     let child = Command::new("node").arg("-")
         .stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped())
         .spawn();
     let Ok(mut child) = child else {
         eprintln!("node is not installed; skipping the chat page test");
-        return;
+        return None;
     };
     child.stdin.take().unwrap().write_all(script.as_bytes()).unwrap();
     let output = child.wait_with_output().unwrap();
-    let stdout = String::from_utf8_lossy(&output.stdout);
     assert!(output.status.success(), "node ran the harness: {}",
         String::from_utf8_lossy(&output.stderr));
+    Some(String::from_utf8_lossy(&output.stdout).into_owned())
+}
+
+#[test]
+fn chat_page_reports_an_answer_that_fails_partway() {
+    let script = format!("{}\n{HARNESS}", read_answer_source());
+    let Some(stdout) = run_node(&script) else { return };
     let lines: Vec<&str> = stdout.lines().collect();
     assert_eq!(lines, [
         "complete events=1 ok",
@@ -84,4 +91,78 @@ fn chat_page_reports_an_answer_that_fails_partway() {
         "dropped events=1 threw Error: The connection dropped before the answer finished.",
         "stopped events=1 threw AbortError: The user aborted a request.",
     ]);
+}
+
+/// The page's whole inline script, as it ships.
+fn page_script() -> &'static str {
+    let start = CHAT_HTML.find("<script>").expect("chat.html has a script") + "<script>".len();
+    let end = CHAT_HTML[start..].find("</script>").expect("the script is closed");
+    &CHAT_HTML[start..start + end]
+}
+
+/// Just enough DOM for chat.html: elements made on first lookup by id,
+/// `<option>`s, and a `fetch` that the test sets with `setFetch`. Every
+/// request is recorded in `requests` as `{ path, body }`.
+const FAKE_DOM: &str = r#"
+class El {
+  constructor(tag) {
+    Object.assign(this, { tagName: tag, children: [], parent: null, textContent: '',
+      className: '', hidden: false, disabled: false, value: '', title: '',
+      style: {}, scrollTop: 0, scrollHeight: 0 });
+  }
+  append(...kids) { for (const kid of kids) { kid.parent = this; this.children.push(kid); } }
+  replaceChildren(...kids) { this.children = []; this.append(...kids); }
+  remove() {
+    if (!this.parent) return;
+    this.parent.children = this.parent.children.filter(child => child !== this);
+    this.parent = null;
+  }
+  addEventListener() {}
+  get options() { return this.children.filter(child => child instanceof Option); }
+}
+class Option extends El {
+  constructor(text, value) { super('option'); this.textContent = text; this.value = value; }
+}
+const elements = {};
+globalThis.document = {
+  body: new El('body'),
+  getElementById: id => (elements[id] ??= new El(id)),
+  createElement: tag => new El(tag),
+};
+globalThis.location = { search: SEARCH };
+globalThis.window = {};
+globalThis.setInterval = () => 0;
+const requests = [];
+let handler = () => new Response('{}');
+const setFetch = fn => { handler = fn; };
+globalThis.fetch = async (path, options = {}) => {
+  requests.push({ path, body: options.body ? JSON.parse(options.body) : null });
+  return handler(path, options);
+};
+const json = value => new Response(JSON.stringify(value), {
+  headers: { 'Content-Type': 'application/json' } });
+const sse = events => new Response(
+  events.map(event => `data: ${JSON.stringify(event)}\n\n`).join('') + 'data: [DONE]\n\n',
+  { headers: { 'Content-Type': 'text/event-stream' } });
+"#;
+
+/// The fake DOM, the page script and a test body, as one node script.
+fn page_harness(search: &str, body: &str) -> String {
+    format!("const SEARCH = {search:?};\n{FAKE_DOM}\n{}\n(async () => {{\n{body}\n}})();\n",
+        page_script())
+}
+
+#[test]
+fn pinned_chat_lists_only_the_models_its_machine_serves() {
+    let script = page_harness("?worker=w1&name=Box", r#"
+setFetch(path => {
+  if (path === '/v1/models') return json({ data: [{ id: 'model-a' }, { id: 'model-b' }] });
+  if (path === '/api/status') return json({ workers: [{ id: 'w1', models: ['model-a'] }] });
+  return json({});
+});
+await loadModels();
+console.log(byId('model').options.map(option => option.value).join(','));
+"#);
+    let Some(stdout) = run_node(&script) else { return };
+    assert_eq!(stdout.trim(), "model-a");
 }
