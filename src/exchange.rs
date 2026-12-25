@@ -494,7 +494,10 @@ impl ExchangeStore {
             .values()
             .filter(|r| r.owner == owner && r.ts >= now - RESERVATION_TTL_SECS)
             .map(|r| r.credits)
-            .sum()
+            .sum::<f64>()
+            // An empty f64 sum is -0.0; + 0.0 makes it a plain 0 for the
+            // dashboard, which would otherwise print "-0" (UI-09).
+            + 0.0
     }
 
     /// Balance - outstanding reservations. May be negative.
@@ -622,6 +625,17 @@ mod tests {
 
     fn open_tmp(name: &str) -> ExchangeStore {
         ExchangeStore::open(temp_path(name)).unwrap()
+    }
+
+    /// An empty f64 sum in Rust is -0.0, which the dashboard used to print
+    /// as "-0" (UI-09). Nothing reserved must be a plain 0.
+    #[test]
+    fn nothing_reserved_is_positive_zero() {
+        let store = open_tmp("no-reservations");
+        let reserved = store.outstanding_reserved("alice");
+        assert_eq!(reserved, 0.0);
+        assert!(!reserved.is_sign_negative(), "reserved={reserved:?}");
+        assert_eq!(serde_json::json!(reserved).to_string(), "0.0");
     }
 
     #[test]

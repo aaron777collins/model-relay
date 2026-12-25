@@ -708,7 +708,8 @@ impl LedgerStore {
 
     /// Total credits across all owners (dashboard sanity check).
     pub fn total_credits(&self) -> f64 {
-        self.lock().data.owners.values().map(|o| o.credits).sum()
+        // An empty f64 sum is -0.0; + 0.0 makes it a plain 0 (UI-09).
+        self.lock().data.owners.values().map(|o| o.credits).sum::<f64>() + 0.0
     }
 
     /// Freshness window for surplus rights (seconds since last contribution).
@@ -1035,6 +1036,16 @@ mod tests {
     fn temp_store(name: &str) -> LedgerStore {
         let path = std::env::temp_dir().join(format!("ledger-test-{name}-{}.json", now() as u64));
         LedgerStore::open(path).unwrap()
+    }
+
+    /// An empty f64 sum in Rust is -0.0; the dashboard total must be a
+    /// plain 0 before anyone has contributed (UI-09).
+    #[test]
+    fn total_credits_with_no_owners_is_positive_zero() {
+        let store = temp_store("no-owners");
+        let total = store.total_credits();
+        assert_eq!(total, 0.0);
+        assert!(!total.is_sign_negative(), "total={total:?}");
     }
 
     #[test]
