@@ -733,7 +733,7 @@ async fn explainer_video_answers_byte_ranges() {
     assert_eq!(past.status(), 416);
     assert_eq!(past.headers()["content-range"], format!("bytes */{total}").as_str());
 
-    // The hub sends no validators, so an If-Range can never match: whole file.
+    // An If-Range that names some other version of the file: whole file.
     let stale = client.get(&url).header("Range", "bytes=0-99")
         .header("If-Range", "\"some-etag\"").send().await.unwrap();
     assert_eq!(stale.status(), 200);
@@ -771,6 +771,65 @@ async fn static_assets_send_cache_control() {
             .unwrap_or_else(|| panic!("{path} has no Cache-Control"));
         assert_eq!(cache, expected, "{path}");
     }
+    let _ = std::fs::remove_file(&server.path);
+}
+
+/// Every embedded asset carries an ETag, so a browser that already has it
+/// gets a body-less 304 instead of the file again. That matters most for
+/// relay.css and relay.js, which are no-cache and checked on every load.
+#[tokio::test]
+async fn static_assets_send_etags_and_answer_304() {
+    let server = start_server("asset-etag", &[]).await;
+    let client = reqwest::Client::new();
+    let base = format!("http://127.0.0.1:{}", server.port);
+    let mut seen = Vec::new();
+    for path in [
+        "/static/img/token-swap-explainer.mp4",
+        "/static/img/swap-your-tokens.webp",
+        "/static/img/logo-light.png",
+        "/static/img/logo-dark.png",
+        "/favicon.ico",
+        "/static/relay.js",
+        "/static/relay.css",
+    ] {
+        let url = format!("{base}{path}");
+        let first = client.get(&url).send().await.unwrap();
+        assert_eq!(first.status(), 200, "{path}");
+        let etag = first.headers().get("etag")
+            .unwrap_or_else(|| panic!("{path} has no ETag")).to_str().unwrap().to_string();
+        assert!(etag.starts_with('"') && etag.ends_with('"') && etag.len() > 2, "{path}: {etag}");
+        let cache = first.headers()["cache-control"].clone();
+        assert!(!seen.contains(&etag), "{path} shares an ETag with another asset");
+        seen.push(etag.clone());
+
+        // The same ETag back, alone, weak, in a list or as "*": not modified.
+        for sent in [etag.clone(), format!("W/{etag}"), format!("\"other\", {etag}"), "*".to_string()] {
+            let again = client.get(&url).header("If-None-Match", &sent).send().await.unwrap();
+            assert_eq!(again.status(), 304, "{path} If-None-Match: {sent}");
+            assert_eq!(again.headers()["etag"], etag.as_str(), "{path}");
+            assert_eq!(again.headers()["cache-control"], cache, "{path}");
+            assert!(again.bytes().await.unwrap().is_empty(), "{path}");
+        }
+
+        // Another ETag means the browser's copy is out of date.
+        let changed = client.get(&url).header("If-None-Match", "\"other\"").send().await.unwrap();
+        assert_eq!(changed.status(), 200, "{path}");
+        assert!(!changed.bytes().await.unwrap().is_empty(), "{path}");
+    }
+
+    // A range resumed against the current ETag is still a range.
+    let url = format!("{base}/static/img/token-swap-explainer.mp4");
+    let etag = client.get(&url).send().await.unwrap().headers()["etag"].clone();
+    let resumed = client.get(&url).header("Range", "bytes=0-1")
+        .header("If-Range", etag.clone()).send().await.unwrap();
+    assert_eq!(resumed.status(), 206);
+    assert_eq!(resumed.headers()["content-range"],
+               format!("bytes 0-1/{}", EXPLAINER_MP4.len()).as_str());
+    assert_eq!(&resumed.bytes().await.unwrap()[..], &EXPLAINER_MP4[..2]);
+    // A weak validator never matches If-Range: the whole file.
+    let weak = client.get(&url).header("Range", "bytes=0-1")
+        .header("If-Range", format!("W/{}", etag.to_str().unwrap())).send().await.unwrap();
+    assert_eq!(weak.status(), 200);
     let _ = std::fs::remove_file(&server.path);
 }
 

@@ -1,13 +1,14 @@
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use axum::body::Bytes;
 use axum::extract::State;
 use axum::http::header::AUTHORIZATION;
-use axum::http::{HeaderMap, StatusCode};
+use axum::http::{HeaderMap, HeaderValue, StatusCode};
 use axum::response::{IntoResponse, Response};
 use axum::Json;
 use serde_json::json;
+use sha2::{Digest, Sha256};
 
 use axum::routing::{delete, get, post};
 use axum::Router;
@@ -262,14 +263,29 @@ const INDEX_HTML: &str = include_str!("../static/index.html");
 const DOWNLOADS_HTML: &str = include_str!("../static/downloads.html");
 const CHAT_HTML: &str = include_str!("../static/chat.html");
 const RESET_HTML: &str = include_str!("../static/reset.html");
-const RELAY_CSS: &str = include_str!("../static/relay.css");
-const RELAY_JS: &str = include_str!("../static/relay.js");
 
-const SWAP_YOUR_TOKENS_WEBP: &[u8] = include_bytes!("../static/img/swap-your-tokens.webp");
-const TOKEN_SWAP_EXPLAINER_MP4: &[u8] = include_bytes!("../static/img/token-swap-explainer.mp4");
-const LOGO_LIGHT_PNG: &[u8] = include_bytes!("../static/img/logo-light.png");
-const LOGO_DARK_PNG: &[u8] = include_bytes!("../static/img/logo-dark.png");
-const FAVICON_ICO: &[u8] = include_bytes!("../static/favicon.ico");
+// The pages link relay.css and relay.js without a version, so the browser
+// must check them on every load or it keeps running the last deploy's code.
+// Their ETag makes that check a body-less 304 when nothing changed.
+static RELAY_CSS: Embedded = Embedded::new(include_bytes!("../static/relay.css"),
+                                           "text/css; charset=utf-8", "no-cache");
+static RELAY_JS: Embedded = Embedded::new(include_bytes!("../static/relay.js"),
+                                          "text/javascript; charset=utf-8", "no-cache");
+
+// Images and the video change rarely, and the video and its poster are
+// linked with ?v= to force a fresh copy. A day in the browser cache saves
+// the 8 MB video on every visit.
+const IMAGE_CACHE: &str = "public, max-age=86400";
+static SWAP_YOUR_TOKENS_WEBP: Embedded = Embedded::new(
+    include_bytes!("../static/img/swap-your-tokens.webp"), "image/webp", IMAGE_CACHE);
+static TOKEN_SWAP_EXPLAINER_MP4: Embedded = Embedded::new(
+    include_bytes!("../static/img/token-swap-explainer.mp4"), "video/mp4", IMAGE_CACHE);
+static LOGO_LIGHT_PNG: Embedded = Embedded::new(
+    include_bytes!("../static/img/logo-light.png"), "image/png", IMAGE_CACHE);
+static LOGO_DARK_PNG: Embedded = Embedded::new(
+    include_bytes!("../static/img/logo-dark.png"), "image/png", IMAGE_CACHE);
+static FAVICON_ICO: Embedded = Embedded::new(
+    include_bytes!("../static/favicon.ico"), "image/x-icon", IMAGE_CACHE);
 
 fn asset(body: &'static str, content_type: &'static str) -> Response {
     ([(axum::http::header::CONTENT_TYPE, content_type)], body).into_response()
@@ -345,86 +361,113 @@ async fn chat_window(State(state): State<AppState>, headers: HeaderMap) -> Respo
     asset(CHAT_HTML, "text/html; charset=utf-8")
 }
 
-// The pages link relay.css and relay.js without a version, so the browser
-// must check them on every load or it keeps running the last deploy's code.
-async fn relay_css() -> Response {
-    no_cache(asset(RELAY_CSS, "text/css; charset=utf-8"))
+async fn relay_css(headers: HeaderMap) -> Response {
+    RELAY_CSS.serve(&headers)
 }
 
-async fn relay_js() -> Response {
-    no_cache(asset(RELAY_JS, "text/javascript; charset=utf-8"))
-}
-
-fn no_cache(mut response: Response) -> Response {
-    response.headers_mut().insert(axum::http::header::CACHE_CONTROL,
-                                  axum::http::HeaderValue::from_static("no-cache"));
-    response
+async fn relay_js(headers: HeaderMap) -> Response {
+    RELAY_JS.serve(&headers)
 }
 
 async fn swap_your_tokens_img(headers: HeaderMap) -> Response {
-    binary_asset(&headers, SWAP_YOUR_TOKENS_WEBP, "image/webp")
+    SWAP_YOUR_TOKENS_WEBP.serve(&headers)
 }
 
 async fn token_swap_explainer_video(headers: HeaderMap) -> Response {
-    binary_asset(&headers, TOKEN_SWAP_EXPLAINER_MP4, "video/mp4")
+    TOKEN_SWAP_EXPLAINER_MP4.serve(&headers)
 }
 
 async fn logo_light_img(headers: HeaderMap) -> Response {
-    binary_asset(&headers, LOGO_LIGHT_PNG, "image/png")
+    LOGO_LIGHT_PNG.serve(&headers)
 }
 
 async fn logo_dark_img(headers: HeaderMap) -> Response {
-    binary_asset(&headers, LOGO_DARK_PNG, "image/png")
+    LOGO_DARK_PNG.serve(&headers)
 }
 
 async fn favicon_ico(headers: HeaderMap) -> Response {
-    binary_asset(&headers, FAVICON_ICO, "image/x-icon")
+    FAVICON_ICO.serve(&headers)
 }
 
-/// An embedded image or video, served from the binary without copying it
-/// and cached by the browser for a day.
-/// A single byte range is answered with 206, because Safari and iOS only
-/// play a <video> that supports ranges and other browsers need them to seek.
-fn binary_asset(headers: &HeaderMap, body: &'static [u8], content_type: &'static str) -> Response {
-    use axum::http::header::{ACCEPT_RANGES, CACHE_CONTROL, CONTENT_RANGE, CONTENT_TYPE, IF_RANGE,
-                             RANGE};
-    use axum::http::HeaderValue;
+/// A file embedded in the binary. It is served without copying, with an
+/// ETag so a browser that has it gets a 304, and a single byte range is
+/// answered with 206, because Safari and iOS only play a <video> that
+/// supports ranges and other browsers need them to seek.
+struct Embedded {
+    body: &'static [u8],
+    content_type: &'static str,
+    cache_control: &'static str,
+    etag: OnceLock<HeaderValue>,
+}
 
-    let total = body.len();
-    // The hub sends no ETag or Last-Modified, so an If-Range never matches
-    // and the whole file is the right answer (RFC 9110 section 13.1.5).
-    let range = if headers.contains_key(IF_RANGE) {
-        None
-    } else {
-        headers.get(RANGE).and_then(|value| value.to_str().ok())
-            .and_then(|value| parse_byte_range(value, total))
-    };
-    let mut response = match range {
-        None => Bytes::from_static(body).into_response(),
-        Some(Ok((start, end))) => {
-            let mut part = Bytes::from_static(&body[start..=end]).into_response();
-            *part.status_mut() = StatusCode::PARTIAL_CONTENT;
-            if let Ok(value) = HeaderValue::from_str(&format!("bytes {start}-{end}/{total}")) {
-                part.headers_mut().insert(CONTENT_RANGE, value);
+impl Embedded {
+    const fn new(body: &'static [u8], content_type: &'static str, cache_control: &'static str)
+        -> Self {
+        Embedded { body, content_type, cache_control, etag: OnceLock::new() }
+    }
+
+    /// A hash of the content rather than the crate version: a deploy can
+    /// change relay.js without a version bump, and the browser must notice.
+    /// Worked out once, on the first request for the file.
+    fn etag(&self) -> &HeaderValue {
+        self.etag.get_or_init(|| {
+            let digest = hex::encode(Sha256::digest(self.body));
+            HeaderValue::from_str(&format!("\"{}\"", &digest[..16]))
+                .expect("a quoted hex string is a valid header value")
+        })
+    }
+
+    fn serve(&'static self, headers: &HeaderMap) -> Response {
+        use axum::http::header::{ACCEPT_RANGES, CACHE_CONTROL, CONTENT_RANGE, CONTENT_TYPE, ETAG,
+                                 IF_NONE_MATCH, IF_RANGE, RANGE};
+
+        let etag = self.etag();
+        let header = |name| headers.get(name).and_then(|value: &HeaderValue| value.to_str().ok());
+        let total = self.body.len();
+        let mut response = if header(IF_NONE_MATCH).is_some_and(|sent| etag_listed(sent, etag)) {
+            StatusCode::NOT_MODIFIED.into_response()
+        } else {
+            // If-Range uses the strong comparison, so a weak or older ETag (or
+            // a date, since the hub sends no Last-Modified) gets the whole
+            // file (RFC 9110 section 13.1.5).
+            let range = match headers.get(IF_RANGE) {
+                Some(validator) if validator != etag => None,
+                _ => header(RANGE).and_then(|value| parse_byte_range(value, total)),
+            };
+            match range {
+                None => Bytes::from_static(self.body).into_response(),
+                Some(Ok((start, end))) => {
+                    let mut part = Bytes::from_static(&self.body[start..=end]).into_response();
+                    *part.status_mut() = StatusCode::PARTIAL_CONTENT;
+                    if let Ok(value) = HeaderValue::from_str(&format!("bytes {start}-{end}/{total}")) {
+                        part.headers_mut().insert(CONTENT_RANGE, value);
+                    }
+                    part
+                }
+                Some(Err(())) => {
+                    let mut unsatisfiable = StatusCode::RANGE_NOT_SATISFIABLE.into_response();
+                    if let Ok(value) = HeaderValue::from_str(&format!("bytes */{total}")) {
+                        unsatisfiable.headers_mut().insert(CONTENT_RANGE, value);
+                    }
+                    return unsatisfiable;
+                }
             }
-            part
-        }
-        Some(Err(())) => {
-            let mut unsatisfiable = StatusCode::RANGE_NOT_SATISFIABLE.into_response();
-            if let Ok(value) = HeaderValue::from_str(&format!("bytes */{total}")) {
-                unsatisfiable.headers_mut().insert(CONTENT_RANGE, value);
-            }
-            return unsatisfiable;
-        }
-    };
-    let headers = response.headers_mut();
-    headers.insert(CONTENT_TYPE, HeaderValue::from_static(content_type));
-    headers.insert(ACCEPT_RANGES, HeaderValue::from_static("bytes"));
-    // Images and the video change rarely, and the video and its poster are
-    // linked with ?v= to force a fresh copy. A day in the browser cache saves
-    // the 8 MB video on every visit.
-    headers.insert(CACHE_CONTROL, HeaderValue::from_static("public, max-age=86400"));
-    response
+        };
+        let out = response.headers_mut();
+        out.insert(CONTENT_TYPE, HeaderValue::from_static(self.content_type));
+        out.insert(ACCEPT_RANGES, HeaderValue::from_static("bytes"));
+        out.insert(CACHE_CONTROL, HeaderValue::from_static(self.cache_control));
+        out.insert(ETAG, etag.clone());
+        response
+    }
+}
+
+/// True when an If-None-Match value names `etag`, or is "*". This check uses
+/// the weak comparison, so W/"x" matches "x".
+fn etag_listed(sent: &str, etag: &HeaderValue) -> bool {
+    let sent = sent.trim();
+    sent == "*" || sent.split(',').map(str::trim)
+        .any(|tag| tag.strip_prefix("W/").unwrap_or(tag).as_bytes() == etag.as_bytes())
 }
 
 /// Reads a `Range: bytes=...` header for a body of `total` bytes. Gives the
