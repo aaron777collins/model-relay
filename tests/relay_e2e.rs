@@ -792,6 +792,71 @@ async fn static_assets_send_cache_control() {
     let _ = std::fs::remove_file(&server.path);
 }
 
+/// T9: every public page and asset answers 200 with its own content type
+/// and the embedded file, byte for byte. Each URL that llms.txt hands to
+/// agents is served too, and the chat window sends a signed-out visitor to
+/// the sign-in page.
+#[tokio::test]
+async fn static_routes_serve_200_with_expected_content_types() {
+    let server = start_server("static-routes", &[]).await;
+    let client = reqwest::Client::builder()
+        .redirect(reqwest::redirect::Policy::none()).build().unwrap();
+    let base = format!("http://127.0.0.1:{}", server.port);
+    let html = "text/html; charset=utf-8";
+    let routes: [(&str, &str, &[u8]); 13] = [
+        ("/", html, include_bytes!("../static/index.html")),
+        ("/download", html, include_bytes!("../static/downloads.html")),
+        ("/download.html", html, include_bytes!("../static/downloads.html")),
+        ("/reset-password", html, include_bytes!("../static/reset.html")),
+        ("/static/relay.js", "text/javascript; charset=utf-8", include_bytes!("../static/relay.js")),
+        ("/static/relay.css", "text/css; charset=utf-8", include_bytes!("../static/relay.css")),
+        ("/static/img/swap-your-tokens.webp", "image/webp",
+         include_bytes!("../static/img/swap-your-tokens.webp")),
+        ("/static/img/token-swap-explainer.mp4", "video/mp4", EXPLAINER_MP4),
+        ("/static/img/logo-light.png", "image/png", include_bytes!("../static/img/logo-light.png")),
+        ("/static/img/logo-dark.png", "image/png", include_bytes!("../static/img/logo-dark.png")),
+        ("/favicon.ico", "image/x-icon", include_bytes!("../static/favicon.ico")),
+        ("/README.md", "text/plain; charset=utf-8", include_bytes!("../README.md")),
+        ("/docs/ADVANCED.md", "text/plain; charset=utf-8", include_bytes!("../docs/ADVANCED.md")),
+    ];
+    for (path, kind, body) in routes {
+        let response = client.get(format!("{base}{path}")).send().await.unwrap();
+        assert_eq!(response.status(), 200, "{path}");
+        assert_eq!(response.headers()[reqwest::header::CONTENT_TYPE], kind, "{path}");
+        assert!(response.bytes().await.unwrap() == body, "{path} is not the embedded file");
+    }
+
+    let health = client.get(format!("{base}/healthz")).send().await.unwrap();
+    assert_eq!(health.status(), 200);
+    assert_eq!(health.headers()[reqwest::header::CONTENT_TYPE], "application/json");
+    let health: Value = health.json().await.unwrap();
+    assert_eq!(health["status"], "ok", "{health}");
+
+    let manifest = client.get(format!("{base}/api/worker-release")).send().await.unwrap();
+    assert_eq!(manifest.status(), 200);
+    assert_eq!(manifest.headers()[reqwest::header::CONTENT_TYPE], "application/json");
+
+    let llms = client.get(format!("{base}/llms.txt")).send().await.unwrap();
+    assert_eq!(llms.status(), 200);
+    assert_eq!(llms.headers()[reqwest::header::CONTENT_TYPE], "text/plain; charset=utf-8");
+    let llms = llms.text().await.unwrap();
+    let linked: Vec<&str> = llms.split_whitespace()
+        .filter_map(|word| word.strip_prefix("https://openmytoken.com"))
+        // /v1 is the API base URL, not a page.
+        .filter(|path| path.starts_with('/') && *path != "/v1")
+        .collect();
+    assert!(linked.len() >= 10, "llms.txt lists the docs and API: {linked:?}");
+    for path in linked {
+        let response = client.get(format!("{base}{path}")).send().await.unwrap();
+        assert_eq!(response.status(), 200, "llms.txt links {path}, which must be served");
+    }
+
+    let chat = client.get(format!("{base}/chat.html")).send().await.unwrap();
+    assert!(chat.status().is_redirection(), "{}", chat.status());
+    assert_eq!(chat.headers()[reqwest::header::LOCATION], "/");
+    let _ = std::fs::remove_file(&server.path);
+}
+
 /// Every embedded asset carries an ETag, so a browser that already has it
 /// gets a body-less 304 instead of the file again. That matters most for
 /// relay.css and relay.js, which are no-cache and checked on every load.
