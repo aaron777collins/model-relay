@@ -29,6 +29,15 @@ fn temp_releases_dir(tag: &str) -> std::path::PathBuf {
     dir
 }
 
+/// Write a release file and backdate it past the release store's settle
+/// window, the way a finished copy looks to the relay.
+fn publish_release(dir: &std::path::Path, name: &str, bytes: &[u8]) {
+    let path = dir.join(name);
+    std::fs::write(&path, bytes).unwrap();
+    let old = std::time::SystemTime::now() - std::time::Duration::from_secs(60);
+    std::fs::File::options().write(true).open(&path).unwrap().set_modified(old).unwrap();
+}
+
 struct Server {
     port: u16,
     path: std::path::PathBuf,
@@ -2190,9 +2199,12 @@ async fn worker_release_manifest_and_binary_serving() {
     // Operator publishes a binary by dropping a file into the directory.
     let payload = b"\x7fELF fake relay-worker binary payload for release tests".to_vec();
     let name = "relay-worker-9.9.9-linux-x86_64";
-    std::fs::write(server.releases.join(name), &payload).unwrap();
-    std::fs::write(server.releases.join("relay-worker-9.9.9-windows-x86_64.exe"), b"win-payload").unwrap();
-    std::fs::write(server.releases.join("notes.txt"), b"not a release").unwrap();
+    publish_release(&server.releases, name, &payload);
+    publish_release(&server.releases, "relay-worker-9.9.9-windows-x86_64.exe", b"win-payload");
+    publish_release(&server.releases, "notes.txt", b"not a release");
+    // A file written a moment ago may still be mid-copy: it is neither
+    // advertised nor served until it settles.
+    std::fs::write(server.releases.join("relay-worker-10.0.0-linux-x86_64"), b"half").unwrap();
 
     let response = client.get(format!("{base}/api/worker-release")).send().await.unwrap();
     assert_eq!(response.status(), 200);
@@ -2220,7 +2232,7 @@ async fn worker_release_manifest_and_binary_serving() {
 
     // Files outside the release set are not servable (allowlist, not a
     // directory listing): unknown names, non-release files, traversal.
-    for bad in ["nope", "notes.txt", "relay-worker-0.0.1-linux-x86_64"] {
+    for bad in ["nope", "notes.txt", "relay-worker-0.0.1-linux-x86_64", "relay-worker-10.0.0-linux-x86_64"] {
         let response = client.get(format!("{base}/releases/{bad}")).send().await.unwrap();
         assert_eq!(response.status(), 404, "{bad}");
     }

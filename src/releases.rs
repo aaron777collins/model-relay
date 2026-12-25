@@ -19,7 +19,7 @@ use std::collections::HashMap;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
-use std::time::SystemTime;
+use std::time::{Duration, SystemTime};
 
 use crate::protocol::PROTOCOL;
 
@@ -290,22 +290,37 @@ impl ReleaseStore {
         &self.dir
     }
 
-    /// List every release binary in the directory (unparsable names skipped).
+    /// List every release binary in the directory. Unparsable names, files
+    /// still being copied in, and entries that cannot be read are skipped, so
+    /// one bad file never hides the rest of the release set.
     pub fn scan(&self) -> std::io::Result<Vec<ReleaseEntry>> {
+        let now = SystemTime::now();
         let mut entries = Vec::new();
         for item in fs::read_dir(&self.dir)? {
-            let item = item?;
-            match item.file_type() {
-                Ok(kind) if kind.is_file() => {}
-                _ => continue,
-            }
+            let Ok(item) = item else { continue };
             let filename = item.file_name().to_string_lossy().to_string();
             let Some((platform, version)) = parse_release_filename(&filename) else {
                 continue;
             };
             let path = item.path();
-            let meta = item.metadata()?;
-            let sha256 = self.sha_for(&path, &meta)?;
+            let meta = match item.metadata() {
+                Ok(meta) if meta.is_file() => meta,
+                Ok(_) => continue,
+                Err(err) => {
+                    tracing::warn!("skipping release {}: {err}", path.display());
+                    continue;
+                }
+            };
+            if !is_settled(&meta, now) {
+                continue;
+            }
+            let sha256 = match self.sha_for(&path, &meta) {
+                Ok(sha) => sha,
+                Err(err) => {
+                    tracing::warn!("skipping release {}: {err}", path.display());
+                    continue;
+                }
+            };
             entries.push(ReleaseEntry { filename, platform, version, sha256, path });
         }
         entries.sort_by(|a, b| a.platform.cmp(&b.platform).then(a.version.cmp(&b.version)));
@@ -367,9 +382,11 @@ impl ReleaseStore {
         Ok(ReleaseManifest { schema: MANIFEST_SCHEMA, latest, protocol: PROTOCOL, targets })
     }
 
-    /// Resolve a requested release filename to its path. Only files currently
-    /// in the scanned release set are servable — this is the allowlist that
-    /// keeps `/releases/{name}` from serving arbitrary files.
+    /// Resolve a requested release filename to its path. Only names the scan
+    /// would publish are servable: a valid release filename for a settled,
+    /// regular file in the directory. This is the allowlist that keeps
+    /// `/releases/{name}` from serving arbitrary files. It does not hash, so a
+    /// download costs one stat rather than a scan of the whole directory.
     pub fn find_file(&self, name: &str) -> Option<PathBuf> {
         if name.is_empty()
             || name.len() > 256
@@ -380,9 +397,29 @@ impl ReleaseStore {
         {
             return None;
         }
-        let entries = self.scan().ok()?;
-        entries.into_iter().find(|entry| entry.filename == name).map(|entry| entry.path)
+        parse_release_filename(name)?;
+        let path = self.dir.join(name);
+        // symlink_metadata, like the scan's DirEntry::metadata, does not
+        // follow links: a symlink is never part of the release set.
+        let meta = fs::symlink_metadata(&path).ok()?;
+        (meta.is_file() && is_settled(&meta, SystemTime::now())).then_some(path)
     }
+}
+
+/// A file modified within this window may still be mid-copy, so it is left
+/// out of the release set until it has been quiet this long. Without it the
+/// manifest could advertise the hash of a half-written binary.
+const SETTLE: Duration = Duration::from_secs(5);
+
+fn is_settled(meta: &fs::Metadata, now: SystemTime) -> bool {
+    let Ok(mtime) = meta.modified() else { return true };
+    let gap = match now.duration_since(mtime) {
+        Ok(age) => age,
+        // An mtime slightly in the future (clock skew) is treated the same
+        // way; one far in the future is not a copy in progress.
+        Err(err) => err.duration(),
+    };
+    gap >= SETTLE
 }
 
 #[cfg(test)]
@@ -560,11 +597,11 @@ mod tests {
     #[test]
     fn store_scans_directory_and_picks_latest_per_platform() {
         let dir = temp_releases_dir("scan");
-        fs::write(dir.join("relay-worker-0.7.0-linux-x86_64"), b"old-linux").unwrap();
-        fs::write(dir.join("relay-worker-0.8.0-linux-x86_64"), b"new-linux").unwrap();
-        fs::write(dir.join("relay-worker-0.7.5-windows-x86_64.exe"), b"win").unwrap();
-        fs::write(dir.join("README.txt"), b"ignored").unwrap();
-        fs::write(dir.join("relay-worker-weird-linux"), b"ignored").unwrap();
+        publish(&dir, "relay-worker-0.7.0-linux-x86_64", b"old-linux");
+        publish(&dir, "relay-worker-0.8.0-linux-x86_64", b"new-linux");
+        publish(&dir, "relay-worker-0.7.5-windows-x86_64.exe", b"win");
+        publish(&dir, "README.txt", b"ignored");
+        publish(&dir, "relay-worker-weird-linux", b"ignored");
 
         let store = ReleaseStore::open(&dir).unwrap();
         let manifest = store.manifest().unwrap();
@@ -604,8 +641,8 @@ mod tests {
         assert!(empty.targets.is_empty());
         assert!(empty.validate().is_ok());
 
-        fs::write(dir.join("relay-worker-0.9.0-linux-x86_64"), b"nine").unwrap();
-        fs::write(dir.join("relay-worker-0.10.0-linux-x86_64"), b"ten").unwrap();
+        publish(&dir, "relay-worker-0.9.0-linux-x86_64", b"nine");
+        publish(&dir, "relay-worker-0.10.0-linux-x86_64", b"ten");
         let manifest = store.manifest().unwrap();
         assert_eq!(manifest.targets.len(), 1);
         assert_eq!(manifest.targets[0].version, "0.10.0");
@@ -613,17 +650,92 @@ mod tests {
         let _ = fs::remove_dir_all(&dir);
     }
 
+    /// Write a release file and backdate it past the settle window, the way a
+    /// finished copy looks to the scanner.
+    fn publish(dir: &Path, name: &str, bytes: &[u8]) {
+        let path = dir.join(name);
+        fs::write(&path, bytes).unwrap();
+        let old = SystemTime::now() - Duration::from_secs(60);
+        fs::File::options().write(true).open(&path).unwrap().set_modified(old).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn store_skips_an_unreadable_file_instead_of_failing_the_manifest() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = temp_releases_dir("unreadable");
+        publish(&dir, "relay-worker-0.8.0-linux-x86_64", b"good");
+        let locked = dir.join("relay-worker-0.9.0-windows-x86_64.exe");
+        publish(&dir, "relay-worker-0.9.0-windows-x86_64.exe", b"locked");
+        fs::set_permissions(&locked, fs::Permissions::from_mode(0o000)).unwrap();
+        if fs::File::open(&locked).is_ok() {
+            // Running as root: permissions do not stop the read, so the case
+            // cannot be set up here.
+            let _ = fs::remove_dir_all(&dir);
+            return;
+        }
+
+        let store = ReleaseStore::open(&dir).unwrap();
+        let manifest = store.manifest().expect("one bad file must not fail the manifest");
+        assert_eq!(manifest.targets.len(), 1);
+        assert_eq!(manifest.targets[0].platform, "linux-x86_64");
+        assert_eq!(manifest.targets[0].sha256, sha256_hex(b"good"));
+        assert!(store.find_file("relay-worker-0.8.0-linux-x86_64").is_some());
+
+        fs::set_permissions(&locked, fs::Permissions::from_mode(0o644)).unwrap();
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn store_ignores_a_file_that_is_still_being_written() {
+        let dir = temp_releases_dir("fresh");
+        publish(&dir, "relay-worker-0.8.0-linux-x86_64", b"settled");
+        // Just written: its mtime is inside the settle window, so it may be a
+        // copy in progress.
+        fs::write(dir.join("relay-worker-0.9.0-linux-x86_64"), b"half-wri").unwrap();
+
+        let store = ReleaseStore::open(&dir).unwrap();
+        let manifest = store.manifest().unwrap();
+        assert_eq!(manifest.targets.len(), 1);
+        assert_eq!(manifest.targets[0].version, "0.8.0");
+        assert_eq!(manifest.latest, "0.8.0");
+        assert!(store.find_file("relay-worker-0.9.0-linux-x86_64").is_none());
+        assert!(store.find_file("relay-worker-0.8.0-linux-x86_64").is_some());
+
+        // Once the copy has settled it is published.
+        publish(&dir, "relay-worker-0.9.0-linux-x86_64", b"half-written-then-done");
+        let manifest = store.manifest().unwrap();
+        assert_eq!(manifest.targets[0].version, "0.9.0");
+        assert_eq!(manifest.targets[0].sha256, sha256_hex(b"half-written-then-done"));
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn find_file_does_not_hash_the_release_set() {
+        let dir = temp_releases_dir("find-no-hash");
+        publish(&dir, "relay-worker-0.8.0-linux-x86_64", b"linux");
+        publish(&dir, "relay-worker-0.8.0-windows-x86_64.exe", b"windows");
+        let store = ReleaseStore::open(&dir).unwrap();
+        assert!(store.find_file("relay-worker-0.8.0-linux-x86_64").is_some());
+        assert!(store.find_file("relay-worker-0.8.0-windows-x86_64.exe").is_some());
+        assert!(store.find_file("relay-worker-0.7.0-linux-x86_64").is_none());
+        let cache = store.sha_cache.lock().unwrap();
+        assert!(cache.is_empty(), "a download lookup hashed {} files", cache.len());
+        drop(cache);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
     #[test]
     fn store_recomputes_hash_when_file_changes() {
         let dir = temp_releases_dir("rehash");
         let name = "relay-worker-0.8.0-linux-x86_64";
-        fs::write(dir.join(name), b"first").unwrap();
+        publish(&dir, name, b"first");
         let store = ReleaseStore::open(&dir).unwrap();
         let first = store.manifest().unwrap();
         assert_eq!(first.targets[0].sha256, sha256_hex(b"first"));
 
         // Replace contents with a different length so (mtime, len) changes.
-        fs::write(dir.join(name), b"second-longer-payload").unwrap();
+        publish(&dir, name, b"second-longer-payload");
         let second = store.manifest().unwrap();
         assert_eq!(second.targets[0].sha256, sha256_hex(b"second-longer-payload"));
         let _ = fs::remove_dir_all(&dir);

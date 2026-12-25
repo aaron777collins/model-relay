@@ -75,6 +75,9 @@ curl -s https://openmytoken.com/api/worker-release | python3 -m json.tool
   (append `.exe` for Windows). Platform key = Rust target `<os>-<arch>`:
   `linux-x86_64`, `windows-x86_64`, `macos-aarch64`, `linux-aarch64`. Other
   filenames in the directory are ignored.
+- A file modified in the last 5 seconds is left out until it settles, so a
+  copy in progress is never advertised with a partial hash. A file the relay
+  cannot read is skipped and logged; the rest of the manifest still works.
 - The highest semver per platform is that platform's target; `latest` is the
   highest across all platforms. Keep older builds on disk or delete them —
   workers only ever move forward.
