@@ -3556,8 +3556,11 @@ impl RelayCore {
         // strikes. A Cancelled frame is just the worker acknowledging the
         // relay's own Cancel (sent after abandon() or the reaper already
         // struck it), and an End with no Headers carried no response, so
-        // neither is evidence of health.
-        let healthy = !abandoned && kind == TerminalKind::End && has_headers && !worker_fault;
+        // neither is evidence of health. A benchmark is the hub's own
+        // request, so only a 2xx answer to it counts: a model refusing it
+        // with a 4xx measured nothing.
+        let healthy = !abandoned && kind == TerminalKind::End && has_headers && !worker_fault
+            && (lease.session.kind == JobKind::Chat || !http_error);
         let succeeded = healthy && !http_error;
         // Why the attempt failed on the worker's side (an Error frame or a
         // worker-fault HTTP error); None when the worker is not to blame.
@@ -6900,6 +6903,48 @@ mod strike_tests {
         assert!(!suspended(&worker));
         assert_eq!(worker.suspensions.load(Ordering::Relaxed), 0);
     }
+
+    /// The worker answers a chat lease with `status` and `body`, then End.
+    async fn answer(core: &Arc<RelayCore>, worker: &WorkerState, lease: &Lease,
+                    status: u16, body: &str) {
+        core.route(&worker.id, WorkerFrame::Headers {
+            id: lease.id.clone(), status, content_type: "application/json".to_string() }).await;
+        core.route(&worker.id, WorkerFrame::Chunk {
+            id: lease.id.clone(), data: STANDARD.encode(body) }).await;
+        core.route(&worker.id, WorkerFrame::End { id: lease.id.clone() }).await;
+    }
+
+    /// A backend that answers 500 failed the job, even though the worker
+    /// ended it with End: a strike and a hang failure, never a success, and
+    /// BAD_STRIKES of them suspend the worker.
+    #[tokio::test]
+    async fn headers_500_then_end_is_a_strike() {
+        let core = fixture("strike-http-500");
+        let worker = attach_worker(&core, "alice", "w1");
+        for round in 1..=BAD_STRIKES {
+            let lease = lease_for(&core, &worker);
+            answer(&core, &worker, &lease, 500, r#"{"error":"internal"}"#).await;
+            assert_eq!(strikes(&worker), round, "a 500 is a strike");
+            assert_eq!(worker.hang_failures.load(Ordering::Relaxed), round);
+        }
+        assert!(suspended(&worker), "{BAD_STRIKES} failed answers suspend the worker");
+    }
+
+    /// A plain 400 is the caller's fault: the backend answered correctly,
+    /// so no strike, however many arrive.
+    #[tokio::test]
+    async fn a_client_400_never_strikes() {
+        let core = fixture("strike-http-400");
+        let worker = attach_worker(&core, "alice", "w1");
+        let too_long = r#"{"error":{"type":"invalid_request_error","message":"the request exceeds the available context size"}}"#;
+        for _ in 0..20 {
+            let lease = lease_for(&core, &worker);
+            answer(&core, &worker, &lease, 400, too_long).await;
+        }
+        assert_eq!(strikes(&worker), 0);
+        assert_eq!(worker.hang_failures.load(Ordering::Relaxed), 0);
+        assert!(!suspended(&worker));
+    }
 }
 
 #[cfg(test)]
@@ -7502,6 +7547,25 @@ mod probe_tests {
         }
     }
 
+    /// A probe is the hub's own request, so its answer never judges the
+    /// worker: a text-only model's clean 400 and an OOM 400 both leave the
+    /// strike count alone (a 2xx does not clear it either).
+    #[tokio::test]
+    async fn a_probe_answer_never_strikes_or_clears_strikes() {
+        let oom = r#"{"error":{"type":"invalid_request_error","message":"cudaMemGetInfo: out of memory"}}"#;
+        let text_only = r#"{"error":{"type":"invalid_request_error","message":"model does not support image inputs"}}"#;
+        for (status, body) in [(400, text_only), (400, oom), (500, ""), (200, "{}")] {
+            let core = fixture(&format!("probe-strike-{status}-{}", body.len()));
+            let (worker, mut cmd) = worker_with_rx(&core);
+            core.note_failure(&worker, "test");
+            core.discover_vision(&worker, false);
+            let id = next_probe(&mut cmd).await.expect("a probe is sent");
+            answer(&core, &worker, &id, status, body).await;
+            assert_eq!(worker.failures.load(Ordering::Relaxed), 1, "{status} {body}");
+            assert_eq!(worker.hang_failures.load(Ordering::Relaxed), 0, "{status} {body}");
+        }
+    }
+
     /// A 503 while the model loads, then the backend's real answer.
     #[tokio::test]
     async fn a_retried_probe_records_the_real_answer() {
@@ -7978,6 +8042,27 @@ mod benchmark_tests {
         core.route(&worker.id, WorkerFrame::End { id }).await;
         assert!(worker.benchmark_tok_s() > 0.0, "the speed is measured on qwen3");
         assert!(next_job(&mut cmd).await.is_none(), "one good benchmark is enough");
+    }
+
+    /// A benchmark the model refused with a 4xx measured nothing, so it is
+    /// no evidence the worker is healthy: its strikes stay. Before, any End
+    /// after Headers cleared them, so a struck worker that refused the
+    /// benchmark looked healthy again.
+    #[tokio::test]
+    async fn a_refused_benchmark_does_not_clear_strikes() {
+        let core = fixture("bench-400-strikes");
+        let (worker, mut cmd) = worker_serving(&core, "w", &["all-minilm"]);
+        core.note_failure(&worker, "test");
+        core.start_benchmark(&worker).await;
+        let (id, _) = next_job(&mut cmd).await.expect("benchmarked");
+        core.route(&worker.id, WorkerFrame::Headers {
+            id: id.clone(), status: 400, content_type: "application/json".to_string() }).await;
+        core.route(&worker.id, WorkerFrame::Chunk { id: id.clone(),
+            data: STANDARD.encode(r#"{"error":"\"all-minilm\" does not support chat"}"#) }).await;
+        core.route(&worker.id, WorkerFrame::End { id }).await;
+        assert!(next_job(&mut cmd).await.is_none(), "no other model to try");
+        assert_eq!(worker.failures.load(Ordering::Relaxed), 1, "a refusal is not a success");
+        assert_eq!(worker.benchmark_tok_s(), 0.0, "nothing was measured");
     }
 
     /// A worker fault (out of memory) is not the model's fault: the

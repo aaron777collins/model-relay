@@ -3490,6 +3490,41 @@ async fn client_error_400_passes_through_without_strike() {
     let _ = std::fs::remove_file(&server.path);
 }
 
+/// HF-1: a caller who keeps sending a request that is too long for the
+/// context gets the backend's 400 every time, and the worker serving it
+/// never takes a strike, so one bad caller cannot take a worker out of
+/// routing.
+#[tokio::test]
+async fn client_400_context_too_long_never_strikes() {
+    let server = start_server("http-fault-context", &[("alice", "alice-password-1")]).await;
+    server.ledger.credit_owner_for_test("alice", 100_000.0);
+    let key = owner_api_key(server.port, "alice", "alice-password-1").await;
+    let jobs = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let payload = r#"{"error":{"type":"invalid_request_error","message":"the request exceeds the available context size, try increasing it"}}"#;
+    let (b_tx, mut b_rx) = mpsc::channel::<()>(1);
+    let w1 = tokio::spawn(http_error_worker(
+        format!("ws://127.0.0.1:{}/worker", server.port), key.clone(),
+        "alice".to_string(), "w1-small".to_string(), "small-model".to_string(),
+        400, payload.to_string(), jobs.clone(), b_tx));
+    b_rx.recv().await.unwrap();
+    wait_for_free_workers(&server, 1).await;
+
+    for round in 0..20 {
+        let (status, body) = chat_status_with_content(
+            server.port, &key, "small-model", &format!("long question {round}")).await;
+        assert_eq!(status, 400, "round {round}: passed through as is: {body}");
+        assert_eq!(body, serde_json::from_str::<Value>(payload).unwrap());
+    }
+    assert_eq!(jobs.load(std::sync::atomic::Ordering::SeqCst), 20, "every request reached it");
+    let small = worker_status(&server, "w1-small");
+    assert_eq!(small["failures"].as_u64(), Some(0), "no strike: {small}");
+    assert_eq!(small["hang_failures"].as_u64(), Some(0), "no hang failure: {small}");
+    assert_eq!(small["suspended_until"].as_u64(), Some(0), "not suspended: {small}");
+
+    w1.abort();
+    let _ = std::fs::remove_file(&server.path);
+}
+
 /// HF-1: a request pinned to an OOM worker cannot fail over, so the
 /// worker's own 400 is delivered in place (body intact). It still counts as
 /// a strike against that worker.
