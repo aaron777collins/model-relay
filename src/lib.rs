@@ -17,3 +17,5 @@ pub mod routing;
 pub mod scheduling;
 pub mod usage;
 pub mod worker_state;
+#[cfg(test)]
+mod test_support;

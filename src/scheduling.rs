@@ -4639,15 +4639,80 @@ mod speed_tests {
 }
 
 #[cfg(test)]
+pub(crate) use test_core::TestCore;
+
+#[cfg(test)]
+mod test_core {
+    use super::*;
+    use crate::test_support::TempDir;
+
+    /// A RelayCore built directly (no spawned tasks) over fresh store files
+    /// in a temp folder of its own, so unit tests can drive it step by step
+    /// and never share a file. The folder is removed when this is dropped.
+    /// It derefs to the `Arc<RelayCore>`.
+    pub(crate) struct TestCore {
+        // Declared before `dir` so it drops first: the stores flush on drop,
+        // then the folder goes.
+        pub core: Arc<RelayCore>,
+        pub dir: TempDir,
+    }
+
+    impl TestCore {
+        pub(crate) fn new(tag: &str) -> Self {
+            Self::with(tag, Arc::new(WorkerStateStore::in_memory()), 0)
+        }
+
+        pub(crate) fn with(
+            tag: &str,
+            worker_state: Arc<WorkerStateStore>,
+            auto_pause_suspensions: u32,
+        ) -> Self {
+            let dir = TempDir::new(&format!("sched-{tag}"));
+            let core = Arc::new(RelayCore {
+                inner: Mutex::new(Core::default()),
+                waiting: AtomicUsize::new(0),
+                cooldown_minutes: AtomicU64::new(0),
+                usage: Arc::new(UsageStore::open(dir.file("usage")).unwrap()),
+                ledger: Arc::new(LedgerStore::open(dir.file("ledger")).unwrap()),
+                exchange: Arc::new(ExchangeStore::open(dir.file("exchange")).unwrap()),
+                availability: Arc::new(AvailabilityStore::open(dir.file("avail")).unwrap()),
+                abuse: Arc::new(AbuseMonitor::open(dir.file("abuse")).unwrap()),
+                worker_state,
+                preempt_cooldown_ms: AtomicU64::new(30_000),
+                comms_tx: mpsc::unbounded_channel().0,
+                failover_attempts: 2,
+                auto_pause_suspensions,
+                changed: Notify::new(),
+            });
+            TestCore { core, dir }
+        }
+    }
+
+    impl std::ops::Deref for TestCore {
+        type Target = Arc<RelayCore>;
+        fn deref(&self) -> &Arc<RelayCore> {
+            &self.core
+        }
+    }
+
+    #[test]
+    fn same_tag_gets_separate_store_files_removed_on_drop() {
+        let a = TestCore::new("same");
+        let b = TestCore::new("same");
+        assert_ne!(a.dir.path(), b.dir.path());
+        a.ledger.record_consumption("bob", 100);
+        a.ledger.flush().unwrap();
+        assert!(a.dir.file("ledger").exists());
+        assert!(!b.dir.file("ledger").exists(), "b sees a's ledger file");
+        let folder = a.dir.path().to_path_buf();
+        drop(a);
+        assert!(!folder.exists(), "the store files outlived the test");
+    }
+}
+
+#[cfg(test)]
 mod timing_tests {
     use super::*;
-
-    fn temp_path(tag: &str) -> std::path::PathBuf {
-        let mut p = std::env::temp_dir();
-        p.push(format!("sched-timing-{tag}-{}.json", std::process::id()));
-        let _ = std::fs::remove_file(&p);
-        p
-    }
 
     #[test]
     fn timing_accumulates_prefill_and_generation() {
@@ -4699,25 +4764,9 @@ mod timing_tests {
         assert!((json["generation_tok_s"].as_f64().unwrap() - 20.0).abs() < 1e-9);
     }
 
-    /// Minimal RelayCore (same shape as the contribution fixture) for driving
-    /// record_stats/status deterministically.
-    fn fixture() -> Arc<RelayCore> {
-        Arc::new(RelayCore {
-            inner: Mutex::new(Core::default()),
-            waiting: AtomicUsize::new(0),
-            cooldown_minutes: AtomicU64::new(0),
-            usage: Arc::new(UsageStore::open(temp_path("usage")).unwrap()),
-            ledger: Arc::new(LedgerStore::open(temp_path("ledger")).unwrap()),
-            exchange: Arc::new(ExchangeStore::open(temp_path("exchange")).unwrap()),
-            availability: Arc::new(AvailabilityStore::open(temp_path("availability")).unwrap()),
-            abuse: Arc::new(AbuseMonitor::open(temp_path("abuse")).unwrap()),
-            worker_state: Arc::new(WorkerStateStore::in_memory()),
-            preempt_cooldown_ms: AtomicU64::new(30_000),
-            comms_tx: mpsc::unbounded_channel().0,
-            failover_attempts: 2,
-            auto_pause_suspensions: 0,
-            changed: Notify::new(),
-        })
+    /// A RelayCore for driving record_stats/status deterministically.
+    fn fixture() -> TestCore {
+        TestCore::new("timing")
     }
 
     #[test]
@@ -4726,22 +4775,7 @@ mod timing_tests {
         // success must eventually be quarantined (paused, like a manual
         // dashboard pause) instead of being re-admitted forever at the
         // backoff ladder's 1h cap. Field case: aaron-pc burned jobs all day.
-        let core = Arc::new(RelayCore {
-            inner: Mutex::new(Core::default()),
-            waiting: AtomicUsize::new(0),
-            cooldown_minutes: AtomicU64::new(0),
-            usage: Arc::new(UsageStore::open(temp_path("usage-ap")).unwrap()),
-            ledger: Arc::new(LedgerStore::open(temp_path("ledger-ap")).unwrap()),
-            exchange: Arc::new(ExchangeStore::open(temp_path("exchange-ap")).unwrap()),
-            availability: Arc::new(AvailabilityStore::open(temp_path("avail-ap")).unwrap()),
-            abuse: Arc::new(AbuseMonitor::open(temp_path("abuse-ap")).unwrap()),
-            worker_state: Arc::new(WorkerStateStore::in_memory()),
-            preempt_cooldown_ms: AtomicU64::new(30_000),
-            comms_tx: mpsc::unbounded_channel().0,
-            failover_attempts: 2,
-            auto_pause_suspensions: 3,
-            changed: Notify::new(),
-        });
+        let core = TestCore::with("auto-pause", Arc::new(WorkerStateStore::in_memory()), 3);
         let (tx, _rx) = mpsc::unbounded_channel();
         let worker = Arc::new(WorkerState::new(
             "w-auto-pause".to_string(), "owner".to_string(), 1,
@@ -4907,43 +4941,18 @@ mod timing_tests {
 mod contribution_tests {
     use super::*;
 
-    fn temp_path(tag: &str) -> std::path::PathBuf {
-        let mut p = std::env::temp_dir();
-        p.push(format!("sched-contrib-{tag}-{}.json", std::process::id()));
-        let _ = std::fs::remove_file(&p);
-        p
-    }
-
     struct Fixture {
-        core: Arc<RelayCore>,
         exchange: Arc<ExchangeStore>,
         availability: Arc<AvailabilityStore>,
+        // Last, so the stores above flush on drop before its folder goes.
+        core: TestCore,
     }
 
-    /// A RelayCore built directly (no spawned tasks) with fresh temp stores —
-    /// unit tests drive admit()/capacity() deterministically.
+    /// Unit tests drive admit()/capacity() deterministically.
     fn fixture(tag: &str) -> Fixture {
-        let ledger = Arc::new(LedgerStore::open(temp_path(&format!("{tag}-ledger"))).unwrap());
-        let exchange = Arc::new(ExchangeStore::open(temp_path(&format!("{tag}-exchange"))).unwrap());
-        let availability = Arc::new(AvailabilityStore::open(temp_path(&format!("{tag}-avail"))).unwrap());
-        let abuse = Arc::new(AbuseMonitor::open(temp_path(&format!("{tag}-abuse"))).unwrap());
-        let usage = Arc::new(UsageStore::open(temp_path(&format!("{tag}-usage"))).unwrap());
-        let core = Arc::new(RelayCore {
-            inner: Mutex::new(Core::default()),
-            waiting: AtomicUsize::new(0),
-            cooldown_minutes: AtomicU64::new(0),
-            usage,
-            ledger,
-            exchange: exchange.clone(),
-            availability: availability.clone(),
-            abuse,
-            worker_state: Arc::new(WorkerStateStore::in_memory()),
-            preempt_cooldown_ms: AtomicU64::new(30_000),
-            comms_tx: mpsc::unbounded_channel().0,
-            failover_attempts: 2,
-            auto_pause_suspensions: 0,
-            changed: Notify::new(),
-        });
+        let core = TestCore::new(&format!("contrib-{tag}"));
+        let exchange = core.exchange.clone();
+        let availability = core.availability.clone();
         Fixture { core, exchange, availability }
     }
 
@@ -4986,8 +4995,7 @@ mod contribution_tests {
         // The request was counted in memory.
         assert_eq!(f.core.usage.snapshot()["key-1"].requests, 1);
         assert!(f.core.ledger.owner("bob").is_some());
-        let file = |store: &str| std::env::temp_dir()
-            .join(format!("sched-contrib-{tag}-{store}-{}.json", std::process::id()));
+        let file = |store: &str| f.core.dir.file(store);
         for store in ["usage", "ledger", "abuse"] {
             assert!(!file(store).exists(), "record_stats wrote the {store} file inline");
         }
@@ -6074,31 +6082,9 @@ mod contribution_tests {
 mod normalization_tests {
     use super::*;
 
-    fn temp_path(tag: &str) -> std::path::PathBuf {
-        let mut p = std::env::temp_dir();
-        p.push(format!("sched-norm-{tag}-{}.json", std::process::id()));
-        let _ = std::fs::remove_file(&p);
-        p
-    }
-
     /// RelayCore with fresh temp stores, for driving record_stats/status.
-    fn fixture(tag: &str) -> Arc<RelayCore> {
-        Arc::new(RelayCore {
-            inner: Mutex::new(Core::default()),
-            waiting: AtomicUsize::new(0),
-            cooldown_minutes: AtomicU64::new(0),
-            usage: Arc::new(UsageStore::open(temp_path(&format!("{tag}-usage"))).unwrap()),
-            ledger: Arc::new(LedgerStore::open(temp_path(&format!("{tag}-ledger"))).unwrap()),
-            exchange: Arc::new(ExchangeStore::open(temp_path(&format!("{tag}-exchange"))).unwrap()),
-            availability: Arc::new(AvailabilityStore::open(temp_path(&format!("{tag}-avail"))).unwrap()),
-            abuse: Arc::new(AbuseMonitor::open(temp_path(&format!("{tag}-abuse"))).unwrap()),
-            worker_state: Arc::new(WorkerStateStore::in_memory()),
-            preempt_cooldown_ms: AtomicU64::new(30_000),
-            comms_tx: mpsc::unbounded_channel().0,
-            failover_attempts: 2,
-            auto_pause_suspensions: 0,
-            changed: Notify::new(),
-        })
+    fn fixture(tag: &str) -> TestCore {
+        TestCore::new(&format!("norm-{tag}"))
     }
 
     /// Attach a worker serving `model` and return it.
@@ -6222,34 +6208,12 @@ mod normalization_tests {
 mod stats_features_tests {
     use super::*;
 
-    fn temp_path(tag: &str) -> std::path::PathBuf {
-        let mut p = std::env::temp_dir();
-        p.push(format!("sched-stats-{tag}-{}.json", std::process::id()));
-        let _ = std::fs::remove_file(&p);
-        p
+    pub(super) fn fixture(tag: &str) -> TestCore {
+        TestCore::new(&format!("stats-{tag}"))
     }
 
-    pub(super) fn fixture(tag: &str) -> Arc<RelayCore> {
-        fixture_with_state(tag, Arc::new(WorkerStateStore::in_memory()))
-    }
-
-    fn fixture_with_state(tag: &str, worker_state: Arc<WorkerStateStore>) -> Arc<RelayCore> {
-        Arc::new(RelayCore {
-            inner: Mutex::new(Core::default()),
-            waiting: AtomicUsize::new(0),
-            cooldown_minutes: AtomicU64::new(0),
-            usage: Arc::new(UsageStore::open(temp_path(&format!("{tag}-usage"))).unwrap()),
-            ledger: Arc::new(LedgerStore::open(temp_path(&format!("{tag}-ledger"))).unwrap()),
-            exchange: Arc::new(ExchangeStore::open(temp_path(&format!("{tag}-exchange"))).unwrap()),
-            availability: Arc::new(AvailabilityStore::open(temp_path(&format!("{tag}-avail"))).unwrap()),
-            abuse: Arc::new(AbuseMonitor::open(temp_path(&format!("{tag}-abuse"))).unwrap()),
-            worker_state,
-            preempt_cooldown_ms: AtomicU64::new(30_000),
-            comms_tx: mpsc::unbounded_channel().0,
-            failover_attempts: 2,
-            auto_pause_suspensions: 0,
-            changed: Notify::new(),
-        })
+    fn fixture_with_state(tag: &str, worker_state: Arc<WorkerStateStore>) -> TestCore {
+        TestCore::with(&format!("stats-{tag}"), worker_state, 0)
     }
 
     pub(super) fn attach_worker(core: &Arc<RelayCore>, owner: &str, name: &str) -> Arc<WorkerState> {
@@ -6622,7 +6586,8 @@ mod stats_features_tests {
     /// stops comes back when it reconnects to the new process.
     #[test]
     fn pause_and_strikes_survive_a_relayd_restart() {
-        let path = temp_path("st05-restart-state");
+        let dir = crate::test_support::TempDir::new("st05-restart-state");
+        let path = dir.file("worker-state");
         let until = epoch() as u64 + 3_600;
         {
             let core = fixture_with_state("st05-restart-a",
@@ -6636,7 +6601,6 @@ mod stats_features_tests {
             Arc::new(WorkerStateStore::open(&path).unwrap()));
         let worker = attach_worker(&core, "alice", "gpu-box");
         assert_bad(&worker, until);
-        let _ = std::fs::remove_file(&path);
     }
 
     /// ST-05: while a reconnect overlaps its old socket, the periodic save
@@ -7713,7 +7677,7 @@ mod queue_tests {
 
     /// A core whose only worker is already busy, so every new chat
     /// request has to queue.
-    async fn busy_core(tag: &str) -> (Arc<RelayCore>, Arc<Lease>) {
+    async fn busy_core(tag: &str) -> (TestCore, Arc<Lease>) {
         let core = fixture(tag);
         attach_worker(&core, "alice", "w1");
         let (session, _rx) = chat_session(false);
