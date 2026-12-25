@@ -159,6 +159,15 @@ async fn wait_for_free_workers(server: &Server, expected: usize) {
     panic!("workers never became free: {}", server.core.status()["workers"]);
 }
 
+/// Wait until exactly `expected` requests are parked waiting for a slot.
+async fn wait_for_waiting(server: &Server, expected: u64) {
+    for _ in 0..200 {
+        if server.core.status()["waiting"].as_u64() == Some(expected) { return; }
+        tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+    }
+    panic!("never saw {expected} waiting requests: {}", server.core.status()["waiting"]);
+}
+
 async fn fake_worker(url: String, bearer: String, owner: String, name: String,
                      models: Vec<String>, contexts: HashMap<String, u64>, content: String,
                      ready: mpsc::Sender<()>) {
@@ -3210,11 +3219,17 @@ async fn owner_preemption_gives_freed_slot_to_owner_not_waiters() {
             chat_status_with_content(port, &key, "ph-model", "hi").await
         }));
     }
-    tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+    wait_for_waiting(&server, 3).await;
     // bob (the machine owner) recalls his machine.
     let (status, body) = chat_status_with_content(server.port, &bob_key, "ph-model", "hi").await;
     assert_eq!(status, 200, "the owner's request is served after the recall");
     assert_eq!(body["choices"][0]["message"]["content"], "served by bumpable");
+    // The freed slot went to the owner, not the parked guests: the next job
+    // bob's node saw after alice's is bob's own.
+    let next = tokio::time::timeout(std::time::Duration::from_secs(2), seen_rx.recv()).await
+        .expect("bob's job reaches his node").expect("job id");
+    assert_eq!(body["id"], format!("chatcmpl-{next}"),
+        "a parked guest's job reached bob's node before bob's own");
 
     // The preempted caller gets the retryable 503 preempted.
     let (alice_status, alice_body) = tokio::time::timeout(
@@ -3223,17 +3238,6 @@ async fn owner_preemption_gives_freed_slot_to_owner_not_waiters() {
     assert_eq!(alice_status, 503);
     assert_eq!(alice_body["error"]["code"], "preempted");
 
-    // The freed slot went to the owner, not the parked guests: none of them
-    // completed within a second of bob being served.
-    for guest in &mut guests {
-        match tokio::time::timeout(std::time::Duration::from_secs(1), guest).await {
-            Err(_) => {} // still pending — the guest did not steal the slot
-            Ok(done) => {
-                let (status, body) = done.expect("guest join");
-                panic!("a parked guest stole the freed slot: status {status}, body {body}");
-            }
-        }
-    }
     for guest in guests {
         guest.abort();
     }
