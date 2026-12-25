@@ -4345,6 +4345,159 @@ async fn read_partial_answer(ending: Ending, sse: bool) -> (String, bool) {
     (String::from_utf8_lossy(&text).into_owned(), aborted)
 }
 
+/// The event stream `sse_worker` sends for every real chat job: a role
+/// chunk, three content chunks, a finish chunk, the usage tail a client
+/// that set stream_options.include_usage gets, and [DONE].
+fn sse_answer() -> String {
+    let mut text = String::new();
+    for event in [
+        serde_json::json!({ "choices": [{ "index": 0, "delta": { "role": "assistant" } }] }),
+        serde_json::json!({ "choices": [{ "index": 0, "delta": { "content": "Hel" } }] }),
+        serde_json::json!({ "choices": [{ "index": 0, "delta": { "content": "lo" } }] }),
+        serde_json::json!({ "choices": [{ "index": 0, "delta": { "content": " world" } }] }),
+        serde_json::json!({ "choices": [{ "index": 0, "delta": {}, "finish_reason": "stop" }] }),
+        serde_json::json!({ "choices": [],
+            "usage": { "prompt_tokens": 12, "completion_tokens": 3, "total_tokens": 15 } }),
+    ] {
+        text.push_str(&format!("data: {event}\n\n"));
+    }
+    text.push_str("data: [DONE]\n\n");
+    text
+}
+
+/// Fake worker that answers every real chat job with `sse_answer()`, cut
+/// into 13-byte Chunk frames so events straddle frames, then a Stats frame
+/// (12 prompt tokens, 3 completion tokens) and End. Benchmarks and vision
+/// probes are answered at once, so registration settles.
+async fn sse_worker(url: String, bearer: String, owner: String, name: String, model: String,
+                    ready: mpsc::Sender<()>) {
+    let mut request = url.into_client_request().unwrap();
+    request.headers_mut().insert("Authorization",
+        HeaderValue::from_str(&format!("Bearer {bearer}")).unwrap());
+    let Ok((mut ws, _response)) = connect_async(request).await else { return };
+    let register = WorkerFrame::Register {
+        protocol: PROTOCOL, owner, name, slots: 1, models: vec![model],
+        contexts: HashMap::new(), vision: HashMap::new(),
+        version: Some("0.8.3-test".to_string()),
+    };
+    if ws.send(Message::text(serde_json::to_string(&register).unwrap())).await.is_err() {
+        return;
+    }
+    let mut registered = false;
+    loop {
+        let text = match ws.next().await {
+            Some(Ok(Message::Text(text))) => text,
+            Some(Ok(Message::Ping(payload))) => {
+                if ws.send(Message::Pong(payload)).await.is_err() { return; }
+                continue;
+            }
+            Some(Ok(Message::Close(_))) | None | Some(Err(_)) => return,
+            Some(Ok(_)) => continue,
+        };
+        let frames = match serde_json::from_str::<ServerFrame>(&text) {
+            Ok(ServerFrame::Registered { .. }) if !registered => {
+                registered = true;
+                let _ = ready.send(()).await;
+                continue;
+            }
+            Ok(ServerFrame::Job { id, body }) => {
+                let max_tokens = body.get("max_tokens").and_then(Value::as_u64);
+                if max_tokens == Some(8) {
+                    let probe = serde_json::json!({ "error": {
+                        "message": "model does not support image inputs",
+                        "type": "invalid_request_error" } });
+                    vec![
+                        WorkerFrame::Headers { id: id.clone(), status: 400,
+                            content_type: "application/json".to_string() },
+                        WorkerFrame::Chunk { id: id.clone(),
+                            data: STANDARD.encode(probe.to_string().as_bytes()) },
+                        WorkerFrame::End { id },
+                    ]
+                } else if max_tokens == Some(BENCHMARK_TOKENS as u64) {
+                    completion_frames(&id, "ok")
+                } else {
+                    let mut frames = vec![WorkerFrame::Headers { id: id.clone(), status: 200,
+                        content_type: "text/event-stream".to_string() }];
+                    frames.extend(sse_answer().as_bytes().chunks(13).map(|piece|
+                        WorkerFrame::Chunk { id: id.clone(), data: STANDARD.encode(piece) }));
+                    frames.push(WorkerFrame::Stats { id: id.clone(), tokens: 3, seconds: 0.2,
+                        prompt_tokens: Some(12), cached_tokens: None, ttft_secs: Some(0.05) });
+                    frames.push(WorkerFrame::End { id });
+                    frames
+                }
+            }
+            _ => continue,
+        };
+        for frame in frames {
+            if ws.send(Message::text(serde_json::to_string(&frame).unwrap())).await.is_err() {
+                return;
+            }
+        }
+    }
+}
+
+/// T9: a successful stream: true request through the hub. Every byte of
+/// the worker's event stream reaches the client unchanged and in order,
+/// although its events straddle Chunk frames, the stream ends with [DONE],
+/// the usage the worker reported is recorded against the caller's key, and
+/// the slot is free again.
+#[tokio::test]
+async fn sse_stream_success_passes_every_chunk_in_order_and_records_usage() {
+    let server = start_server("sse-success", &[("alice", "alice-password-1")]).await;
+    server.ledger.credit_owner_for_test("alice", 100_000.0);
+    let key = owner_api_key(server.port, "alice", "alice-password-1").await;
+    let (ready_tx, mut ready_rx) = mpsc::channel(1);
+    let worker = tokio::spawn(sse_worker(format!("ws://127.0.0.1:{}/worker", server.port),
+        key.clone(), "alice".to_string(), "w-sse".to_string(), "sse-model".to_string(), ready_tx));
+    ready_rx.recv().await.unwrap();
+    wait_for_free_workers(&server, 1).await;
+
+    let response = reqwest::Client::new()
+        .post(format!("http://127.0.0.1:{}/v1/chat/completions", server.port))
+        .bearer_auth(&key)
+        .json(&serde_json::json!({
+            "model": "sse-model",
+            "messages": [{ "role": "user", "content": "say hello" }],
+            "stream": true,
+            "stream_options": { "include_usage": true },
+        }))
+        .send().await.unwrap();
+    assert_eq!(response.status(), 200);
+    let kind = response.headers()[reqwest::header::CONTENT_TYPE].to_str().unwrap().to_string();
+    assert!(kind.starts_with("text/event-stream"), "{kind}");
+    let text = tokio::time::timeout(std::time::Duration::from_secs(5), response.text()).await
+        .expect("the stream ends").unwrap();
+    assert_eq!(text, sse_answer(), "the client gets the worker's stream byte for byte");
+
+    let content: String = text.lines()
+        .filter_map(|line| line.strip_prefix("data: "))
+        .filter_map(|payload| serde_json::from_str::<Value>(payload).ok())
+        .filter_map(|event| event["choices"][0]["delta"]["content"].as_str().map(str::to_string))
+        .collect();
+    assert_eq!(content, "Hello world", "the content chunks arrive in order");
+    assert!(text.ends_with("data: [DONE]\n\n"));
+
+    let cookie = dashboard_cookie(server.port).await;
+    let mut usage = Value::Null;
+    for _ in 0..40 {
+        let status: Value = reqwest::Client::new()
+            .get(format!("http://127.0.0.1:{}/api/status", server.port))
+            .header("Cookie", &cookie).send().await.unwrap().json().await.unwrap();
+        usage = status["keys"].as_array().unwrap().iter()
+            .find(|k| k["owner"] == "alice").cloned().unwrap();
+        if usage["requests"] == 1 && worker_status(&server, "w-sse")["busy"] == 0 { break; }
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+    }
+    assert_eq!(usage["requests"], 1, "{usage}");
+    assert_eq!(usage["prompt_tokens"], 12, "{usage}");
+    assert_eq!(usage["completion_tokens"], 3, "{usage}");
+    assert_eq!(worker_status(&server, "w-sse")["busy"], 0, "the slot is free again");
+    assert_eq!(server.core.status()["counts"]["succeeded"], 1);
+
+    worker.abort();
+    let _ = std::fs::remove_file(&server.path);
+}
+
 /// HF-5, control: a complete answer ends cleanly, with no error event.
 #[tokio::test]
 async fn complete_stream_ends_cleanly() {
