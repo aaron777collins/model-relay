@@ -100,7 +100,8 @@ curl https://openmytoken.com/v1/chat/completions \
 Optional path prefixes (combine, any order, at most two): `/fast/` prefer the
 fastest workers, `/slow/` prefer the leisurely ones, and a context floor like
 `/256k/` or `/1m/` only routes to workers advertising at least that context.
-The `x-relay-preference` header overrides `fast`/`slow`.
+The `x-relay-preference` header (`fast` or `slow`; `fastest` and `slowest`
+also work) overrides the `/fast/` or `/slow/` prefix.
 
 ## Features
 

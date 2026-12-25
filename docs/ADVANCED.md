@@ -34,7 +34,7 @@ Contents:
 
 Optional request headers:
 
-- `x-relay-preference: fastest|slowest` — override pool preference.
+- `x-relay-preference: fast|slow` (or `fastest|slowest`): override the `/fast/` or `/slow/` path prefix. Other values are ignored.
 
 Vision routing is automatic: any message whose `content` is an array containing
 an `image_url` part marks the request as needing a vision-capable worker. The

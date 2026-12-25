@@ -49,14 +49,15 @@ impl Drop for SessionGuard {
     }
 }
 
+/// The `x-relay-preference` header overrides the `/fast/` or `/slow/` path
+/// prefix. It takes the prefix words (`fast`, `slow`) or the long forms
+/// (`fastest`, `slowest`); any other value is ignored.
 fn preference_for(headers: &HeaderMap, options: RouteOptions) -> String {
     if let Some(value) = headers.get("x-relay-preference").and_then(|v| v.to_str().ok()) {
-        let value = value.trim().to_ascii_lowercase();
-        if value == SPEED_SLOWEST {
-            return SPEED_SLOWEST.to_string();
-        }
-        if value == SPEED_FASTEST {
-            return SPEED_FASTEST.to_string();
+        match value.trim().to_ascii_lowercase().as_str() {
+            "slow" | SPEED_SLOWEST => return SPEED_SLOWEST.to_string(),
+            "fast" | SPEED_FASTEST => return SPEED_FASTEST.to_string(),
+            _ => {}
         }
     }
     if options.slowest {
@@ -469,6 +470,28 @@ async fn decision_response(state: &AppState, session: &Session, mut lease: Arc<L
 mod tests {
     use super::*;
     use serde_json::json;
+
+    fn preference_with_header(value: &str, options: RouteOptions) -> String {
+        let mut headers = HeaderMap::new();
+        headers.insert("x-relay-preference", value.parse().unwrap());
+        preference_for(&headers, options)
+    }
+
+    #[test]
+    fn preference_header_accepts_the_path_prefix_words() {
+        let default = RouteOptions::default();
+        assert_eq!(preference_with_header("slow", default), SPEED_SLOWEST);
+        assert_eq!(preference_with_header("fast", default), SPEED_FASTEST);
+        assert_eq!(preference_with_header("slowest", default), SPEED_SLOWEST);
+        assert_eq!(preference_with_header("fastest", default), SPEED_FASTEST);
+        assert_eq!(preference_with_header(" SLOW ", default), SPEED_SLOWEST);
+        // The header overrides the path prefix.
+        let slow_path = RouteOptions { slowest: true, ..default };
+        assert_eq!(preference_with_header("fast", slow_path), SPEED_FASTEST);
+        // An unknown value falls back to the path prefix.
+        assert_eq!(preference_with_header("medium", slow_path), SPEED_SLOWEST);
+        assert_eq!(preference_with_header("medium", default), SPEED_FASTEST);
+    }
 
     #[test]
     fn derived_key_is_stable_for_appends() {
