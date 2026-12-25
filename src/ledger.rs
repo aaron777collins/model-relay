@@ -1040,6 +1040,7 @@ impl Drop for LedgerStore {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::test_support::TempDir;
     use std::fs;
     use std::sync::{Mutex, OnceLock};
 
@@ -1052,9 +1053,35 @@ mod tests {
             .unwrap_or_else(|e| e.into_inner())
     }
 
-    fn temp_store(name: &str) -> LedgerStore {
-        let path = std::env::temp_dir().join(format!("ledger-test-{name}-{}.json", now() as u64));
-        LedgerStore::open(path).unwrap()
+    /// A LedgerStore over a file in its own temp folder, removed on drop.
+    /// It derefs to the store.
+    struct TempLedger {
+        // Declared before `_dir` so it flushes on drop before the folder goes.
+        store: LedgerStore,
+        _dir: TempDir,
+    }
+
+    impl std::ops::Deref for TempLedger {
+        type Target = LedgerStore;
+        fn deref(&self) -> &LedgerStore {
+            &self.store
+        }
+    }
+
+    fn temp_store(name: &str) -> TempLedger {
+        let dir = TempDir::new(&format!("ledger-{name}"));
+        TempLedger { store: LedgerStore::open(dir.file("ledger")).unwrap(), _dir: dir }
+    }
+
+    /// Two tests that pick the same name must not share a ledger file. The
+    /// name used to be the name plus the time in whole seconds.
+    #[test]
+    fn temp_stores_with_the_same_name_do_not_share_a_file() {
+        let first = temp_store("same-name");
+        first.record_job("alice", 1000, 20.0, 50.0, None);
+        first.flush().unwrap();
+        let second = temp_store("same-name");
+        assert!(second.owner("alice").is_none(), "the second store read the first one's file");
     }
 
     /// An empty f64 sum in Rust is -0.0; the dashboard total must be a
@@ -1221,8 +1248,8 @@ mod tests {
     fn legacy_day_buckets_fall_back_to_raw_seconds() {
         // A ledger written before eff_seconds existed must still produce a
         // bar (from raw tokens/seconds), and new records blend on top.
-        let path = std::env::temp_dir()
-            .join(format!("ledger-legacy-{}.json", now() as u64));
+        let dir = TempDir::new("ledger-legacy");
+        let path = dir.file("ledger");
         let legacy = serde_json::json!({
             "owners": {},
             "days": {
@@ -1238,7 +1265,6 @@ mod tests {
         store.record_job("alice", 500, 10.0, 50.0, None);
         let bar = store.bar().unwrap();
         assert!((bar - 50.0).abs() < 0.01, "blended bar={bar}");
-        let _ = std::fs::remove_file(&path);
     }
 
     #[test]
@@ -1285,8 +1311,8 @@ mod tests {
         // concurrently; set, read, restore.
         let _guard = env_lock();
         unsafe { std::env::set_var("RELAY_RESERVE_RATIO", "0.5") };
-        let path = std::env::temp_dir()
-            .join(format!("ledger-reserve-env-{}.json", now() as u64));
+        let dir = TempDir::new("ledger-reserve-env");
+        let path = dir.file("ledger");
         let store = LedgerStore::open(&path).unwrap();
         assert!((store.reserve_ratio() - 0.5).abs() < 0.001);
         store.record_job("alice", 1000, 20.0, 50.0, None);
@@ -1294,7 +1320,6 @@ mod tests {
         // 50% reserve, 5% trial slice: locked = 1000 * 0.5 * 0.95 = 475.
         assert!((alice.locked - 475.0).abs() < 1.0, "locked={}", alice.locked);
         unsafe { std::env::remove_var("RELAY_RESERVE_RATIO") };
-        let _ = std::fs::remove_file(&path);
     }
 
     #[test]
@@ -1313,8 +1338,8 @@ mod tests {
     /// worker socket loop. They now change memory only until a flush.
     #[test]
     fn mutations_stay_in_memory_until_flush() {
-        let path = std::env::temp_dir()
-            .join(format!("ledger-deferred-{}-{}.json", std::process::id(), now() as u64));
+        let dir = TempDir::new("ledger-deferred");
+        let path = dir.file("ledger");
         let store = LedgerStore::open(&path).unwrap();
         store.record_job("alice", 1000, 20.0, 50.0, None);
         store.record_model_stats("m", 1000, 20.0);
@@ -1328,15 +1353,14 @@ mod tests {
         assert!(reopened.owner("alice").is_some());
         assert_eq!(reopened.consumption_30d("bob"), 1000);
         drop(reopened);
-        let _ = fs::remove_file(&path);
     }
 
     // A ledger cut short by a power cut used to stop relayd from starting.
     // It now falls back to the copy kept by the previous write.
     #[test]
     fn a_corrupt_ledger_opens_from_its_backup() {
-        let path = std::env::temp_dir().join(format!("ledger-backup-{}.json", std::process::id()));
-        let _ = fs::remove_file(crate::persist::backup_path(&path));
+        let dir = TempDir::new("ledger-backup");
+        let path = dir.file("ledger");
         let store = LedgerStore::open(&path).unwrap();
         store.record_job("alice", 1000, 20.0, 50.0, None);
         store.flush().unwrap();
@@ -1352,9 +1376,6 @@ mod tests {
         fs::write(&path, b"{").unwrap();
         fs::write(crate::persist::backup_path(&path), b"{").unwrap();
         assert!(LedgerStore::open(&path).is_err());
-        for leftover in [path.clone(), crate::persist::backup_path(&path)] {
-            let _ = fs::remove_file(leftover);
-        }
     }
 
     // A ledger that could not be saved used to fail with no log line, so a
@@ -1363,8 +1384,8 @@ mod tests {
     // directory can be written again.
     #[test]
     fn a_ledger_that_cannot_be_saved_is_reported_and_saved_later() {
-        let blocker = std::env::temp_dir().join(format!("ledger-unwritable-{}", std::process::id()));
-        let _ = fs::remove_dir_all(&blocker);
+        let dir = TempDir::new("ledger-unwritable");
+        let blocker = dir.path().join("blocker");
         fs::write(&blocker, b"").unwrap();
         let path = blocker.join("ledger.json");
         let store = LedgerStore::open(&path).unwrap();
@@ -1378,13 +1399,12 @@ mod tests {
         let reopened = LedgerStore::open(&path).unwrap();
         assert!(reopened.owner("alice").unwrap().credits > 0.0, "credits lost");
         drop(reopened);
-        fs::remove_dir_all(&blocker).unwrap();
     }
 
     #[test]
     fn persistence_roundtrip() {
-        let path = std::env::temp_dir()
-            .join(format!("ledger-persist-{}.json", now() as u64));
+        let dir = TempDir::new("ledger-persist");
+        let path = dir.file("ledger");
         {
             let store = LedgerStore::open(&path).unwrap();
             store.record_job("alice", 1000, 20.0, 50.0, None);
@@ -1393,7 +1413,6 @@ mod tests {
         let alice = store.owner("alice").unwrap();
         assert!(alice.credits > 0.0, "credits lost across reload");
         assert!(store.bar().is_some());
-        let _ = fs::remove_file(&path);
     }
 
     #[test]
@@ -1430,8 +1449,8 @@ mod tests {
         // Shorten the window via env so the expiry is observable.
         let _guard = env_lock();
         unsafe { std::env::set_var("RELAY_SURPLUS_FRESHNESS_SECS", "1") };
-        let path = std::env::temp_dir()
-            .join(format!("ledger-fresh-env-{}.json", now() as u64));
+        let dir = TempDir::new("ledger-fresh-env");
+        let path = dir.file("ledger");
         let store = LedgerStore::open(&path).unwrap();
         assert!((store.freshness_secs() - 1.0).abs() < 0.001);
         store.record_job("alice", 100, 5.0, 20.0, None);
@@ -1439,13 +1458,12 @@ mod tests {
         std::thread::sleep(std::time::Duration::from_millis(1200));
         assert!(!store.is_fresh("alice"), "rights must expire after the window");
         unsafe { std::env::remove_var("RELAY_SURPLUS_FRESHNESS_SECS") };
-        let _ = std::fs::remove_file(&path);
     }
 
     #[test]
     fn owner_day_buckets_persist_across_reload() {
-        let path = std::env::temp_dir()
-            .join(format!("ledger-ownerdays-{}.json", now() as u64));
+        let dir = TempDir::new("ledger-ownerdays");
+        let path = dir.file("ledger");
         {
             let store = LedgerStore::open(&path).unwrap();
             store.record_job("alice", 700, 14.0, 50.0, None);
@@ -1453,7 +1471,6 @@ mod tests {
         let store = LedgerStore::open(&path).unwrap();
         assert_eq!(store.contribution_30d("alice"), 700);
         assert!(store.is_fresh("alice"));
-        let _ = fs::remove_file(&path);
     }
     #[test]
     fn consumption_sums_per_owner() {
@@ -1730,8 +1747,8 @@ mod tests {
 
     #[test]
     fn model_stats_persist_across_reload() {
-        let path = std::env::temp_dir()
-            .join(format!("ledger-modeldays-{}.json", now() as u64));
+        let dir = TempDir::new("ledger-modeldays");
+        let path = dir.file("ledger");
         {
             let store = LedgerStore::open(&path).unwrap();
             seed_model(&store, "m", 6, 1000, 80.0);
@@ -1742,15 +1759,14 @@ mod tests {
         assert!((avg - 80.0).abs() < 1e-9, "avg={avg}");
         let ratio = store.normalization_ratio("m");
         assert!((ratio - 1.25).abs() < 1e-9, "ratio={ratio}");
-        let _ = fs::remove_file(&path);
     }
 
     #[test]
     fn old_ledger_without_model_days_opens_fine() {
         // A ledger written before model_days existed must open (serde
         // default = empty map) and behave as a no-op.
-        let path = std::env::temp_dir()
-            .join(format!("ledger-oldmodel-{}.json", now() as u64));
+        let dir = TempDir::new("ledger-oldmodel");
+        let path = dir.file("ledger");
         let legacy = serde_json::json!({
             "owners": {},
             "days": { "2026-12-15": { "tokens": 1000, "seconds": 20.0 } }
@@ -1760,7 +1776,6 @@ mod tests {
         assert!(store.model_avg_speed("anything").is_none());
         assert_eq!(store.normalization_ratio("anything"), 1.0);
         assert!(store.models_snapshot().is_empty());
-        let _ = fs::remove_file(&path);
     }
 
     #[test]
@@ -1830,8 +1845,8 @@ mod tests {
     fn baseline_model_env_override() {
         let _guard = env_lock();
         unsafe { std::env::set_var("RELAY_BASELINE_MODEL", "custom-baseline") };
-        let path = std::env::temp_dir()
-            .join(format!("ledger-baseline-env-{}.json", now() as u64));
+        let dir = TempDir::new("ledger-baseline-env");
+        let path = dir.file("ledger");
         let store = LedgerStore::open(&path).unwrap();
         assert_eq!(store.baseline_model(), "custom-baseline");
         // Empty env falls back to the default, never disables normalization.
@@ -1839,7 +1854,6 @@ mod tests {
         let store2 = LedgerStore::open(&path).unwrap();
         assert_eq!(store2.baseline_model(), DEFAULT_BASELINE_MODEL);
         unsafe { std::env::remove_var("RELAY_BASELINE_MODEL") };
-        let _ = fs::remove_file(&path);
     }
 
     /// Fill both consumption maps for `owner` with one bucket per day for
@@ -1888,8 +1902,8 @@ mod tests {
     /// A ledger saved before the trim existed is cleaned up on open (ST-14).
     #[test]
     fn consumption_history_is_trimmed_on_open() {
-        let path = std::env::temp_dir()
-            .join(format!("ledger-test-consumption-open-{}.json", now() as u64));
+        let dir = TempDir::new("ledger-test-consumption-open");
+        let path = dir.file("ledger");
         let store = LedgerStore::open(&path).unwrap();
         seed_consumption_history(&store, "alice", 0..200);
         store.file.mark_dirty();
@@ -1908,7 +1922,6 @@ mod tests {
         }
         assert_eq!(reopened.consumption_30d("alice"), 30);
         drop(reopened);
-        let _ = fs::remove_file(&path);
     }
 }
 

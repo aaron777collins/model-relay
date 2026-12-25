@@ -465,11 +465,8 @@ impl Drop for AbuseMonitor {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::test_support::TempDir;
     use std::fs;
-
-    fn temp_path(name: &str) -> std::path::PathBuf {
-        std::env::temp_dir().join(format!("abuse-test-{name}-{}.json", now() as u64))
-    }
 
     #[test]
     fn reciprocal_pair_flagged_once() {
@@ -631,8 +628,8 @@ mod tests {
     /// memory only until a flush.
     #[test]
     fn feed_calls_stay_in_memory_until_flush() {
-        let path = temp_path("deferred");
-        let _ = fs::remove_file(&path);
+        let dir = TempDir::new("abuse-deferred");
+        let path = dir.file("abuse");
         let m = AbuseMonitor::open(&path).unwrap();
         for i in 0..100 {
             m.note_exchange("a", "b", 1.0, now());
@@ -647,13 +644,13 @@ mod tests {
         assert_eq!(reopened.summary().self_service_count, 100);
         assert_eq!(reopened.summary().duplicate_count, 100);
         drop(reopened);
-        let _ = fs::remove_file(&path);
     }
 
     // Statistics must never stop relayd from starting.
     #[test]
     fn a_corrupt_abuse_file_starts_empty() {
-        let path = temp_path("corrupt");
+        let dir = TempDir::new("abuse-corrupt");
+        let path = dir.file("abuse");
         fs::write(&path, b"").unwrap();
         let m = AbuseMonitor::open(&path).expect("a corrupt abuse file must not block startup");
         assert!(m.flags().is_empty());
@@ -662,7 +659,8 @@ mod tests {
 
     #[test]
     fn persistence_roundtrip() {
-        let path = temp_path("persist");
+        let dir = TempDir::new("abuse-persist");
+        let path = dir.file("abuse");
         let t0 = now();
         {
             let m = AbuseMonitor::open(&path).unwrap();
@@ -696,7 +694,6 @@ mod tests {
         m.note_exchange("a", "b", 1_200.0, t0 + 2.0);
         m.note_exchange("b", "a", 1_200.0, t0 + 2.0);
         assert_eq!(m.flags().len(), 2);
-        let _ = fs::remove_file(&path);
     }
 
     #[test]
@@ -704,7 +701,8 @@ mod tests {
         // abuse.json written by a pre-fix build: per-event self_service
         // flags must be dropped on load; the counter survives; real signals
         // are untouched.
-        let path = temp_path("legacy");
+        let dir = TempDir::new("abuse-legacy");
+        let path = dir.file("abuse");
         let t = now();
         let data = serde_json::json!({
             "owners": {},
@@ -726,6 +724,5 @@ mod tests {
         assert_eq!(flags.len(), 1, "legacy self_service flag dropped on load");
         assert_eq!(flags[0].kind, "replay_attempt");
         assert_eq!(flags[0].subject, "ex-1");
-        let _ = fs::remove_file(&path);
     }
 }
