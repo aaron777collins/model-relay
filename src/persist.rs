@@ -488,12 +488,20 @@ mod tests {
         let path = blocker.join("store.json");
         let logs = Captured::default();
         tracing::subscriber::with_default(logs.subscriber(), || {
+            // tracing caches, per callsite and process-wide, whether anyone
+            // listens. Another test thread can register this file's log
+            // callsites (with no subscriber) at the same moment this one
+            // installs its own, and the "never" verdict sticks, so the
+            // INFO line went missing about 1 run in 9 under load. Rebuild
+            // the cache now that this thread's subscriber is in place.
+            tracing::callsite::rebuild_interest_cache();
             for _ in 0..3 {
                 assert!(write_json(&path, &1).is_err());
             }
             assert!(failing_files().contains(&path));
             assert!(!persistence_ok());
             fs::remove_file(&blocker).unwrap();
+            tracing::callsite::rebuild_interest_cache();
             write_json(&path, &2).unwrap();
         });
         assert!(!failing_files().contains(&path), "a write that works clears the failure");
