@@ -49,14 +49,13 @@
 //! Mutations change memory only. The shared saver (`crate::persist`) writes
 //! the file, which can reach tens of MB, every few seconds off the runtime.
 
-use std::fs;
 use std::path::Path;
 use std::sync::Mutex;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use serde::{Deserialize, Serialize};
 
-use crate::persist::{Flush, JsonFile};
+use crate::persist::{self, Flush, IfUnreadable, JsonFile};
 
 /// Default rolling window length in seconds (7 days).
 pub const AVAILABILITY_WINDOW_SECS_DEFAULT: f64 = 604_800.0;
@@ -232,9 +231,7 @@ impl AvailabilityStore {
             max_segments,
             inner: Mutex::new(Inner::default()),
         };
-        if path.exists() {
-            let text = fs::read_to_string(&path)?;
-            let mut data: AvailData = serde_json::from_str(&text)?;
+        if let Some(mut data) = persist::load_json::<AvailData>(&path, IfUnreadable::StartEmpty)? {
             // Backfill first_seen from the stored segments for stores written
             // before first_seen existed (or any gap): earliest eligible time
             // per owner is the tenure anchor.
@@ -588,6 +585,7 @@ impl Drop for AvailabilityStore {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::fs;
     use std::sync::{Mutex, OnceLock};
 
     /// Serializes the tests that mutate process-wide env vars so they cannot
@@ -874,6 +872,22 @@ mod tests {
     }
 
     // 13. Closed and open segments survive a reopen; scores stay consistent.
+    // Statistics must never stop relayd from starting.
+    #[test]
+    fn a_corrupt_availability_file_starts_empty() {
+        let path = temp_path("corrupt");
+        fs::write(&path, b"{").unwrap();
+        let store = AvailabilityStore::open_with_config(
+            &path,
+            AVAILABILITY_WINDOW_SECS_DEFAULT,
+            DISCONNECT_GRACE_SECS_DEFAULT,
+            AVAILABILITY_MAX_SEGMENTS,
+        )
+        .expect("a corrupt availability file must not block startup");
+        assert_eq!(store.segment_count(), 0);
+        assert!(!path.exists(), "the bad file must be moved aside");
+    }
+
     #[test]
     fn persistence_roundtrip() {
         let path = temp_path("persist");

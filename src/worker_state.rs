@@ -13,14 +13,13 @@
 //! same deferred atomic write as the other stores (`crate::persist`).
 
 use std::collections::HashMap;
-use std::fs;
 use std::path::Path;
 use std::sync::Mutex;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use serde::{Deserialize, Serialize};
 
-use crate::persist::{Flush, JsonFile};
+use crate::persist::{self, Flush, IfUnreadable, JsonFile};
 
 /// Strikes, suspension and hang failures are restored only from a record
 /// this recent. Older ones describe a machine that has had a day to be
@@ -81,9 +80,7 @@ impl WorkerStateStore {
     pub fn open(path: impl AsRef<Path>) -> Result<Self, std::io::Error> {
         let path = path.as_ref();
         let store = Self { file: JsonFile::new(path), inner: Mutex::new(HashMap::new()) };
-        if path.exists() {
-            let text = fs::read_to_string(path)?;
-            let entries: Vec<Entry> = serde_json::from_str(&text)?;
+        if let Some(entries) = persist::load_json::<Vec<Entry>>(path, IfUnreadable::StartEmpty)? {
             *store.lock() = entries.into_iter()
                 .map(|entry| ((entry.owner, entry.name), entry.state))
                 .collect();
@@ -162,6 +159,7 @@ impl Drop for WorkerStateStore {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::fs;
 
     fn temp_path(tag: &str) -> std::path::PathBuf {
         let path = std::env::temp_dir().join(format!("worker-state-{tag}-{}.json", std::process::id()));
@@ -174,6 +172,15 @@ mod tests {
             paused: true, failures: 3, timeouts: 1, suspended_until: 4_000_000_000,
             suspensions: 2, hang_failures: 4, owner_last_used_ms: 1_000, saved_at: 0,
         }
+    }
+
+    #[test]
+    fn a_corrupt_file_starts_empty() {
+        let path = temp_path("corrupt");
+        fs::write(&path, b"[{").unwrap();
+        let store = WorkerStateStore::open(&path).expect("a corrupt worker state file must not block startup");
+        assert_eq!(store.recall("alice", "gpu-box", now_secs()), None);
+        assert!(!path.exists(), "the bad file must be moved aside");
     }
 
     #[test]

@@ -1,5 +1,4 @@
 use std::collections::HashMap;
-use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -9,6 +8,7 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use uuid::Uuid;
 
+use crate::persist::{self, IfUnreadable};
 use crate::protocol::{constant_time_eq, MAX_OWNERS, MAX_OWNER_NAME, MAX_PASSWORD, MIN_PASSWORD};
 
 /// PBKDF2 work factor for NEW and lazily-upgraded hashes. Doug, Dec 23:
@@ -242,6 +242,25 @@ struct Inner {
     records: HashMap<String, Record>,
 }
 
+/// The owner file's records, with legacy fields upgraded. Any malformed
+/// entry rejects the whole file.
+fn parse_records(raw: &[u8]) -> Result<HashMap<String, Record>, String> {
+    let data: HashMap<String, Record> = serde_json::from_slice(raw).map_err(|e| e.to_string())?;
+    let mut records = HashMap::with_capacity(data.len());
+    for (name, mut record) in data {
+        if let Some(hash) = record.session_hash.take() {
+            record.sessions.push(hash);
+        }
+        match valid_name(&name) {
+            Some(normalized) if record.valid() => {
+                records.insert(normalized, record);
+            }
+            _ => return Err("it has a malformed entry".to_string()),
+        }
+    }
+    Ok(records)
+}
+
 pub struct Registry {
     path: PathBuf,
     inner: Mutex<Inner>,
@@ -258,48 +277,19 @@ impl Registry {
         self.inner.lock().unwrap_or_else(|e| e.into_inner())
     }
 
+    /// A corrupt file falls back to its backup; if that is unreadable too
+    /// the registry refuses to open (see `crate::persist::load`).
     fn load(&self) -> Result<(), RegistryError> {
-        if !self.path.exists() {
-            return Ok(());
-        }
-        let text = fs::read_to_string(&self.path)
-            .map_err(|e| RegistryError::Io(format!("cannot read {}: {e}", self.path.display())))?;
-        let data: HashMap<String, Record> = serde_json::from_str(&text).map_err(|_| {
-            RegistryError::Io(format!("the owner registry at {} is corrupt", self.path.display()))
-        })?;
-        let mut inner = self.lock();
-        for (name, mut record) in data {
-            if let Some(hash) = record.session_hash.take() {
-                record.sessions.push(hash);
-            }
-            let normalized = valid_name(&name);
-            if normalized.is_none() || !record.valid() {
-                return Err(RegistryError::Io(format!(
-                    "the owner registry at {} has a malformed entry", self.path.display())));
-            }
-            inner.records.insert(normalized.unwrap(), record);
-        }
+        let records = persist::load(&self.path, IfUnreadable::Fail, parse_records)
+            .map_err(|e| RegistryError::Io(format!("cannot open the owner registry: {e}")))?;
+        self.lock().records = records.unwrap_or_default();
         Ok(())
     }
 
     fn save(&self, inner: &Inner) -> Result<(), RegistryError> {
-        if let Some(parent) = self.path.parent() {
-            fs::create_dir_all(parent)
-                .map_err(|e| RegistryError::Io(format!("cannot create {}: {e}", parent.display())))?;
-        }
         let text = serde_json::to_string_pretty(&inner.records).map_err(|e| RegistryError::Io(e.to_string()))?;
-        let temporary = self.path.with_extension("tmp");
-        fs::write(&temporary, text.as_bytes())
-            .map_err(|e| RegistryError::Io(format!("cannot write {}: {e}", temporary.display())))?;
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            fs::set_permissions(&temporary, fs::Permissions::from_mode(0o600))
-                .map_err(|e| RegistryError::Io(format!("cannot secure {}: {e}", temporary.display())))?;
-        }
-        fs::rename(&temporary, &self.path)
-            .map_err(|e| RegistryError::Io(format!("cannot replace {}: {e}", self.path.display())))?;
-        Ok(())
+        persist::write_bytes(&self.path, text.as_bytes())
+            .map_err(|e| RegistryError::Io(format!("cannot replace {}: {e}", self.path.display())))
     }
 
     pub fn list(&self) -> Vec<Owner> {

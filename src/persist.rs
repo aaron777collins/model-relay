@@ -11,17 +11,26 @@
 //! finished request did six to eight such writes on the worker's socket
 //! loop. A hard crash can now lose the last few seconds of changes.
 //!
-//! Each write is atomic (a temporary file, then a rename) and compact JSON.
-//! On unix the temporary file is created owner-only, so no extra
-//! `set_permissions` call is needed per write.
+//! Each write is atomic and durable: a temporary file, synced to disk, then
+//! renamed over the target, then the directory is synced. On unix the
+//! temporary file is created owner-only, so no extra `set_permissions` call
+//! is needed per write. The file being replaced is kept as `<name>.bak`.
+//!
+//! Opening a store goes through [`load`]: a file that does not parse (empty
+//! or cut short after a power cut, say) is moved aside as
+//! `<name>.corrupt-<ms>` and `<name>.bak` is used instead. When the backup is
+//! unreadable too, a statistics store starts empty and an authoritative one
+//! (owners, keys, ledgers) refuses to open, leaving both files untouched.
 
+use std::ffi::OsStr;
 use std::fs::{self, OpenOptions};
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
-use std::time::Duration;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
+use serde::de::DeserializeOwned;
 use serde::Serialize;
 
 /// A store whose pending changes can be written to disk.
@@ -113,16 +122,33 @@ fn temporary_path(path: &Path) -> PathBuf {
     path.with_file_name(name)
 }
 
-/// Write `value` to `path` as compact JSON, atomically: a temporary file
-/// (owner-only on unix) renamed over the target. A failed write removes its
-/// temporary file.
+/// `path` with `suffix` added to its file name: `usage.json` -> `usage.json.bak`.
+fn sibling(path: &Path, suffix: impl AsRef<OsStr>) -> PathBuf {
+    let mut name = path.file_name().unwrap_or_default().to_os_string();
+    name.push(suffix);
+    path.with_file_name(name)
+}
+
+/// Where the previous version of `path` is kept.
+pub fn backup_path(path: &Path) -> PathBuf {
+    sibling(path, ".bak")
+}
+
+/// Write `value` to `path` as compact JSON. See [`write_bytes`].
 pub fn write_json<T: Serialize + ?Sized>(path: &Path, value: &T) -> io::Result<()> {
-    if let Some(parent) = path.parent() {
-        if !parent.as_os_str().is_empty() {
-            fs::create_dir_all(parent)?;
-        }
+    write_bytes(path, &serde_json::to_vec(value)?)
+}
+
+/// Replace `path` with `raw`, atomically and durably: a temporary file
+/// (owner-only on unix) is written and synced, the current file is kept as
+/// `<name>.bak`, the temporary file is renamed over the target, and the
+/// directory is synced so the rename itself survives a power cut. A failed
+/// write removes its temporary file.
+pub fn write_bytes(path: &Path, raw: &[u8]) -> io::Result<()> {
+    let parent = path.parent().filter(|p| !p.as_os_str().is_empty());
+    if let Some(parent) = parent {
+        fs::create_dir_all(parent)?;
     }
-    let raw = serde_json::to_vec(value)?;
     let temporary = temporary_path(path);
     let mut options = OpenOptions::new();
     options.write(true).create(true).truncate(true);
@@ -133,12 +159,138 @@ pub fn write_json<T: Serialize + ?Sized>(path: &Path, value: &T) -> io::Result<(
     }
     let written = options
         .open(&temporary)
-        .and_then(|mut file| file.write_all(&raw))
-        .and_then(|()| fs::rename(&temporary, path));
+        .and_then(|mut file| {
+            file.write_all(raw)?;
+            // Without this a rename can reach the disk before the data,
+            // leaving an empty file after a power cut.
+            file.sync_all()
+        })
+        .and_then(|()| {
+            keep_backup(path);
+            fs::rename(&temporary, path)
+        });
     if written.is_err() {
         let _ = fs::remove_file(&temporary);
+        return written;
     }
-    written
+    sync_dir(parent.unwrap_or(Path::new(".")));
+    Ok(())
+}
+
+/// Make `<name>.bak` the current `path`, if there is one. A hard link costs
+/// no copy; a filesystem without them gets a copy. Best effort: a missing
+/// backup must not stop the write itself.
+fn keep_backup(path: &Path) {
+    let backup = backup_path(path);
+    let staging = temporary_path(&backup);
+    let staged = fs::hard_link(path, &staging)
+        .or_else(|e| match e.kind() {
+            io::ErrorKind::NotFound => Err(e),
+            _ => fs::copy(path, &staging).map(|_| ()),
+        })
+        .and_then(|()| fs::rename(&staging, &backup));
+    match staged {
+        Ok(()) => {}
+        // The first write: nothing to keep.
+        Err(e) if e.kind() == io::ErrorKind::NotFound && !path.exists() => {}
+        Err(e) => {
+            let _ = fs::remove_file(&staging);
+            tracing::warn!("cannot keep a backup of {}: {e}", path.display());
+        }
+    }
+}
+
+/// Sync a directory so a rename in it is on disk. Best effort: some
+/// filesystems refuse, and Windows cannot open a directory this way.
+fn sync_dir(dir: &Path) {
+    #[cfg(unix)]
+    if let Ok(dir) = fs::File::open(dir) {
+        let _ = dir.sync_all();
+    }
+    #[cfg(not(unix))]
+    let _ = dir;
+}
+
+/// What [`load`] does when a store's file and its backup are both unreadable.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum IfUnreadable {
+    /// Statistics that rebuild themselves: log it and start empty.
+    StartEmpty,
+    /// Accounts and balances: refuse to open, so nothing is lost silently.
+    Fail,
+}
+
+/// Read the store at `path`. `parse` turns the bytes into data and rejects
+/// anything malformed. `Ok(None)` means start empty: there is no file, or it
+/// and its backup are both unreadable and `if_unreadable` allows that.
+///
+/// A file that does not parse is renamed to `<name>.corrupt-<ms>` and
+/// `<name>.bak` is used instead. An error reading the file (permissions,
+/// say) is returned as it is: that is not corruption.
+pub fn load<T>(
+    path: &Path,
+    if_unreadable: IfUnreadable,
+    parse: impl Fn(&[u8]) -> Result<T, String>,
+) -> io::Result<Option<T>> {
+    let raw = match fs::read(path) {
+        Ok(raw) => raw,
+        // As before: anything that does not exist (a missing parent, or a
+        // parent that is a file) means start empty.
+        Err(_) if !path.exists() => return Ok(None),
+        Err(e) => return Err(e),
+    };
+    let problem = match parse(&raw) {
+        Ok(data) => return Ok(Some(data)),
+        Err(problem) => problem,
+    };
+    let backup = backup_path(path);
+    let from_backup = match fs::read(&backup) {
+        Ok(raw) => parse(&raw).map_err(|e| format!("its backup {} is unreadable too: {e}", backup.display())),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => Err("there is no backup".to_string()),
+        Err(e) => Err(format!("cannot read its backup {}: {e}", backup.display())),
+    };
+    if let (Err(why), IfUnreadable::Fail) = (&from_backup, if_unreadable) {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!("{} is corrupt ({problem}) and {why}", path.display()),
+        ));
+    }
+    let moved = quarantine(path)?;
+    match from_backup {
+        Ok(data) => {
+            tracing::error!(
+                "{} is corrupt ({problem}); moved it to {} and loaded {}",
+                path.display(), moved.display(), backup.display(),
+            );
+            Ok(Some(data))
+        }
+        Err(why) => {
+            tracing::error!(
+                "{} is corrupt ({problem}) and {why}; moved it to {} and started empty",
+                path.display(), moved.display(),
+            );
+            Ok(None)
+        }
+    }
+}
+
+/// [`load`] for a file that is plain JSON of type `T`.
+pub fn load_json<T: DeserializeOwned>(path: &Path, if_unreadable: IfUnreadable) -> io::Result<Option<T>> {
+    load(path, if_unreadable, |raw| serde_json::from_slice(raw).map_err(|e| e.to_string()))
+}
+
+/// Move a bad file aside as `<name>.corrupt-<ms>` so the next write cannot
+/// replace it and someone can still look at it.
+fn quarantine(path: &Path) -> io::Result<PathBuf> {
+    let ms = SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_millis()).unwrap_or_default();
+    let mut target = sibling(path, format!(".corrupt-{ms}"));
+    let mut n = 1;
+    while target.exists() {
+        target = sibling(path, format!(".corrupt-{ms}-{n}"));
+        n += 1;
+    }
+    fs::rename(path, &target)?;
+    Ok(target)
 }
 
 /// Spawn a task that flushes `store` every `every` on the blocking pool.
@@ -175,7 +327,7 @@ mod tests {
     #[test]
     fn flush_writes_compact_json_only_when_dirty() {
         let path = temp_path("dirty");
-        let _ = fs::remove_file(&path);
+        remove_all(&path);
         let file = JsonFile::new(&path);
         file.flush(|| serde_json::json!({"a": 1})).unwrap();
         assert!(!path.exists(), "a clean file must not be written");
@@ -186,7 +338,7 @@ mod tests {
         assert!(!file.is_dirty());
         file.flush(|| serde_json::json!({"a": 3})).unwrap();
         assert_eq!(file.writes(), 1, "nothing changed, so nothing is written");
-        let _ = fs::remove_file(&path);
+        remove_all(&path);
     }
 
     #[cfg(unix)]
@@ -194,18 +346,18 @@ mod tests {
     fn written_file_is_owner_only() {
         use std::os::unix::fs::PermissionsExt;
         let path = temp_path("mode");
-        let _ = fs::remove_file(&path);
+        remove_all(&path);
         write_json(&path, &serde_json::json!({})).unwrap();
         let mode = fs::metadata(&path).unwrap().permissions().mode() & 0o777;
         assert_eq!(mode, 0o600);
-        let _ = fs::remove_file(&path);
+        remove_all(&path);
     }
 
     #[test]
     fn failed_flush_stays_dirty() {
         // A directory where the file should be makes the rename fail.
         let path = temp_path("blocked");
-        let _ = fs::remove_file(&path);
+        remove_all(&path);
         fs::create_dir_all(path.join("child")).unwrap();
         let file = JsonFile::new(&path);
         file.mark_dirty();
@@ -230,7 +382,7 @@ mod tests {
     #[test]
     fn overlapping_writers_to_one_path_never_corrupt_it() {
         let path = temp_path("overlap");
-        let _ = fs::remove_file(&path);
+        remove_all(&path);
         let writers: Vec<_> = (0..4u64)
             .map(|id| {
                 let path = path.clone();
@@ -251,7 +403,119 @@ mod tests {
         let read: Vec<u64> = serde_json::from_str(&text).expect("the file must parse");
         assert_eq!(read.len(), 50_000);
         assert!(read.iter().all(|v| *v == read[0]), "bytes from two writes were mixed");
-        let _ = fs::remove_file(&path);
+        remove_all(&path);
+    }
+
+    /// Remove `path` and everything written next to it (backups,
+    /// quarantined copies).
+    fn remove_all(path: &Path) {
+        let stem = path.file_name().unwrap().to_string_lossy().into_owned();
+        for entry in fs::read_dir(path.parent().unwrap()).unwrap().flatten() {
+            if entry.file_name().to_string_lossy().starts_with(&stem) {
+                let _ = fs::remove_file(entry.path());
+            }
+        }
+    }
+
+    fn quarantined(path: &Path) -> Vec<PathBuf> {
+        let prefix = format!("{}.corrupt-", path.file_name().unwrap().to_string_lossy());
+        fs::read_dir(path.parent().unwrap())
+            .unwrap()
+            .flatten()
+            .filter(|e| e.file_name().to_string_lossy().starts_with(&prefix))
+            .map(|e| e.path())
+            .collect()
+    }
+
+    #[test]
+    fn a_write_keeps_the_previous_file_as_backup() {
+        let path = temp_path("backup");
+        remove_all(&path);
+        write_json(&path, &1).unwrap();
+        assert!(!backup_path(&path).exists(), "the first write has nothing to keep");
+        write_json(&path, &2).unwrap();
+        write_json(&path, &3).unwrap();
+        assert_eq!(fs::read_to_string(&path).unwrap(), "3");
+        assert_eq!(fs::read_to_string(backup_path(&path)).unwrap(), "2");
+        remove_all(&path);
+    }
+
+    // An empty file is what a power cut can leave after a rename that
+    // reached the disk before the data did.
+    #[test]
+    fn a_corrupt_file_is_moved_aside_and_the_backup_used() {
+        for policy in [IfUnreadable::StartEmpty, IfUnreadable::Fail] {
+            let path = temp_path("fallback");
+            remove_all(&path);
+            write_json(&path, &vec![1, 2]).unwrap();
+            write_json(&path, &vec![1, 2, 3]).unwrap();
+            fs::write(&path, b"").unwrap();
+            let loaded: Option<Vec<u32>> = load_json(&path, policy).unwrap();
+            assert_eq!(loaded, Some(vec![1, 2]), "{policy:?} must use the backup");
+            assert!(!path.exists(), "the bad file must be moved aside");
+            let moved = quarantined(&path);
+            assert_eq!(moved.len(), 1);
+            assert_eq!(fs::read(&moved[0]).unwrap(), b"");
+            // The next write must not turn the bad file into the backup.
+            write_json(&path, &vec![4]).unwrap();
+            assert_eq!(fs::read_to_string(backup_path(&path)).unwrap(), "[1,2]");
+            remove_all(&path);
+        }
+    }
+
+    #[test]
+    fn a_statistics_store_with_no_good_copy_starts_empty() {
+        let path = temp_path("start-empty");
+        remove_all(&path);
+        fs::write(&path, b"{").unwrap();
+        let loaded: Option<Vec<u32>> = load_json(&path, IfUnreadable::StartEmpty).unwrap();
+        assert_eq!(loaded, None);
+        assert!(!path.exists());
+        assert_eq!(quarantined(&path).len(), 1);
+        remove_all(&path);
+    }
+
+    #[test]
+    fn an_authoritative_store_with_no_good_copy_fails_and_touches_nothing() {
+        let path = temp_path("fail");
+        remove_all(&path);
+        fs::write(&path, b"{").unwrap();
+        fs::write(backup_path(&path), b"[1,").unwrap();
+        let err = load_json::<Vec<u32>>(&path, IfUnreadable::Fail).unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::InvalidData);
+        assert!(err.to_string().contains("backup"), "unexpected error: {err}");
+        assert_eq!(fs::read(&path).unwrap(), b"{");
+        assert_eq!(fs::read(backup_path(&path)).unwrap(), b"[1,");
+        assert!(quarantined(&path).is_empty());
+        remove_all(&path);
+    }
+
+    #[test]
+    fn a_rejected_entry_counts_as_corrupt() {
+        let path = temp_path("rejected");
+        remove_all(&path);
+        write_json(&path, &vec![1]).unwrap();
+        write_json(&path, &vec![-1]).unwrap();
+        let positive = |raw: &[u8]| {
+            let values: Vec<i32> = serde_json::from_slice(raw).map_err(|e| e.to_string())?;
+            if values.iter().any(|v| *v < 0) {
+                return Err("negative".to_string());
+            }
+            Ok(values)
+        };
+        assert_eq!(load(&path, IfUnreadable::Fail, positive).unwrap(), Some(vec![1]));
+        remove_all(&path);
+    }
+
+    #[test]
+    fn a_missing_file_is_empty_and_a_read_error_is_not_corruption() {
+        let path = temp_path("unreadable");
+        remove_all(&path);
+        assert_eq!(load_json::<u32>(&path, IfUnreadable::Fail).unwrap(), None);
+        fs::create_dir_all(&path).unwrap();
+        assert!(load_json::<u32>(&path, IfUnreadable::StartEmpty).is_err());
+        assert!(path.is_dir(), "a file that cannot be read must stay where it is");
+        let _ = fs::remove_dir_all(&path);
     }
 
     #[test]
@@ -274,7 +538,7 @@ mod tests {
     #[tokio::test]
     async fn saver_writes_pending_changes() {
         let path = temp_path("saver");
-        let _ = fs::remove_file(&path);
+        remove_all(&path);
         let store = Arc::new(Counter(JsonFile::new(&path)));
         store.0.mark_dirty();
         let saver = spawn_saver("test", store.clone(), Duration::from_millis(10));
@@ -287,6 +551,6 @@ mod tests {
         saver.abort();
         assert_eq!(store.0.writes(), 1);
         assert_eq!(fs::read_to_string(&path).unwrap(), "7");
-        let _ = fs::remove_file(&path);
+        remove_all(&path);
     }
 }

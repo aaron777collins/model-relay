@@ -4982,3 +4982,62 @@ async fn real_worker_confirms_its_update_after_registering() {
     let _ = std::fs::remove_dir_all(&dir);
     let _ = std::fs::remove_file(&server.path);
 }
+
+// A power cut can leave a store's file empty or cut short. relayd used to
+// exit on any such file, so a service manager restarted it into the same
+// error forever. Statistics now start empty and authoritative files fall back
+// to the backup the previous write kept.
+#[tokio::test]
+async fn relayd_starts_with_corrupt_store_files() {
+    let dir = std::env::temp_dir().join(format!("model-relay-e2e-corrupt-stores-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let file = |name: &str| dir.join(name);
+    std::fs::write(file("usage.json"), b"").unwrap();
+    std::fs::write(file("availability.json"), b"{").unwrap();
+    std::fs::write(file("abuse.json"), b"").unwrap();
+    std::fs::write(file("owners.json"), b"").unwrap();
+    std::fs::write(file("owners.json.bak"), b"{}").unwrap();
+    let port = std::net::TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap().port();
+
+    let mut relayd = tokio::process::Command::new(env!("CARGO_BIN_EXE_relayd"))
+        .env("RELAY_DASHBOARD_PASSWORD", "e2e-dashboard-pass")
+        .env("RELAY_BIND", format!("127.0.0.1:{port}"))
+        .env("RELAY_OWNERS_FILE", file("owners.json"))
+        .env("RELAY_KEYS_FILE", file("keys.json"))
+        .env("RELAY_USAGE_FILE", file("usage.json"))
+        .env("RELAY_LEDGER_FILE", file("ledger.json"))
+        .env("RELAY_EXCHANGE_FILE", file("exchange.json"))
+        .env("RELAY_AVAILABILITY_FILE", file("availability.json"))
+        .env("RELAY_ABUSE_FILE", file("abuse.json"))
+        .env("RELAY_WORKER_STATE_FILE", file("worker-state.json"))
+        .env("RELAY_COMMS_FILE", file("comms.json"))
+        .env("RELAY_RELEASES_DIR", file("releases"))
+        .env("RUST_LOG", "error")
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .kill_on_drop(true)
+        .spawn()
+        .unwrap();
+
+    let client = reqwest::Client::new();
+    let mut healthy = false;
+    for _ in 0..100 {
+        if let Some(status) = relayd.try_wait().unwrap() {
+            panic!("relayd exited at startup with {status}");
+        }
+        if let Ok(response) = client.get(format!("http://127.0.0.1:{port}/healthz")).send().await {
+            healthy = response.status().is_success();
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+    }
+    assert!(healthy, "relayd must serve with corrupt store files");
+    for name in ["usage.json", "availability.json", "abuse.json", "owners.json"] {
+        let moved = std::fs::read_dir(&dir).unwrap().flatten()
+            .any(|e| e.file_name().to_string_lossy().starts_with(&format!("{name}.corrupt-")));
+        assert!(moved, "{name} must be moved aside, not overwritten");
+    }
+    relayd.kill().await.unwrap();
+    let _ = std::fs::remove_dir_all(&dir);
+}

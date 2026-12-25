@@ -19,6 +19,8 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use sha2::{Digest, Sha256};
 
+use crate::persist::{self, IfUnreadable};
+
 /// Window (seconds) after which a signature with no fresh failure attempts
 /// stops being reported as critical.
 pub const CRITICAL_WINDOW_SECS: f64 = 3600.0;
@@ -104,18 +106,18 @@ impl CommsStore {
 
     /// Parse an existing persistence file, replacing in-memory state, and
     /// return the entry count. A missing file (or no path configured) is
-    /// `Ok(0)`; a corrupt file is `Err` — the caller decides how to react.
+    /// `Ok(0)`. A corrupt file is moved aside and its backup used, or the
+    /// log starts empty (see `crate::persist::load`). `Err` means the file
+    /// could not be read at all.
     pub fn load(&self) -> Result<usize, String> {
         let Some(path) = self.path.as_deref() else {
             return Ok(0);
         };
-        let raw = match std::fs::read(path) {
-            Ok(raw) => raw,
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(0),
-            Err(e) => return Err(format!("comms log read failed: {e}")),
+        let parsed = persist::load_json::<CommsFile>(path, IfUnreadable::StartEmpty)
+            .map_err(|e| format!("comms log read failed: {e}"))?;
+        let Some(parsed) = parsed else {
+            return Ok(0);
         };
-        let parsed: CommsFile = serde_json::from_slice(&raw)
-            .map_err(|e| format!("comms log is corrupt: {e}"))?;
         let mut inner = self.lock();
         let mut entries = parsed.entries;
         if entries.len() > self.keep {
@@ -155,8 +157,8 @@ impl CommsStore {
         self.lock().entries.len()
     }
 
-    /// Persist to `path` atomically (tmp file + rename). No-op `Ok(())`
-    /// when no path is configured. Skips the write when nothing changed
+    /// Persist to `path` atomically and durably (`crate::persist::write_json`).
+    /// No-op `Ok(())` when no path is configured. Skips the write when nothing changed
     /// since the last flush.
     pub fn flush(&self) -> std::io::Result<()> {
         let Some(path) = self.path.as_deref() else {
@@ -169,13 +171,7 @@ impl CommsStore {
         if !dirty {
             return Ok(());
         }
-        let raw = serde_json::to_vec(&CommsFile { entries })
-            .map_err(|e| std::io::Error::other(e))?;
-        let mut tmp_name = path.as_os_str().to_os_string();
-        tmp_name.push(".tmp");
-        let tmp = PathBuf::from(tmp_name);
-        std::fs::write(&tmp, raw)?;
-        std::fs::rename(&tmp, path)?;
+        persist::write_json(path, &CommsFile { entries })?;
         self.lock().dirty = false;
         Ok(())
     }
@@ -564,12 +560,17 @@ mod tests {
     }
 
     #[test]
-    fn load_corrupt_file_is_err() {
+    fn load_corrupt_file_starts_empty_and_moves_it_aside() {
         let path = temp_path("corrupt");
+        let _ = std::fs::remove_file(crate::persist::backup_path(&path));
         std::fs::write(&path, b"{ definitely not json").unwrap();
         let store = CommsStore::new(10, 4096, Some(path.clone()));
-        let err = store.load().unwrap_err();
-        assert!(err.contains("corrupt"), "unexpected error: {err}");
+        assert_eq!(store.load().unwrap(), 0);
+        assert!(!path.exists(), "the bad file must be moved aside");
+        // The next flush writes a fresh file.
+        store.record(entry("l1", "w1", "m", 1));
+        store.flush().unwrap();
+        assert_eq!(CommsStore::new(10, 4096, Some(path.clone())).load().unwrap(), 1);
         let _ = std::fs::remove_file(&path);
     }
 

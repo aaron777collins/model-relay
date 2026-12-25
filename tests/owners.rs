@@ -248,3 +248,27 @@ fn admin_created_owner_signs_in_with_the_email_given() {
     assert!(registry.login("bob@example.com", "bob-pass-5678").is_some());
     let _ = std::fs::remove_file(&path);
 }
+
+// The owner file is authoritative: a corrupt one (empty after a power cut,
+// say) falls back to the copy kept by the previous write.
+#[test]
+fn a_corrupt_owner_file_opens_from_its_backup() {
+    let path = temp_path("owners-backup");
+    let backup = relay::persist::backup_path(&path);
+    let _ = std::fs::remove_file(&backup);
+    let registry = Registry::open(&path).unwrap();
+    registry.create("alice", "first-strong-pass").unwrap();
+    registry.create("bob", "second-strong-pass").unwrap();
+    drop(registry);
+    std::fs::write(&path, b"").unwrap();
+    let reopened = Registry::open(&path).expect("the backup must be used");
+    assert!(reopened.get("alice").is_some(), "the backup holds alice");
+    assert!(reopened.get("bob").is_none(), "bob came after the backup");
+    drop(reopened);
+
+    std::fs::write(&path, b"{").unwrap();
+    std::fs::write(&backup, b"{").unwrap();
+    assert!(Registry::open(&path).is_err(), "with no good copy the registry must refuse to open");
+    let _ = std::fs::remove_file(&path);
+    let _ = std::fs::remove_file(&backup);
+}

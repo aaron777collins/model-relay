@@ -35,14 +35,13 @@
 //! RAW measured speeds — normalization is an accounting concept only.
 
 use std::collections::HashMap;
-use std::fs;
 use std::path::Path;
 use std::sync::Mutex;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use serde::{Deserialize, Serialize};
 
-use crate::persist::{Flush, JsonFile};
+use crate::persist::{self, Flush, IfUnreadable, JsonFile};
 
 /// Minimum accepted speed: jobs slower than this are credited at this floor.
 pub const MIN_CREDIT_TPS: f64 = 10.0;
@@ -359,9 +358,7 @@ impl LedgerStore {
             baseline_model,
             inner: Mutex::new(Inner::default()),
         };
-        if path.exists() {
-            let text = fs::read_to_string(&path)?;
-            let data: LedgerData = serde_json::from_str(&text)?;
+        if let Some(data) = persist::load_json(&path, IfUnreadable::Fail)? {
             *store.lock() = Inner { data, ..Inner::default() };
         }
         Ok(store)
@@ -1022,6 +1019,7 @@ impl Drop for LedgerStore {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::fs;
     use std::sync::{Mutex, OnceLock};
 
     /// Serializes the tests that mutate process-wide env vars so they cannot
@@ -1310,6 +1308,32 @@ mod tests {
         assert_eq!(reopened.consumption_30d("bob"), 1000);
         drop(reopened);
         let _ = fs::remove_file(&path);
+    }
+
+    // A ledger cut short by a power cut used to stop relayd from starting.
+    // It now falls back to the copy kept by the previous write.
+    #[test]
+    fn a_corrupt_ledger_opens_from_its_backup() {
+        let path = std::env::temp_dir().join(format!("ledger-backup-{}.json", std::process::id()));
+        let _ = fs::remove_file(crate::persist::backup_path(&path));
+        let store = LedgerStore::open(&path).unwrap();
+        store.record_job("alice", 1000, 20.0, 50.0, None);
+        store.flush().unwrap();
+        store.record_job("bob", 1000, 20.0, 50.0, None);
+        store.flush().unwrap();
+        drop(store);
+        fs::write(&path, b"").unwrap();
+        let store = LedgerStore::open(&path).expect("the backup must be used");
+        assert!(store.owner("alice").is_some(), "the backup holds alice");
+        assert!(store.owner("bob").is_none(), "bob came after the backup");
+
+        // With no good copy left, the ledger refuses to open.
+        fs::write(&path, b"{").unwrap();
+        fs::write(crate::persist::backup_path(&path), b"{").unwrap();
+        assert!(LedgerStore::open(&path).is_err());
+        for leftover in [path.clone(), crate::persist::backup_path(&path)] {
+            let _ = fs::remove_file(leftover);
+        }
     }
 
     #[test]

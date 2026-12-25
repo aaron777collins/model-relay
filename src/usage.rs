@@ -1,12 +1,11 @@
 use std::collections::HashMap;
-use std::fs;
 use std::path::Path;
 use std::sync::Mutex;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use serde::{Deserialize, Serialize};
 
-use crate::persist::{Flush, JsonFile};
+use crate::persist::{self, Flush, IfUnreadable, JsonFile};
 
 #[derive(Debug, Clone, Copy, Default, Serialize, Deserialize)]
 pub struct KeyUsage {
@@ -43,10 +42,8 @@ impl UsageStore {
     pub fn open(path: impl AsRef<Path>) -> Result<Self, std::io::Error> {
         let path = path.as_ref().to_path_buf();
         let store = Self { file: JsonFile::new(&path), inner: Mutex::new(Inner::default()) };
-        if path.exists() {
-            let text = fs::read_to_string(&path)?;
-            let data: HashMap<String, KeyUsage> = serde_json::from_str(&text)?;
-            *store.lock() = Inner { records: data };
+        if let Some(records) = persist::load_json(&path, IfUnreadable::StartEmpty)? {
+            *store.lock() = Inner { records };
         }
         Ok(store)
     }

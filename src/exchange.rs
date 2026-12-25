@@ -58,7 +58,6 @@
 //! seconds of records.
 
 use std::collections::{HashMap, HashSet, VecDeque};
-use std::fs;
 use std::path::Path;
 use std::sync::Mutex;
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -66,7 +65,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
-use crate::persist::{Flush, JsonFile};
+use crate::persist::{self, Flush, IfUnreadable, JsonFile};
 
 /// Audit-history cap: entries beyond this are pruned oldest-first. The cap
 /// bounds storage only — balances come from per-owner totals that survive
@@ -214,9 +213,7 @@ impl ExchangeStore {
             inner: Mutex::new(Inner::default()),
             file: JsonFile::new(&path),
         };
-        if path.exists() {
-            let text = fs::read_to_string(&path)?;
-            let mut data: ExchangeData = serde_json::from_str(&text)?;
+        if let Some(mut data) = persist::load_json::<ExchangeData>(&path, IfUnreadable::Fail)? {
             let mut pruned = false;
             // Crash safety: drop reservations whose job can no longer be live.
             let cutoff = now() - RESERVATION_TTL_SECS;
@@ -830,6 +827,25 @@ mod tests {
         assert_eq!(store.outstanding_reserved("bob"), 25.0);
         assert_eq!(store.stats().reservations, 1);
         let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn a_corrupt_exchange_ledger_opens_from_its_backup() {
+        let path = temp_path("backup");
+        let store = ExchangeStore::open(&path).unwrap();
+        assert_eq!(store.record_exchange("alice", "bob", 250.0, "b-1"), RecordOutcome::Recorded);
+        store.flush().unwrap();
+        assert_eq!(store.record_exchange("alice", "bob", 100.0, "b-2"), RecordOutcome::Recorded);
+        store.flush().unwrap();
+        let first = store.supplied_total("alice");
+        drop(store);
+        std::fs::write(&path, b"{\"entries\":[").unwrap();
+        let store = ExchangeStore::open(&path).expect("the backup must be used");
+        assert!(store.supplied_total("alice") > 0.0, "the backup holds the first exchange");
+        assert!(store.supplied_total("alice") < first, "the second exchange came after the backup");
+        for leftover in [path.clone(), crate::persist::backup_path(&path)] {
+            let _ = std::fs::remove_file(leftover);
+        }
     }
 
     #[test]

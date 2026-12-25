@@ -53,14 +53,13 @@
 //! `AbuseMonitor::new` is in-memory only.
 
 use std::collections::{HashMap, HashSet, VecDeque};
-use std::fs;
 use std::path::Path;
 use std::sync::Mutex;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use serde::{Deserialize, Serialize};
 
-use crate::persist::{Flush, JsonFile};
+use crate::persist::{self, Flush, IfUnreadable, JsonFile};
 
 /// Both directions of a pair must each supply at least this many credits for
 /// the pair to be a reciprocal-traffic candidate.
@@ -185,9 +184,7 @@ impl AbuseMonitor {
     pub fn open(path: impl AsRef<Path>) -> Result<Self, std::io::Error> {
         let path = path.as_ref().to_path_buf();
         let monitor = Self { file: JsonFile::new(&path), inner: Mutex::new(Inner::default()) };
-        if path.exists() {
-            let text = fs::read_to_string(&path)?;
-            let mut data: AbuseData = serde_json::from_str(&text)?;
+        if let Some(mut data) = persist::load_json::<AbuseData>(&path, IfUnreadable::StartEmpty)? {
             // Legacy cleanup: per-event self_service flags are no longer
             // produced (self-service is counted, not flagged — see
             // note_self_service). Drop persisted ones so the abuse feed shows
@@ -468,6 +465,7 @@ impl Drop for AbuseMonitor {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::fs;
 
     fn temp_path(name: &str) -> std::path::PathBuf {
         std::env::temp_dir().join(format!("abuse-test-{name}-{}.json", now() as u64))
@@ -650,6 +648,16 @@ mod tests {
         assert_eq!(reopened.summary().duplicate_count, 100);
         drop(reopened);
         let _ = fs::remove_file(&path);
+    }
+
+    // Statistics must never stop relayd from starting.
+    #[test]
+    fn a_corrupt_abuse_file_starts_empty() {
+        let path = temp_path("corrupt");
+        fs::write(&path, b"").unwrap();
+        let m = AbuseMonitor::open(&path).expect("a corrupt abuse file must not block startup");
+        assert!(m.flags().is_empty());
+        assert!(!path.exists(), "the bad file must be moved aside");
     }
 
     #[test]
