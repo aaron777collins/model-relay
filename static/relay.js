@@ -1882,12 +1882,24 @@ showSection();
 // Poll /api/status while the console is up. Each status build costs the hub
 // lock time, so a hidden tab does not poll (it refreshes as soon as it is
 // shown again), and a slow status build pushes the next poll further out.
+// A refresh rebuilds the tables, which clears a text selection (a worker id
+// being copied) and drops a click whose button is replaced between mouse
+// down and up, so a tick waits while text is selected or the pointer is down.
 function startPolling() {
   const POLL_MS = 3000;
   const POLL_MAX_MS = 30000;
+  // A press whose release never arrives (it ended outside the window) holds
+  // polling this long at most.
+  const PRESS_MAX_MS = 10000;
   let timer = null;
   let polling = false;
+  let pressedAt = null;
   const wanted = () => !byId('console').hidden;
+  const selecting = () => document.getSelection?.()?.isCollapsed === false;
+  const pressed = () => pressedAt !== null && Date.now() - pressedAt < PRESS_MAX_MS;
+  document.addEventListener('pointerdown', () => { pressedAt = Date.now(); }, true);
+  document.addEventListener('pointerup', () => { pressedAt = null; }, true);
+  document.addEventListener('pointercancel', () => { pressedAt = null; }, true);
   const poll = async () => {
     clearTimeout(timer);
     timer = null;
@@ -1895,7 +1907,9 @@ function startPolling() {
     polling = true;
     let delay = POLL_MS;
     try {
-      if (wanted()) {
+      if (wanted() && selecting()) {
+        setText('connection', 'Paused while text is selected');
+      } else if (wanted() && !pressed()) {
         const started = Date.now();
         await refresh();
         delay = Math.min(POLL_MAX_MS, Math.max(POLL_MS, (Date.now() - started) * 3));

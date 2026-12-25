@@ -51,7 +51,9 @@ let document;
 let panels;
 let starts;
 let refreshMs;
+let selected;
 const byId = (id) => panels[id];
+const setText = (id, value) => { panels[id].textContent = value; };
 function refresh() {
   starts.push(now);
   return new Promise((resolve) => (refreshMs ? setTimeout(resolve, refreshMs) : resolve()));
@@ -62,16 +64,21 @@ function reset({ hidden = false, view = 'console', slowMs = 0 } = {}) {
   timers = [];
   starts = [];
   refreshMs = slowMs;
-  panels = { console: { hidden: view !== 'console' }, signin: { hidden: view !== 'signin' } };
-  const listeners = [];
+  selected = false;
+  panels = { console: { hidden: view !== 'console' }, signin: { hidden: view !== 'signin' },
+    connection: { textContent: 'Live' } };
+  const listeners = {};
+  const fire = (type) => (listeners[type] || []).forEach((fn) => fn());
   document = {
     hidden,
-    addEventListener(type, fn) { if (type === 'visibilitychange') listeners.push(fn); },
+    addEventListener(type, fn) { (listeners[type] ??= []).push(fn); },
+    getSelection: () => ({ isCollapsed: !selected }),
     async setHidden(value) {
       this.hidden = value;
-      listeners.forEach((fn) => fn());
+      fire('visibilitychange');
       await flush();
     },
+    fire,
   };
 }
 
@@ -100,6 +107,32 @@ function reset({ hidden = false, view = 'console', slowMs = 0 } = {}) {
   startPolling();
   await advance(30000);
   console.log(`landing calls=${starts.length}`);
+
+  // A tick that lands mid-click or mid-selection waits, so the rebuilt
+  // tables neither swallow the click nor clear the selection.
+  reset();
+  startPolling();
+  document.fire('pointerdown');
+  await advance(9000);
+  console.log(`pressed calls=${starts.length}`);
+  document.fire('pointerup');
+  await advance(3000);
+  console.log(`released calls=${starts.length}`);
+
+  reset();
+  startPolling();
+  document.fire('pointerdown');
+  await advance(30000);
+  console.log(`stuck_press calls=${starts.length}`);
+
+  reset();
+  startPolling();
+  selected = true;
+  await advance(9000);
+  console.log(`selected calls=${starts.length} label=${panels.connection.textContent}`);
+  selected = false;
+  await advance(3000);
+  console.log(`unselected calls=${starts.length}`);
 
   reset({ slowMs: 5000 });
   startPolling();
@@ -136,6 +169,14 @@ fn dashboard_polling_rests_while_the_tab_is_hidden() {
         "signin_panel calls=0",
         // Signed out on the landing page: /api/status would only answer 401.
         "landing calls=0",
+        // The pointer is down: no refresh until it is let go.
+        "pressed calls=0",
+        "released calls=1",
+        // A press whose release never arrives holds polling 10 seconds at most.
+        "stuck_press calls=7",
+        // Text is selected: polling waits, and the status chip says why.
+        "selected calls=0 label=Paused while text is selected",
+        "unselected calls=1",
         // A 5 second status build pushes the next poll 15 seconds out.
         "slow starts=3000,23000,43000",
     ]);
