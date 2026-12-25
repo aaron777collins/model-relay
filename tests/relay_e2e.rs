@@ -108,7 +108,7 @@ async fn start_server_with_admins(tag: &str, owners: &[(&str, &str)],
         }
     });
     let core = RelayCore::new(usage.clone(), ledger.clone(), exchange, availability, abuse,
-                              comms_tx, 2);
+                              Arc::new(relay::worker_state::WorkerStateStore::in_memory()), comms_tx, 2);
     let state = AppState::new(
         core.clone(),
         registry,
@@ -788,6 +788,7 @@ async fn suspension_backoff_ladder_and_reset() {
         Arc::new(relay::exchange::ExchangeStore::open(temp_path("backoff-exchange")).unwrap()),
         Arc::new(relay::availability::AvailabilityStore::open(temp_path("backoff-avail")).unwrap()),
         Arc::new(relay::abuse::AbuseMonitor::open(temp_path("backoff-abuse")).unwrap()),
+        Arc::new(relay::worker_state::WorkerStateStore::in_memory()),
         mpsc::unbounded_channel().0, 2);
     let now = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH).unwrap().as_secs();
@@ -2031,7 +2032,7 @@ async fn admin_owner_sees_network_but_user_does_not() {
     let abuse = Arc::new(relay::abuse::AbuseMonitor::open(temp_path("admin-abuse")).unwrap());
     let state = AppState::new(
         RelayCore::new(usage.clone(), ledger.clone(), exchange, availability, abuse,
-                       mpsc::unbounded_channel().0, 2),
+                       Arc::new(relay::worker_state::WorkerStateStore::in_memory()), mpsc::unbounded_channel().0, 2),
         registry, keys, usage, ledger,
         Arc::new(relay::releases::ReleaseStore::open(temp_releases_dir("admin")).unwrap()),
         Arc::new(relay::comms::CommsStore::new(500, 8192, None)),
@@ -2714,6 +2715,7 @@ async fn headers_hold_stashes_headers_until_first_chunk() {
         Arc::new(relay::exchange::ExchangeStore::open(temp_path("hh-exchange")).unwrap()),
         Arc::new(relay::availability::AvailabilityStore::open(temp_path("hh-avail")).unwrap()),
         Arc::new(relay::abuse::AbuseMonitor::open(temp_path("hh-abuse")).unwrap()),
+        Arc::new(relay::worker_state::WorkerStateStore::in_memory()),
         comms_tx, 2);
     let (cmd_tx, _cmd_rx) = mpsc::unbounded_channel::<ServerFrame>();
     let worker = core.attach(WorkerState::new(

@@ -15,3 +15,4 @@ pub mod releases;
 pub mod routing;
 pub mod scheduling;
 pub mod usage;
+pub mod worker_state;

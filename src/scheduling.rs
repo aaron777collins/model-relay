@@ -18,6 +18,7 @@ use crate::usage::UsageStore;
 use crate::abuse::AbuseMonitor;
 use crate::availability::AvailabilityStore;
 use crate::exchange::ExchangeStore;
+use crate::worker_state::{Retained, WorkerStateStore};
 
 pub const WAIT: Duration = Duration::from_secs(20);
 pub const REISSUE_WAIT: Duration = Duration::from_secs(8);
@@ -876,6 +877,30 @@ impl WorkerState {
         }
     }
 
+    /// The pause and health state kept across reconnects.
+    fn retained(&self) -> Retained {
+        Retained {
+            paused: self.paused.load(Ordering::Relaxed),
+            failures: self.failures.load(Ordering::Relaxed),
+            timeouts: self.timeouts.load(Ordering::Relaxed),
+            suspended_until: self.suspended_until.load(Ordering::Relaxed),
+            suspensions: self.suspensions.load(Ordering::Relaxed),
+            hang_failures: self.hang_failures.load(Ordering::Relaxed),
+            owner_last_used_ms: self.owner_last_used_ms.load(Ordering::Relaxed),
+            saved_at: 0,
+        }
+    }
+
+    fn restore(&self, state: &Retained) {
+        self.paused.store(state.paused, Ordering::Relaxed);
+        self.failures.store(state.failures, Ordering::Relaxed);
+        self.timeouts.store(state.timeouts, Ordering::Relaxed);
+        self.suspended_until.store(state.suspended_until, Ordering::Relaxed);
+        self.suspensions.store(state.suspensions, Ordering::Relaxed);
+        self.hang_failures.store(state.hang_failures, Ordering::Relaxed);
+        self.owner_last_used_ms.store(state.owner_last_used_ms, Ordering::Relaxed);
+    }
+
     fn busy(&self) -> usize {
         self.job_count.load(Ordering::Relaxed)
     }
@@ -1399,6 +1424,9 @@ pub struct RelayCore {
     /// Abuse-pattern monitoring (reciprocal traffic, disposable accounts,
     /// replays, self-service). Visibility only — not enforcement.
     pub abuse: Arc<AbuseMonitor>,
+    /// Pause, strikes and suspension per (owner, worker name), kept across
+    /// reconnects and relayd restarts (see `crate::worker_state`).
+    pub worker_state: Arc<WorkerStateStore>,
     /// Earned-credit bump cooldown per worker in milliseconds (initialised
     /// from PREEMPT_COOLDOWN_SECS). Guards §5.2 #4.
     preempt_cooldown_ms: AtomicU64,
@@ -1420,9 +1448,10 @@ impl RelayCore {
     /// `comms_tx` feeds the comms capture log (chat lease attempts); a
     /// dropped receiver disables capture silently. `failover_attempts` is
     /// the per-request failover budget (RELAY_FAILOVER_ATTEMPTS, default 2).
+    #[allow(clippy::too_many_arguments)] // one argument per store
     pub fn new(usage: Arc<UsageStore>, ledger: Arc<LedgerStore>,
                exchange: Arc<ExchangeStore>, availability: Arc<AvailabilityStore>,
-               abuse: Arc<AbuseMonitor>,
+               abuse: Arc<AbuseMonitor>, worker_state: Arc<WorkerStateStore>,
                comms_tx: mpsc::UnboundedSender<comms::CommsEntry>,
                failover_attempts: u32) -> Arc<Self> {
         let core = Arc::new(Self {
@@ -1434,6 +1463,7 @@ impl RelayCore {
             exchange,
             availability,
             abuse,
+            worker_state,
             preempt_cooldown_ms: AtomicU64::new(preempt_cooldown_ms()),
             comms_tx,
             failover_attempts,
@@ -1492,6 +1522,7 @@ impl RelayCore {
             let auto_pause = self.auto_pause_suspensions;
             if !still_suspended && auto_pause > 0 && rung >= auto_pause {
                 worker.paused.store(true, Ordering::Relaxed);
+                self.remember_worker(worker);
                 tracing::warn!(
                     "worker {} ({}) AUTO-PAUSED after {rung} suspension rounds without recovery; \
                      out of routing until un-paused on the dashboard",
@@ -1551,6 +1582,7 @@ impl RelayCore {
         loop {
             tick.tick().await;
             self.reap(LEASE_REAP, LEASE_MAX).await;
+            self.remember_live_workers();
         }
     }
 
@@ -1810,7 +1842,35 @@ impl RelayCore {
         })
     }
 
+    /// Save `worker`'s pause and health state under its (owner, name).
+    fn remember_worker(&self, worker: &WorkerState) {
+        self.worker_state.remember(&worker.owner, &worker.name, worker.retained(), epoch() as u64);
+    }
+
+    /// Save the state of every connected worker. Run each reap tick so a
+    /// relayd restart loses at most a few seconds of it.
+    fn remember_live_workers(&self) {
+        // While a reconnect overlaps its old socket, both are registered.
+        // The reconnect inherited the old one's generation plus one, so the
+        // highest generation is the connection whose state is current.
+        let mut newest: HashMap<(&str, &str), &Arc<WorkerState>> = HashMap::new();
+        let core = self.lock();
+        for worker in core.workers.values().filter(|w| !w.closing.load(Ordering::Relaxed)) {
+            let slot = newest.entry((&worker.owner, &worker.name)).or_insert(worker);
+            if worker.generation.load(Ordering::Relaxed) > slot.generation.load(Ordering::Relaxed) {
+                *slot = worker;
+            }
+        }
+        let live: Vec<Arc<WorkerState>> = newest.into_values().cloned().collect();
+        drop(core);
+        for worker in live {
+            self.remember_worker(&worker);
+        }
+    }
+
     pub fn attach(&self, mut worker: WorkerState) -> Result<Arc<WorkerState>, RelayError> {
+        // Read before taking the core lock: the two locks never nest.
+        let recalled = self.worker_state.recall(&worker.owner, &worker.name, epoch() as u64);
         let mut core = self.lock();
         if core.workers.len() >= MAX_WORKERS {
             return Err(RelayError::new(503, "relay_full", "The relay already has the maximum number of workers."));
@@ -1819,8 +1879,12 @@ impl RelayCore {
         // Bad workers stay bad across reconnects: if a worker with the same
         // name + owner was suspended, the replacement inherits its failures
         // and suspension so flapping reconnects cannot launder bad state.
+        // With no live twin, the state saved when it disconnected (or before
+        // relayd restarted) is used instead.
+        let mut has_twin = false;
         for existing in core.workers.values() {
             if existing.name == worker.name && existing.owner == worker.owner {
+                has_twin = true;
                 worker.failures.store(existing.failures.load(Ordering::Relaxed), Ordering::Relaxed);
                 worker.timeouts.store(existing.timeouts.load(Ordering::Relaxed), Ordering::Relaxed);
                 worker.suspended_until.store(existing.suspended_until.load(Ordering::Relaxed), Ordering::Relaxed);
@@ -1851,6 +1915,13 @@ impl RelayCore {
                 // rather than at the next ping stall.
                 existing.liveness_check.notify_one();
             }
+        }
+        if let (false, Some(state)) = (has_twin, recalled) {
+            worker.restore(&state);
+            tracing::warn!(
+                "worker {} (owner {}) reconnected with its saved state: paused={}, {} failure strikes, \
+                 suspended until {}", worker.name, worker.owner, state.paused, state.failures,
+                state.suspended_until);
         }
         let worker = Arc::new(worker);
         core.workers.insert(worker.id.clone(), worker.clone());
@@ -2054,16 +2125,25 @@ impl RelayCore {
     /// spawns their failovers).
     fn close_worker_sync(&self, worker: &Arc<WorkerState>) -> Vec<Arc<Lease>> {
         worker.closing.store(true, Ordering::Relaxed);
-        let doomed: Vec<Arc<Lease>> = {
+        let (doomed, has_twin): (Vec<Arc<Lease>>, bool) = {
             let mut core = self.lock();
             core.workers.remove(&worker.id);
+            let has_twin = core.workers.values()
+                .any(|w| w.owner == worker.owner && w.name == worker.name);
             core.probing_models.remove(&worker.id);
             core.probing.retain(|_, (wid, _)| wid != &worker.id);
-            core.jobs.values()
+            let doomed = core.jobs.values()
                 .filter(|lease| lease.worker == worker.id)
                 .cloned()
-                .collect()
+                .collect();
+            (doomed, has_twin)
         };
+        // A live twin (the reconnect that replaced this socket) already
+        // carries the state and may have changed it since; only the last
+        // connection of a machine saves it.
+        if !has_twin {
+            self.remember_worker(worker);
+        }
         let mut reissue: Vec<Arc<Lease>> = Vec::new();
         for lease in doomed {
             let already_failing_over = lease.failovering.load(Ordering::Relaxed);
@@ -4144,7 +4224,9 @@ impl RelayCore {
                 "worker {} ({}) un-paused by the dashboard: strikes, suspension, and \
                  backoff ladder reset", worker.name, worker.id);
         }
+        let worker = worker.clone();
         drop(core);
+        self.remember_worker(&worker);
         self.changed.notify_waiters();
         Some(new_state)
     }
@@ -4627,6 +4709,7 @@ mod timing_tests {
             exchange: Arc::new(ExchangeStore::open(temp_path("exchange")).unwrap()),
             availability: Arc::new(AvailabilityStore::open(temp_path("availability")).unwrap()),
             abuse: Arc::new(AbuseMonitor::open(temp_path("abuse")).unwrap()),
+            worker_state: Arc::new(WorkerStateStore::in_memory()),
             preempt_cooldown_ms: AtomicU64::new(30_000),
             comms_tx: mpsc::unbounded_channel().0,
             failover_attempts: 2,
@@ -4650,6 +4733,7 @@ mod timing_tests {
             exchange: Arc::new(ExchangeStore::open(temp_path("exchange-ap")).unwrap()),
             availability: Arc::new(AvailabilityStore::open(temp_path("avail-ap")).unwrap()),
             abuse: Arc::new(AbuseMonitor::open(temp_path("abuse-ap")).unwrap()),
+            worker_state: Arc::new(WorkerStateStore::in_memory()),
             preempt_cooldown_ms: AtomicU64::new(30_000),
             comms_tx: mpsc::unbounded_channel().0,
             failover_attempts: 2,
@@ -4851,6 +4935,7 @@ mod contribution_tests {
             exchange: exchange.clone(),
             availability: availability.clone(),
             abuse,
+            worker_state: Arc::new(WorkerStateStore::in_memory()),
             preempt_cooldown_ms: AtomicU64::new(30_000),
             comms_tx: mpsc::unbounded_channel().0,
             failover_attempts: 2,
@@ -6005,6 +6090,7 @@ mod normalization_tests {
             exchange: Arc::new(ExchangeStore::open(temp_path(&format!("{tag}-exchange"))).unwrap()),
             availability: Arc::new(AvailabilityStore::open(temp_path(&format!("{tag}-avail"))).unwrap()),
             abuse: Arc::new(AbuseMonitor::open(temp_path(&format!("{tag}-abuse"))).unwrap()),
+            worker_state: Arc::new(WorkerStateStore::in_memory()),
             preempt_cooldown_ms: AtomicU64::new(30_000),
             comms_tx: mpsc::unbounded_channel().0,
             failover_attempts: 2,
@@ -6142,6 +6228,10 @@ mod stats_features_tests {
     }
 
     pub(super) fn fixture(tag: &str) -> Arc<RelayCore> {
+        fixture_with_state(tag, Arc::new(WorkerStateStore::in_memory()))
+    }
+
+    fn fixture_with_state(tag: &str, worker_state: Arc<WorkerStateStore>) -> Arc<RelayCore> {
         Arc::new(RelayCore {
             inner: Mutex::new(Core::default()),
             waiting: AtomicUsize::new(0),
@@ -6151,6 +6241,7 @@ mod stats_features_tests {
             exchange: Arc::new(ExchangeStore::open(temp_path(&format!("{tag}-exchange"))).unwrap()),
             availability: Arc::new(AvailabilityStore::open(temp_path(&format!("{tag}-avail"))).unwrap()),
             abuse: Arc::new(AbuseMonitor::open(temp_path(&format!("{tag}-abuse"))).unwrap()),
+            worker_state,
             preempt_cooldown_ms: AtomicU64::new(30_000),
             comms_tx: mpsc::unbounded_channel().0,
             failover_attempts: 2,
@@ -6484,6 +6575,99 @@ mod stats_features_tests {
         assert_eq!(worker.job_count.load(Ordering::Relaxed), 1, "in-flight job_count preserved");
         // Unknown worker id => false (404 at the HTTP layer).
         assert!(!core.reset_worker_stats("no-such-worker"));
+    }
+
+    fn mark_bad(worker: &WorkerState, until: u64) {
+        worker.paused.store(true, Ordering::Relaxed);
+        worker.failures.store(3, Ordering::Relaxed);
+        worker.timeouts.store(1, Ordering::Relaxed);
+        worker.suspended_until.store(until, Ordering::Relaxed);
+        worker.suspensions.store(2, Ordering::Relaxed);
+        worker.hang_failures.store(4, Ordering::Relaxed);
+        worker.owner_last_used_ms.store(1_234, Ordering::Relaxed);
+    }
+
+    fn assert_bad(worker: &WorkerState, until: u64) {
+        assert!(worker.paused.load(Ordering::Relaxed), "pause kept");
+        assert_eq!(worker.failures.load(Ordering::Relaxed), 3, "strikes kept");
+        assert_eq!(worker.timeouts.load(Ordering::Relaxed), 1, "timeout run kept");
+        assert_eq!(worker.suspended_until.load(Ordering::Relaxed), until, "suspension kept");
+        assert_eq!(worker.suspensions.load(Ordering::Relaxed), 2, "backoff ladder kept");
+        assert_eq!(worker.hang_failures.load(Ordering::Relaxed), 4, "hang failures kept");
+        assert_eq!(worker.owner_last_used_ms.load(Ordering::Relaxed), 1_234, "owner affinity kept");
+    }
+
+    /// ST-05: a worker that disconnects and reconnects later (no live twin
+    /// left in the registry) used to come back unpaused with no strikes, so
+    /// an owner's pause was lost and a quarantined worker was routed again.
+    #[test]
+    fn pause_and_strikes_survive_a_disconnect_then_reconnect() {
+        let core = fixture("st05-reconnect");
+        let until = epoch() as u64 + 3_600;
+        let first = attach_worker(&core, "alice", "gpu-box");
+        mark_bad(&first, until);
+        core.close_worker_sync(&first);
+        assert!(!core.has_worker(&first.id));
+
+        let second = attach_worker(&core, "alice", "gpu-box");
+        assert_bad(&second, until);
+        let other_owner = attach_worker(&core, "bob", "gpu-box");
+        assert!(!other_owner.paused.load(Ordering::Relaxed), "state is per owner");
+        assert_eq!(other_owner.failures.load(Ordering::Relaxed), 0);
+    }
+
+    /// ST-05: the state of a worker that is still connected when relayd
+    /// stops comes back when it reconnects to the new process.
+    #[test]
+    fn pause_and_strikes_survive_a_relayd_restart() {
+        let path = temp_path("st05-restart-state");
+        let until = epoch() as u64 + 3_600;
+        {
+            let core = fixture_with_state("st05-restart-a",
+                Arc::new(WorkerStateStore::open(&path).unwrap()));
+            let worker = attach_worker(&core, "alice", "gpu-box");
+            mark_bad(&worker, until);
+            core.remember_live_workers(); // the reap tick
+            core.worker_state.flush().unwrap(); // the saver
+        }
+        let core = fixture_with_state("st05-restart-b",
+            Arc::new(WorkerStateStore::open(&path).unwrap()));
+        let worker = attach_worker(&core, "alice", "gpu-box");
+        assert_bad(&worker, until);
+        let _ = std::fs::remove_file(&path);
+    }
+
+    /// ST-05: while a reconnect overlaps its old socket, the periodic save
+    /// takes the new connection's state, not the stale one's.
+    #[test]
+    fn periodic_save_prefers_the_newest_connection() {
+        let core = fixture("st05-overlap");
+        let ghost = attach_worker(&core, "alice", "gpu-box");
+        ghost.paused.store(true, Ordering::Relaxed);
+        let current = attach_worker(&core, "alice", "gpu-box");
+        assert_eq!(core.toggle_pause(&current.id), Some(false));
+        for _ in 0..8 {
+            core.remember_live_workers();
+            let saved = core.worker_state.recall("alice", "gpu-box", epoch() as u64).unwrap();
+            assert!(!saved.paused, "the ghost's old pause must not be saved");
+        }
+    }
+
+    /// ST-05: an un-pause from the dashboard is remembered too, so a later
+    /// reconnect does not bring back the old pause.
+    #[test]
+    fn unpause_is_remembered_across_a_reconnect() {
+        let core = fixture("st05-unpause");
+        let first = attach_worker(&core, "alice", "gpu-box");
+        mark_bad(&first, epoch() as u64 + 3_600);
+        core.close_worker_sync(&first);
+        let second = attach_worker(&core, "alice", "gpu-box");
+        assert_eq!(core.toggle_pause(&second.id), Some(false));
+        core.close_worker_sync(&second);
+        let third = attach_worker(&core, "alice", "gpu-box");
+        assert!(!third.paused.load(Ordering::Relaxed));
+        assert_eq!(third.failures.load(Ordering::Relaxed), 0);
+        assert_eq!(third.suspensions.load(Ordering::Relaxed), 0);
     }
 }
 

@@ -76,12 +76,19 @@ async fn main() -> Result<()> {
         Ok(monitor) => Arc::new(monitor),
         Err(err) => anyhow::bail!("cannot open abuse file {abuse_file}: {err}"),
     };
+    let worker_state_file = std::env::var("RELAY_WORKER_STATE_FILE")
+        .unwrap_or_else(|_| "data/worker-state.json".to_string());
+    let worker_state = match relay::worker_state::WorkerStateStore::open(&worker_state_file) {
+        Ok(store) => Arc::new(store),
+        Err(err) => anyhow::bail!("cannot open worker state file {worker_state_file}: {err}"),
+    };
     // These stores change memory only; the savers write them every few
     // seconds off the runtime, and once more when the process is told to
     // stop. Availability is the largest file and changes least, so it is
     // written less often.
-    let stores: [(&'static str, Arc<dyn Flush>, Duration); 5] = [
+    let stores: [(&'static str, Arc<dyn Flush>, Duration); 6] = [
         ("usage", usage.clone(), Duration::from_secs(5)),
+        ("worker state", worker_state.clone(), Duration::from_secs(5)),
         ("ledger", ledger.clone(), Duration::from_secs(5)),
         ("exchange ledger", exchange.clone(), Duration::from_secs(5)),
         ("abuse monitor", abuse.clone(), Duration::from_secs(5)),
@@ -144,7 +151,7 @@ async fn main() -> Result<()> {
         Arc::new(relay::comms::CommsStore::new(0, 0, None))
     };
     let core = RelayCore::new(usage.clone(), ledger.clone(), exchange, availability, abuse,
-                              comms_tx, failover_attempts);
+                              worker_state, comms_tx, failover_attempts);
     let releases_dir = std::env::var("RELAY_RELEASES_DIR")
         .unwrap_or_else(|_| "data/releases".to_string());
     let releases = match relay::releases::ReleaseStore::open(&releases_dir) {
