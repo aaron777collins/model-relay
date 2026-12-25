@@ -140,7 +140,6 @@ async fn start_server_with_admins(tag: &str, owners: &[(&str, &str)],
              exchange: server_exchange, core, comms }
 }
 
-#[allow(clippy::too_many_arguments)]
 /// `ready` fires on registration, but the relay then sends each new worker a
 /// benchmark and vision probes that briefly occupy its slots. Wait for those
 /// probes, so routing assertions do not race them. A stalling worker never
@@ -168,6 +167,7 @@ async fn wait_for_waiting(server: &Server, expected: u64) {
     panic!("never saw {expected} waiting requests: {}", server.core.status()["waiting"]);
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn fake_worker(url: String, bearer: String, owner: String, name: String,
                      models: Vec<String>, contexts: HashMap<String, u64>, content: String,
                      ready: mpsc::Sender<()>) {
@@ -2806,7 +2806,7 @@ async fn pinned_job_on_failing_worker_errors_in_place() {
     let mut entries = Vec::new();
     for _ in 0..50 {
         entries = server.comms.snapshot(None);
-        if entries.len() >= 1 { break; }
+        if !entries.is_empty() { break; }
         tokio::time::sleep(std::time::Duration::from_millis(50)).await;
     }
     assert_eq!(entries.len(), 1, "one attempt only: {entries:?}");
