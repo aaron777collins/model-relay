@@ -35,7 +35,7 @@
       <a class="brand" href="/"><img class="mark mark-light" src="/static/img/logo-light.png" alt="" aria-hidden="true"><img class="mark mark-dark" src="/static/img/logo-dark.png" alt="" aria-hidden="true">OpenMyToken</a>
       <nav aria-label="Download">
         <a href="/#how">How it works</a>
-        <a href="/docs/HOW-TO-ADD-A-WORKER.md">Full guide</a>
+        <a class="primary" href="/docs/HOW-TO-ADD-A-WORKER.md">Full guide</a>
         <a href="/docs/AGENT-ONBOARDING.md">For AI agents</a>
       </nav>
     </header>
@@ -75,12 +75,14 @@
   --owner your-name `
   --token "relay-YOUR-API-KEY" `
   --backend http://127.0.0.1:11434/v1</code><button class="secondary copy" type="button" data-target="cmd-win" aria-label="Copy Windows command">Copy</button></div>
-            <div class="cmd" hidden><code id="cmd-unix" class="cmd-code">./relay-worker \
+            <div class="cmd" hidden><code id="cmd-unix" class="cmd-code">chmod +x ./relay-worker
+./relay-worker \
   --server wss://openmytoken.com/worker \
   --owner your-name \
   --token "relay-YOUR-API-KEY" \
   --backend http://127.0.0.1:11434/v1</code><button class="secondary copy" type="button" data-target="cmd-unix" aria-label="Copy Linux/macOS command">Copy</button></div>
           </div>
+          <p class="dl-note">The command runs the file you downloaded. On Linux and macOS its first line makes that file runnable.</p>
           <p class="dl-note">Models are auto-detected from your model server. Keep the terminal open for a first test; when you&rsquo;re happy, install it as a service (Task Scheduler on Windows, systemd on Linux) so it survives reboots &mdash; the <a href="/docs/HOW-TO-ADD-A-WORKER.md">full guide</a> shows how.</p>
         </div>
       </section>
@@ -109,10 +111,36 @@
       "macos-aarch64": "macOS (Apple Silicon)",
       "macos-x86_64": "macOS (Intel)"
     };
+    var ARGS = [
+      "--server wss://openmytoken.com/worker",
+      "--owner your-name",
+      "--token \"relay-YOUR-API-KEY\"",
+      "--backend http://127.0.0.1:11434/v1"
+    ];
     var grid = document.getElementById("dl-grid");
+    var tabs = document.querySelectorAll(".os-tabs button");
+    var cmds = document.querySelectorAll(".cmd");
+
+    function osOf(platform) { return platform.indexOf("windows") === 0 ? "win" : "unix"; }
+    function fileOf(target) { return (target.url || "").split("/").pop() || ""; }
+
+    // The command runs the file the download button saves, under its own name.
+    function showCommand(os, file) {
+      var code = document.getElementById("cmd-" + os);
+      code.textContent = os === "win"
+        ? ".\\" + file + " `\n  " + ARGS.join(" `\n  ")
+        : "chmod +x ./" + file + "\n./" + file + " \\\n  " + ARGS.join(" \\\n  ");
+    }
+
+    function selectTab(os) {
+      tabs.forEach(function (t) { t.setAttribute("aria-pressed", String(t.dataset.os === os)); });
+      cmds.forEach(function (c) { c.hidden = c.querySelector("code").id !== "cmd-" + os; });
+    }
+
     fetch("/api/worker-release").then(function (r) { return r.json(); }).then(function (manifest) {
       var latest = document.getElementById("dl-latest");
-      latest.textContent = "latest version " + (manifest.latest || "?");
+      latest.textContent = manifest.latest ? "latest version " + manifest.latest : "";
+      latest.hidden = !manifest.latest;
       var targets = (manifest.targets || []).slice().sort(function (a, b) {
         return (NAMES[a.platform] || a.platform).localeCompare(NAMES[b.platform] || b.platform);
       });
@@ -120,7 +148,10 @@
         grid.innerHTML = '<p class="dl-unavailable">No worker builds are published yet &mdash; build from source instead.</p>';
         return;
       }
+      var shown = {};
       targets.forEach(function (t) {
+        var os = osOf(t.platform);
+        if (!shown[os]) { shown[os] = true; showCommand(os, fileOf(t)); }
         var card = document.createElement("article");
         card.className = "dl-card";
         var name = NAMES[t.platform] || t.platform;
@@ -131,12 +162,13 @@
         btn.className = "dl-btn";
         btn.href = t.url;
         btn.setAttribute("download", "");
-        btn.innerHTML = "Download worker <span class=\"os\">" + name + " · v" + (t.version || "?") + "</span>";
+        btn.innerHTML = "Download worker <span class=\"os\">" + name + (t.version ? " · v" + t.version : "") + "</span>";
+        btn.addEventListener("click", function () { showCommand(os, fileOf(t)); selectTab(os); });
         card.appendChild(btn);
         var meta = document.createElement("div");
         meta.className = "dl-meta";
         var file = document.createElement("span");
-        file.textContent = (t.url || "").split("/").pop() || "";
+        file.textContent = fileOf(t);
         var sha = document.createElement("code");
         sha.textContent = "SHA-256 " + (t.sha256 || "");
         meta.appendChild(file);
@@ -149,13 +181,8 @@
       grid.innerHTML = '<p class="dl-unavailable">The release list is unavailable right now. Try the <a href="/docs/HOW-TO-ADD-A-WORKER.md">full guide</a> for direct download links.</p>';
     });
 
-    var tabs = document.querySelectorAll(".os-tabs button");
-    var cmds = document.querySelectorAll(".cmd");
     tabs.forEach(function (tab) {
-      tab.addEventListener("click", function () {
-        tabs.forEach(function (t) { t.setAttribute("aria-pressed", String(t === tab)); });
-        cmds.forEach(function (c) { c.hidden = c.querySelector("code").id !== "cmd-" + tab.dataset.os; });
-      });
+      tab.addEventListener("click", function () { selectTab(tab.dataset.os); });
     });
 
     document.querySelectorAll(".copy").forEach(function (button) {
@@ -163,22 +190,24 @@
         var target = document.getElementById(button.dataset.target);
         if (!target) return;
         var text = target.textContent;
-        var done = function () {
-          var old = button.textContent;
-          button.textContent = "Copied";
-          setTimeout(function () { button.textContent = old; }, 1400);
+        var label = button.dataset.label || (button.dataset.label = button.textContent);
+        var flash = function (message) {
+          button.textContent = message;
+          setTimeout(function () { button.textContent = label; }, 1400);
         };
+        var done = function () { flash("Copied"); };
+        var failed = function () { flash("Copy failed"); };
         if (navigator.clipboard && navigator.clipboard.writeText) {
-          navigator.clipboard.writeText(text).then(done, done);
+          navigator.clipboard.writeText(text).then(done, failed);
         } else {
           var range = document.createRange();
           range.selectNodeContents(target);
           var sel = window.getSelection();
           sel.removeAllRanges();
           sel.addRange(range);
-          document.execCommand("copy");
+          var ok = document.execCommand("copy");
           sel.removeAllRanges();
-          done();
+          (ok ? done : failed)();
         }
       });
     });

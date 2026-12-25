@@ -156,6 +156,8 @@ textarea{resize:vertical}
 .landing-nav nav{display:flex;align-items:center;gap:18px}
 .landing-nav nav a{color:var(--muted);font-size:14px;font-weight:560}
 .landing-nav nav a:hover{color:var(--ink)}
+.landing-nav nav a.primary,.landing-nav nav a.primary:hover{color:#fff}
+.landing-nav nav a.primary:hover{background:#194c38}
 .landing main{width:min(100%,1080px);margin-inline:auto;padding:0 clamp(18px,4vw,54px) 60px;display:grid;gap:26px;align-content:start}
 .hero{padding:clamp(48px,9vh,110px) 0 30px;display:grid;gap:20px;justify-items:start}
 .hero h1{font-size:clamp(38px,6vw,64px);font-weight:700;letter-spacing:-.06em;line-height:1.05}
