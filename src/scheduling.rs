@@ -1882,7 +1882,12 @@ impl RelayCore {
                     selection: Option<SelectionTiming>) -> Arc<Lease> {
         core.turn += 1;
         worker.last_assigned.store(core.turn, Ordering::Relaxed);
-        worker.last_request.store(epoch() as u64, Ordering::Relaxed);
+        // "Last request" and the cache cooldown follow user requests only.
+        // The hub's own vision probe and benchmark are not conversations,
+        // so they must not make a fresh worker look warm.
+        if session.kind == JobKind::Chat {
+            worker.last_request.store(epoch() as u64, Ordering::Relaxed);
+        }
         // Owner-affinity window (Feature 1): the owner's own dispatch
         // anchors the window at dispatch time; a healthy completion
         // refreshes it so long jobs anchor at completion instead.
@@ -5359,6 +5364,32 @@ mod contribution_tests {
                 allocation: Allocation) -> Arc<Lease> {
         let mut c = core.lock();
         core.lease_locked(session, worker, allocation, None, &mut c, None)
+    }
+
+    /// The vision probe and benchmark the hub sends a newly connected worker
+    /// are not user requests. They must not set "Last request" or start the
+    /// cache cooldown, or a worker that never served anyone looks warm.
+    #[test]
+    fn probe_and_benchmark_leases_do_not_set_last_request() {
+        let f = fixture("last-request-kind");
+        let (worker, _rx) = add_worker_with_rx(&f, "bob", "w1", 2);
+        let kind_session = |kind: JobKind| Session::new(
+            None, None, 0, "fast".to_string(), None, false,
+            "m".to_string(), serde_json::json!({"max_tokens": 8}), kind).0;
+        for kind in [JobKind::Probe, JobKind::Benchmark] {
+            let lease = lease_on(&f.core, &worker, kind_session(kind), Allocation::None);
+            f.core.drop_lease(&lease, &mut f.core.lock());
+        }
+        assert_eq!(worker.last_request.load(Ordering::Relaxed), 0, "synthetic job set last_request");
+        assert_eq!(worker.cooldown_remaining(10), 0);
+        assert_eq!(worker.cooldown_free(10), 2, "synthetic job held a cooldown slot");
+        assert!(f.core.status()["workers"][0]["last_request"].is_null());
+
+        let lease = lease_on(&f.core, &worker, kind_session(JobKind::Chat), Allocation::None);
+        f.core.drop_lease(&lease, &mut f.core.lock());
+        assert!(worker.last_request.load(Ordering::Relaxed) > 0, "a chat sets last_request");
+        assert!(worker.cooldown_remaining(10) > 590, "a chat starts the 10 minute cooldown");
+        assert_eq!(worker.cooldown_free(10), 1);
     }
 
     /// §5.2 guard 1: never preempt a credit-class job — neither a lease
