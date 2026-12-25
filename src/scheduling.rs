@@ -161,8 +161,8 @@ fn preempt_cooldown_ms() -> u64 {
 pub const OWNER_AFFINITY_SECS: f64 = 600.0;
 
 /// The configured owner-affinity window in milliseconds, read from
-/// `RELAY_OWNER_AFFINITY_SECS` when set (invalid values fall back to the
-/// default).
+/// `RELAY_OWNER_AFFINITY_SECS` once, when the core is built (invalid values fall back
+/// to the default).
 fn owner_affinity_ms() -> u64 {
     std::env::var("RELAY_OWNER_AFFINITY_SECS")
         .ok()
@@ -180,8 +180,8 @@ fn owner_affinity_ms() -> u64 {
 pub const PREEMPT_HOLD_SECS: f64 = 5.0;
 
 /// The configured preemption slot-hold in milliseconds, read from
-/// `RELAY_PREEMPT_HOLD_SECS` when set (invalid values fall back to the
-/// default).
+/// `RELAY_PREEMPT_HOLD_SECS` once, when the core is built (invalid values fall back
+/// to the default).
 fn preempt_hold_ms() -> u64 {
     std::env::var("RELAY_PREEMPT_HOLD_SECS")
         .ok()
@@ -1430,6 +1430,12 @@ pub struct RelayCore {
     /// Earned-credit bump cooldown per worker in milliseconds (initialised
     /// from PREEMPT_COOLDOWN_SECS). Guards §5.2 #4.
     preempt_cooldown_ms: AtomicU64,
+    /// Owner-affinity window in milliseconds (initialised from
+    /// RELAY_OWNER_AFFINITY_SECS, see OWNER_AFFINITY_SECS).
+    owner_affinity_ms: AtomicU64,
+    /// Preemption slot-hold in milliseconds (initialised from
+    /// RELAY_PREEMPT_HOLD_SECS, see PREEMPT_HOLD_SECS).
+    preempt_hold_ms: AtomicU64,
     /// Sender for comms capture entries (Dec 22 2026): exactly one
     /// comms::CommsEntry per chat lease attempt, emitted in drop_lease.
     /// The consumer (relayd's drain task) holds the receiver; send errors
@@ -1465,6 +1471,8 @@ impl RelayCore {
             abuse,
             worker_state,
             preempt_cooldown_ms: AtomicU64::new(preempt_cooldown_ms()),
+            owner_affinity_ms: AtomicU64::new(owner_affinity_ms()),
+            preempt_hold_ms: AtomicU64::new(preempt_hold_ms()),
             comms_tx,
             failover_attempts,
             auto_pause_suspensions: auto_pause_suspensions(),
@@ -1474,6 +1482,18 @@ impl RelayCore {
         tokio::spawn(core.clone().availability_task());
         tokio::spawn(core.clone().vision_task());
         core
+    }
+
+    /// Change the owner-affinity window. Lets a test use a short window
+    /// without setting RELAY_OWNER_AFFINITY_SECS for the whole process.
+    pub fn set_owner_affinity_ms(&self, ms: u64) {
+        self.owner_affinity_ms.store(ms, Ordering::Relaxed);
+    }
+
+    /// Change the preemption slot-hold (0 turns it off). Lets a test change
+    /// it without setting RELAY_PREEMPT_HOLD_SECS for the whole process.
+    pub fn set_preempt_hold_ms(&self, ms: u64) {
+        self.preempt_hold_ms.store(ms, Ordering::Relaxed);
     }
 
     fn lock(&self) -> std::sync::MutexGuard<'_, Core> {
@@ -2570,7 +2590,7 @@ impl RelayCore {
                 // owner's own requests remain eligible. Applied after the
                 // emptiness check above so a scoped-out worker still reads
                 // as "busy" (retryable) rather than "no worker".
-                let affinity_ms = owner_affinity_ms();
+                let affinity_ms = self.owner_affinity_ms.load(Ordering::Relaxed);
                 let eligible: Vec<Arc<WorkerState>> = eligible.into_iter()
                     .filter(|w| {
                         let last = w.owner_last_used_ms.load(Ordering::Relaxed);
@@ -2771,7 +2791,8 @@ impl RelayCore {
                     && let Some(worker) = core.workers.get(&job.worker)
                 {
                     *worker.hold.lock().unwrap_or_else(|e| e.into_inner()) =
-                        Some((session.id.clone(), now_ms + preempt_hold_ms()));
+                        Some((session.id.clone(),
+                              now_ms + self.preempt_hold_ms.load(Ordering::Relaxed)));
                 }
                 // Queue accounting: a Wait choice (no free slot, or capped by
                 // allocation control) takes a place in the queue, bounded by
@@ -4685,6 +4706,8 @@ mod test_core {
                 abuse: Arc::new(AbuseMonitor::open(dir.file("abuse")).unwrap()),
                 worker_state,
                 preempt_cooldown_ms: AtomicU64::new(30_000),
+                owner_affinity_ms: AtomicU64::new((OWNER_AFFINITY_SECS * 1000.0) as u64),
+                preempt_hold_ms: AtomicU64::new((PREEMPT_HOLD_SECS * 1000.0) as u64),
                 comms_tx: mpsc::unbounded_channel().0,
                 failover_attempts: 2,
                 auto_pause_suspensions,
@@ -5797,24 +5820,12 @@ mod contribution_tests {
         assert_eq!(worker.job_count.load(Ordering::Relaxed), 1, "alice still running");
     }
 
-    /// Serializes the tests that mutate process-wide env vars (see the
-    /// ledger tests): cargo test runs tests in parallel threads, and the
-    /// affinity/hold windows are read from the environment at routing
-    /// time, so un-serialized mutation would flake the neighbours.
-    fn env_lock() -> std::sync::MutexGuard<'static, ()> {
-        static LOCK: std::sync::OnceLock<Mutex<()>> = std::sync::OnceLock::new();
-        LOCK.get_or_init(|| Mutex::new(()))
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-    }
-
     /// Feature 1: after the owner's own request uses their worker, a
     /// different caller (and an anonymous guest) cannot have it while the
     /// affinity window is live, even though the slot is idle; the owner
     /// himself stays eligible.
     #[tokio::test]
     async fn owner_affinity_reserves_own_worker_for_owner() {
-        let _env = env_lock();
         let f = fixture("affinity-own");
         let (worker, _rx) = add_worker_with_rx(&f, "bob", "aff-own-w1", 1);
         // bob's own request leases the worker => the affinity window opens.
@@ -5846,13 +5857,12 @@ mod contribution_tests {
             .expect("the owner is always eligible on his own worker");
     }
 
-    /// Feature 1: the affinity window expires — once
-    /// RELAY_OWNER_AFFINITY_SECS has elapsed, the guest is admitted again.
+    /// Feature 1: the affinity window expires: once the window (1s here)
+    /// has elapsed, the guest is admitted again.
     #[tokio::test]
     async fn owner_affinity_expires() {
-        let _env = env_lock();
-        unsafe { std::env::set_var("RELAY_OWNER_AFFINITY_SECS", "1") };
         let f = fixture("affinity-exp");
+        f.core.set_owner_affinity_ms(1000);
         let (worker, _rx) = add_worker_with_rx(&f, "bob", "aff-exp-w1", 1);
         let (s_bob, _rb) = session_with_rx("bob");
         let lease = f.core.reserve(s_bob, false, Duration::from_millis(100), None).await
@@ -5873,7 +5883,29 @@ mod contribution_tests {
         let lease = f.core.reserve(s_dave2, false, Duration::from_secs(2), None).await
             .expect("the affinity window expired => guest admitted");
         assert_eq!(lease.worker, worker.id);
-        unsafe { std::env::remove_var("RELAY_OWNER_AFFINITY_SECS") };
+    }
+
+    /// A short window set on one core does not change another core's
+    /// window, so tests running side by side do not see each other's
+    /// settings (they used to share RELAY_OWNER_AFFINITY_SECS).
+    #[tokio::test]
+    async fn owner_affinity_window_belongs_to_one_core() {
+        let short = fixture("affinity-short");
+        short.core.set_owner_affinity_ms(0);
+        let f = fixture("affinity-default");
+        let (_worker, _rx) = add_worker_with_rx(&f, "bob", "aff-default-w1", 1);
+        let (s_bob, _rb) = session_with_rx("bob");
+        let lease = f.core.reserve(s_bob, false, Duration::from_millis(100), None).await
+            .expect("owner leases own worker");
+        {
+            let mut c = f.core.lock();
+            f.core.drop_lease(&lease, &mut c);
+        }
+        let (s_dave, _rd) = session_with_rx("dave");
+        assert!(matches!(
+            f.core.reserve(s_dave, false, Duration::from_millis(50), None).await,
+            Err(ref e) if e.code == "workers_busy"),
+            "the other core keeps its default window");
     }
 
     /// Feature 2: an owner-recall preemption holds the victim worker's
@@ -5885,7 +5917,6 @@ mod contribution_tests {
     /// consumes the hold with its lease.
     #[tokio::test]
     async fn preempt_hold_gives_freed_slot_to_the_preemptor() {
-        let _env = env_lock();
         // --- Phase A: a live hold admits only the holding session. ---
         let f = fixture("preempt-hold-a");
         let (w2, _rx2) = add_worker_with_rx(&f, "bob", "hold-w2", 1);
@@ -5967,7 +5998,6 @@ mod contribution_tests {
     /// queued waiter take the owner's slot.
     #[tokio::test]
     async fn owner_recall_does_not_wait_for_the_victims_reissue() {
-        let _env = env_lock();
         let f = fixture("preempt-no-reissue-wait");
         let (bob_w, mut bob_cmd) = add_worker_with_rx(&f, "bob", "recall-bob", 1);
         let (other_w, mut other_cmd) = add_worker_with_rx(&f, "carol", "recall-other", 1);
@@ -6022,7 +6052,7 @@ mod contribution_tests {
     }
 
     /// Feature 3: the preempt loop is bounded by the request's wait
-    /// deadline. The slot-hold is disabled (RELAY_PREEMPT_HOLD_SECS=0) so
+    /// deadline. The slot-hold is disabled (set_preempt_hold_ms(0)) so
     /// freed slots really are stolen by parked guests — the pre-fix
     /// steady state — and new victims keep arriving; without the deadline
     /// gate the preemptor would loop until every guest was burned. With
@@ -6030,9 +6060,8 @@ mod contribution_tests {
     /// falls into Choice::Wait, and returns the 503 workers_busy.
     #[tokio::test]
     async fn preempt_loop_is_bounded_by_the_wait_deadline() {
-        let _env = env_lock();
-        unsafe { std::env::set_var("RELAY_PREEMPT_HOLD_SECS", "0") };
         let f = fixture("preempt-deadline");
+        f.core.set_preempt_hold_ms(0);
         let (worker, mut cmd_rx) = add_worker_with_rx(&f, "bob", "pd-bob", 8);
         // Eight borrowed jobs fill the worker's slots.
         for _ in 0..8 {
@@ -6086,7 +6115,6 @@ mod contribution_tests {
         for guest in guests {
             guest.abort();
         }
-        unsafe { std::env::remove_var("RELAY_PREEMPT_HOLD_SECS") };
     }
 
     /// An anonymous guest session: no caller, so no admission cap applies.
@@ -6130,11 +6158,11 @@ mod contribution_tests {
     /// window closes.
     #[tokio::test]
     async fn waiter_rescans_when_owner_affinity_expires() {
-        let _env = env_lock();
         let f = fixture("wake-affinity");
         let (worker, _rx) = add_worker_with_rx(&f, "bob", "wake-aff-w1", 1);
         let now_ms = (epoch() * 1000.0) as u64;
-        worker.owner_last_used_ms.store(now_ms + 500 - owner_affinity_ms(), Ordering::Relaxed);
+        let window_ms = f.core.owner_affinity_ms.load(Ordering::Relaxed);
+        worker.owner_last_used_ms.store(now_ms + 500 - window_ms, Ordering::Relaxed);
         assert_guest_gets_worker_before_deadline(&f, &worker).await;
     }
 

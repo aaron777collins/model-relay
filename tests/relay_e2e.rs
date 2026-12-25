@@ -3053,30 +3053,19 @@ async fn closing_a_worker_terminates_its_socket() {
     let _ = std::fs::remove_file(&server.path);
 }
 
-/// Serializes the e2e tests that mutate process-wide env vars: cargo test
-/// runs this binary's tests in parallel on one process, and the affinity
-/// window is read from the environment at routing time.
-fn env_lock() -> std::sync::MutexGuard<'static, ()> {
-    static LOCK: std::sync::OnceLock<std::sync::Mutex<()>> = std::sync::OnceLock::new();
-    LOCK.get_or_init(|| std::sync::Mutex::new(()))
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-}
-
 /// Owner affinity (Feature 1) through the real HTTP path: after the machine
 /// owner's request uses her own worker, a GUEST request routes to a
 /// DIFFERENT worker even though the owner's worker still has a free slot
-/// and is the guest's warm choice. RELAY_OWNER_AFFINITY_SECS=4 shortens the
-/// window so the expiry can be exercised too.
+/// and is the guest's warm choice. A 4-second window on this server only
+/// lets the expiry be exercised too.
 #[tokio::test]
 async fn owner_affinity_routes_guests_off_the_owner_warmed_worker() {
-    let _env = env_lock();
-    unsafe { std::env::set_var("RELAY_OWNER_AFFINITY_SECS", "4") };
     let server = start_server("owner-affinity", &[
         ("alice", "alice-password-1"),
         ("bob", "bob-password-1"),
         ("carol", "carol-password-1"),
     ]).await;
+    server.core.set_owner_affinity_ms(4_000);
     // bob draws on network capacity (seeded credits, no own worker).
     server.exchange.record_exchange("bob", "alice", 5_000.0, "seed-aff-bob");
     let alice_key = owner_api_key(server.port, "alice", "alice-password-1").await;
@@ -3140,7 +3129,7 @@ async fn owner_affinity_routes_guests_off_the_owner_warmed_worker() {
     assert_eq!(body["choices"][0]["message"]["content"], "carol-machine",
         "the owner-warmed worker is affinity-excluded for guests");
 
-    // Window expiry (RELAY_OWNER_AFFINITY_SECS=4): once it passes, bob's
+    // Window expiry (4 seconds): once it passes, bob's
     // warm record pulls him back onto alice's node.
     tokio::time::sleep(std::time::Duration::from_millis(4300)).await;
     let (status, body) = chat_status_with_content(server.port, &bob_key, "aff-model", "hi").await;
@@ -3152,7 +3141,6 @@ async fn owner_affinity_routes_guests_off_the_owner_warmed_worker() {
     held.abort();
     alice_worker.abort();
     carol_worker.abort();
-    unsafe { std::env::remove_var("RELAY_OWNER_AFFINITY_SECS") };
     let _ = std::fs::remove_file(&server.path);
 }
 
