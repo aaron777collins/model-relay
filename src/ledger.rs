@@ -1040,7 +1040,7 @@ impl Drop for LedgerStore {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::test_support::TempDir;
+    use crate::test_support::{InTempDir, TempDir};
     use std::fs;
     use std::sync::{Mutex, OnceLock};
 
@@ -1053,24 +1053,8 @@ mod tests {
             .unwrap_or_else(|e| e.into_inner())
     }
 
-    /// A LedgerStore over a file in its own temp folder, removed on drop.
-    /// It derefs to the store.
-    struct TempLedger {
-        // Declared before `_dir` so it flushes on drop before the folder goes.
-        store: LedgerStore,
-        _dir: TempDir,
-    }
-
-    impl std::ops::Deref for TempLedger {
-        type Target = LedgerStore;
-        fn deref(&self) -> &LedgerStore {
-            &self.store
-        }
-    }
-
-    fn temp_store(name: &str) -> TempLedger {
-        let dir = TempDir::new(&format!("ledger-{name}"));
-        TempLedger { store: LedgerStore::open(dir.file("ledger")).unwrap(), _dir: dir }
+    fn temp_store(name: &str) -> InTempDir<LedgerStore> {
+        InTempDir::open(&format!("ledger-{name}"), "ledger", |p| LedgerStore::open(p).unwrap())
     }
 
     /// Two tests that pick the same name must not share a ledger file. The

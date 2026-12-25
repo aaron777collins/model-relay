@@ -460,6 +460,7 @@ fn now_ts() -> f64 {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::test_support::TempDir;
 
     fn entry(lease: &str, worker: &str, model: &str, attempt: u32) -> CommsEntry {
         CommsEntry {
@@ -476,14 +477,6 @@ mod tests {
             reply: "reply text".to_string(),
             ms: 12,
         }
-    }
-
-    fn temp_path(tag: &str) -> PathBuf {
-        std::env::temp_dir().join(format!(
-            "relay-comms-test-{}-{}.json",
-            tag,
-            std::process::id()
-        ))
     }
 
     #[test]
@@ -530,8 +523,8 @@ mod tests {
 
     #[test]
     fn persistence_roundtrip_and_atomic_file() {
-        let path = temp_path("roundtrip");
-        let _ = std::fs::remove_file(&path);
+        let dir = TempDir::new("comms-roundtrip");
+        let path = dir.file("comms");
 
         let store = CommsStore::new(50, 4096, Some(path.clone()));
         store.record(entry("l1", "w1", "m", 1));
@@ -554,13 +547,12 @@ mod tests {
         assert_eq!(snap[0].reply, "reply text");
         assert_eq!(snap[0].client, Some(7));
 
-        let _ = std::fs::remove_file(&path);
     }
 
     #[test]
     fn load_missing_file_is_ok_zero() {
-        let path = temp_path("missing");
-        let _ = std::fs::remove_file(&path);
+        let dir = TempDir::new("comms-missing");
+        let path = dir.file("comms");
         let store = CommsStore::new(10, 4096, Some(path));
         assert_eq!(store.load().unwrap(), 0);
         assert_eq!(store.kept(), 0);
@@ -568,8 +560,8 @@ mod tests {
 
     #[test]
     fn load_corrupt_file_starts_empty_and_moves_it_aside() {
-        let path = temp_path("corrupt");
-        let _ = std::fs::remove_file(crate::persist::backup_path(&path));
+        let dir = TempDir::new("comms-corrupt");
+        let path = dir.file("comms");
         std::fs::write(&path, b"{ definitely not json").unwrap();
         let store = CommsStore::new(10, 4096, Some(path.clone()));
         assert_eq!(store.load().unwrap(), 0);
@@ -578,13 +570,12 @@ mod tests {
         store.record(entry("l1", "w1", "m", 1));
         store.flush().unwrap();
         assert_eq!(CommsStore::new(10, 4096, Some(path.clone())).load().unwrap(), 1);
-        let _ = std::fs::remove_file(&path);
     }
 
     #[test]
     fn flush_skips_when_clean_and_reload_uses_file_not_memory() {
-        let path = temp_path("clean");
-        let _ = std::fs::remove_file(&path);
+        let dir = TempDir::new("comms-clean");
+        let path = dir.file("comms");
         let store = CommsStore::new(50, 4096, Some(path.clone()));
         // Nothing recorded: load from missing file, then flush (no-op, clean).
         store.load().unwrap();
@@ -594,7 +585,6 @@ mod tests {
         store.record(entry("l1", "w", "m", 1));
         store.flush().unwrap();
         assert!(path.exists());
-        let _ = std::fs::remove_file(&path);
     }
 
     // The flush used to clear its dirty flag after the write, so an entry
@@ -602,8 +592,8 @@ mod tests {
     // another entry arrived.
     #[test]
     fn an_entry_recorded_during_a_flush_is_written_by_the_next_one() {
-        let path = temp_path("during-flush");
-        let _ = std::fs::remove_file(&path);
+        let dir = TempDir::new("comms-during-flush");
+        let path = dir.file("comms");
         let store = CommsStore::new(50, 4096, Some(path.clone()));
         store.record(entry("l1", "w", "m", 1));
         // A flush in progress: the copy is taken, the write is under way.
@@ -617,7 +607,6 @@ mod tests {
         let reloaded = CommsStore::new(50, 4096, Some(path.clone()));
         assert_eq!(reloaded.load().unwrap(), 2);
         assert!(store.unsaved().is_none());
-        let _ = std::fs::remove_file(&path);
     }
 
     #[test]
@@ -869,8 +858,8 @@ mod tests {
 
     #[tokio::test]
     async fn spawn_saver_flushes_periodically_and_is_abort_safe() {
-        let path = temp_path("saver");
-        let _ = std::fs::remove_file(&path);
+        let dir = TempDir::new("comms-saver");
+        let path = dir.file("comms");
         let store = std::sync::Arc::new(CommsStore::new(10, 4096, Some(path.clone())));
         store.record(entry("l1", "w1", "m", 1));
         let saver = crate::persist::spawn_saver("comms log", store.clone(), std::time::Duration::from_millis(20));
@@ -882,6 +871,5 @@ mod tests {
         assert!(path.exists());
         let reloaded = CommsStore::new(10, 4096, Some(path.clone()));
         assert_eq!(reloaded.load().unwrap(), 1);
-        let _ = std::fs::remove_file(&path);
     }
 }

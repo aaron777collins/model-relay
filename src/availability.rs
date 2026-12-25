@@ -584,6 +584,7 @@ impl Drop for AvailabilityStore {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::test_support::{InTempDir, TempDir};
     use std::fs;
     use std::sync::{Mutex, OnceLock};
 
@@ -596,22 +597,16 @@ mod tests {
             .unwrap_or_else(|e| e.into_inner())
     }
 
-    fn temp_path(name: &str) -> std::path::PathBuf {
-        std::env::temp_dir().join(format!(
-            "availability-test-{name}-{}-{}.json",
-            std::process::id(),
-            now() as u64
-        ))
-    }
-
-    fn open_test(name: &str) -> AvailabilityStore {
-        AvailabilityStore::open_with_config(
-            temp_path(name),
-            AVAILABILITY_WINDOW_SECS_DEFAULT,
-            DISCONNECT_GRACE_SECS_DEFAULT,
-            AVAILABILITY_MAX_SEGMENTS,
-        )
-        .unwrap()
+    fn open_test(name: &str) -> InTempDir<AvailabilityStore> {
+        InTempDir::open(&format!("availability-{name}"), "availability", |p| {
+            AvailabilityStore::open_with_config(
+                p,
+                AVAILABILITY_WINDOW_SECS_DEFAULT,
+                DISCONNECT_GRACE_SECS_DEFAULT,
+                AVAILABILITY_MAX_SEGMENTS,
+            )
+            .unwrap()
+        })
     }
 
     // 1. score = tps x seconds over a closed segment, normalized to the full
@@ -654,8 +649,9 @@ mod tests {
     //    the custom 1h window, so normalization factor is 1.
     #[test]
     fn boundary_overlap_clips() {
+        let dir = TempDir::new("availability-clip");
         let store = AvailabilityStore::open_with_config(
-            temp_path("clip"),
+            dir.file("availability"),
             3600.0,
             DISCONNECT_GRACE_SECS_DEFAULT,
             AVAILABILITY_MAX_SEGMENTS,
@@ -874,7 +870,8 @@ mod tests {
     // Statistics must never stop relayd from starting.
     #[test]
     fn a_corrupt_availability_file_starts_empty() {
-        let path = temp_path("corrupt");
+        let dir = TempDir::new("availability-corrupt");
+        let path = dir.file("availability");
         fs::write(&path, b"{").unwrap();
         let store = AvailabilityStore::open_with_config(
             &path,
@@ -889,7 +886,8 @@ mod tests {
 
     #[test]
     fn persistence_roundtrip() {
-        let path = temp_path("persist");
+        let dir = TempDir::new("availability-persist");
+        let path = dir.file("availability");
         let t0 = now() - 500.0;
         {
             let store = AvailabilityStore::open_with_config(
@@ -918,7 +916,6 @@ mod tests {
         let w = AVAILABILITY_WINDOW_SECS_DEFAULT;
         let score = store.score_at("alice", t0 + 300.0);
         assert!((score - 1400.0 * w / 300.0).abs() < 1.0, "score={score}");
-        let _ = fs::remove_file(&path);
     }
 
     // 15. A member online one day at 10 tps is not penalized for the six days
@@ -968,7 +965,8 @@ mod tests {
     //     segments are gone, the tenure anchor stays at the original join time.
     #[test]
     fn first_seen_persists_across_reload_and_pruning() {
-        let path = temp_path("first-seen-prune");
+        let dir = TempDir::new("availability-first-seen-prune");
+        let path = dir.file("availability");
         let old = now() - 40.0 * 86400.0; // older than window + audit margin
         {
             let store = AvailabilityStore::open_with_config(
@@ -1001,7 +999,6 @@ mod tests {
         store.begin("alice", "w1", 10.0, recent);
         let score = store.score_at("alice", recent + 100.0);
         assert!((score - 1000.0).abs() < 1.0, "score={score} (factor 1 expected)");
-        let _ = fs::remove_file(&path);
     }
 
     // 19. Uptime is the wall-clock union of eligible segments over the
@@ -1079,7 +1076,8 @@ mod tests {
             std::env::set_var("RELAY_AVAILABILITY_WINDOW_SECS", "120");
             std::env::set_var("RELAY_DISCONNECT_GRACE_SECS", "5");
         }
-        let path = temp_path("env");
+        let dir = TempDir::new("availability-env");
+        let path = dir.file("availability");
         let store = AvailabilityStore::open(&path).unwrap();
         assert!((store.window_secs() - 120.0).abs() < 1e-9);
         assert!((store.grace_secs() - 5.0).abs() < 1e-9);
@@ -1089,7 +1087,8 @@ mod tests {
             std::env::set_var("RELAY_AVAILABILITY_WINDOW_SECS", "abc");
             std::env::set_var("RELAY_DISCONNECT_GRACE_SECS", "-1");
         }
-        let path2 = temp_path("env2");
+        let dir2 = TempDir::new("availability-env2");
+        let path2 = dir2.file("availability");
         let store2 = AvailabilityStore::open(&path2).unwrap();
         assert!((store2.window_secs() - AVAILABILITY_WINDOW_SECS_DEFAULT).abs() < 1e-9);
         assert!((store2.grace_secs() - DISCONNECT_GRACE_SECS_DEFAULT).abs() < 1e-9);
@@ -1098,8 +1097,6 @@ mod tests {
             std::env::remove_var("RELAY_AVAILABILITY_WINDOW_SECS");
             std::env::remove_var("RELAY_DISCONNECT_GRACE_SECS");
         }
-        let _ = std::fs::remove_file(&path);
-        let _ = std::fs::remove_file(&path2);
     }
 
     // 21. The 15 s ticker rebases every eligible worker. A tick with the same
@@ -1217,7 +1214,8 @@ mod tests {
     //     become one, and scores and uptime do not change.
     #[test]
     fn open_merges_back_to_back_segments_with_equal_tps() {
-        let path = temp_path("merge-on-open");
+        let dir = TempDir::new("availability-merge-on-open");
+        let path = dir.file("availability");
         let w = AVAILABILITY_WINDOW_SECS_DEFAULT;
         let t0 = now() - 50_000.0;
         let mut segments = Vec::new();
@@ -1255,14 +1253,14 @@ mod tests {
         assert!((bob - bob_raw * w / 15_000.0).abs() < 1e-3, "bob={bob}");
         let u = store.uptime_at("bob", at);
         assert!((u.up_secs - 300.0).abs() < 1e-6, "up={}", u.up_secs);
-        let _ = fs::remove_file(&path);
     }
 
     // 27. begin, end and tick change memory only. They used to rewrite the
     //     whole file (tens of MB at the segment cap) on every call.
     #[test]
     fn mutations_do_not_write_the_file() {
-        let path = temp_path("deferred");
+        let dir = TempDir::new("availability-deferred");
+        let path = dir.file("availability");
         let store = AvailabilityStore::open_with_config(
             &path,
             AVAILABILITY_WINDOW_SECS_DEFAULT,
@@ -1296,7 +1294,6 @@ mod tests {
         .unwrap();
         assert_eq!(reopened.segment_count(), 3);
         assert!(reopened.is_online("alice"));
-        let _ = fs::remove_file(&path);
     }
 
     // 28. begin and end run on the ticker's blocking thread and on worker
@@ -1306,7 +1303,8 @@ mod tests {
     //     relayd then refused to start ("cannot open availability file").
     #[test]
     fn concurrent_mutations_and_flushes_leave_a_file_that_reopens() {
-        let path = temp_path("threads");
+        let dir = TempDir::new("availability-threads");
+        let path = dir.file("availability");
         let store = std::sync::Arc::new(
             AvailabilityStore::open_with_config(
                 &path,
@@ -1353,14 +1351,14 @@ mod tests {
         )
         .expect("the file must parse after overlapping writes");
         assert_eq!(reopened.segment_count(), expected, "an older snapshot landed last");
-        let _ = fs::remove_file(&path);
     }
 
     // 26. The store file is written compact. At the old segment volume the
     //     pretty-printed file was 28 MB, about twice the compact size.
     #[test]
     fn persist_writes_compact_json() {
-        let path = temp_path("compact");
+        let dir = TempDir::new("availability-compact");
+        let path = dir.file("availability");
         let store = AvailabilityStore::open_with_config(
             &path,
             AVAILABILITY_WINDOW_SECS_DEFAULT,
@@ -1372,6 +1370,5 @@ mod tests {
         store.flush().unwrap();
         let text = fs::read_to_string(&path).unwrap();
         assert!(!text.contains('\n'), "expected compact JSON, got: {text}");
-        let _ = fs::remove_file(&path);
     }
 }

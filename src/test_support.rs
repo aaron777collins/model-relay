@@ -38,6 +38,29 @@ impl Drop for TempDir {
     }
 }
 
+/// A value, usually a store, kept together with the temp folder its files
+/// live in. It derefs to the value. The value drops first, so a store that
+/// flushes on drop writes before the folder is removed.
+pub(crate) struct InTempDir<T> {
+    value: T,
+    _dir: TempDir,
+}
+
+impl<T> InTempDir<T> {
+    /// Build the value from a file named `name`.json in a fresh folder.
+    pub(crate) fn open(tag: &str, name: &str, build: impl FnOnce(PathBuf) -> T) -> Self {
+        let dir = TempDir::new(tag);
+        InTempDir { value: build(dir.file(name)), _dir: dir }
+    }
+}
+
+impl<T> std::ops::Deref for InTempDir<T> {
+    type Target = T;
+    fn deref(&self) -> &T {
+        &self.value
+    }
+}
+
 mod tests {
     use super::*;
 
@@ -57,5 +80,19 @@ mod tests {
         std::fs::write(path.join("ledger.json.bak"), b"{}").unwrap();
         drop(dir);
         assert!(!path.exists(), "the folder outlived its TempDir");
+    }
+
+    #[test]
+    fn a_held_value_drops_before_its_folder_goes() {
+        struct WritesOnDrop(PathBuf);
+        impl Drop for WritesOnDrop {
+            fn drop(&mut self) {
+                std::fs::write(&self.0, b"{}").expect("the folder was gone before the value dropped");
+            }
+        }
+        let held = InTempDir::open("held", "store", WritesOnDrop);
+        let folder = held.0.parent().unwrap().to_path_buf();
+        drop(held);
+        assert!(!folder.exists(), "the folder outlived its value");
     }
 }

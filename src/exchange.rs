@@ -611,7 +611,7 @@ impl Drop for ExchangeStore {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::sync::atomic::{AtomicU64, Ordering};
+    use crate::test_support::{InTempDir, TempDir};
     use std::sync::{Mutex, OnceLock};
 
     /// Serializes tests that mutate process-wide env vars (cargo runs tests
@@ -623,18 +623,8 @@ mod tests {
             .unwrap_or_else(|e| e.into_inner())
     }
 
-    static SEQ: AtomicU64 = AtomicU64::new(0);
-
-    fn temp_path(name: &str) -> std::path::PathBuf {
-        let n = SEQ.fetch_add(1, Ordering::SeqCst);
-        std::env::temp_dir().join(format!(
-            "exchange-test-{name}-{}-{n}.json",
-            std::process::id()
-        ))
-    }
-
-    fn open_tmp(name: &str) -> ExchangeStore {
-        ExchangeStore::open(temp_path(name)).unwrap()
+    fn open_tmp(name: &str) -> InTempDir<ExchangeStore> {
+        InTempDir::open(&format!("exchange-{name}"), "exchange", |p| ExchangeStore::open(p).unwrap())
     }
 
     /// An empty f64 sum in Rust is -0.0, which the dashboard used to print
@@ -697,7 +687,8 @@ mod tests {
 
     #[test]
     fn duplicate_exchange_id_is_idempotent() {
-        let path = temp_path("dup");
+        let dir = TempDir::new("exchange-dup");
+        let path = dir.file("exchange");
         let store = ExchangeStore::open(&path).unwrap();
         assert_eq!(
             store.record_exchange("alice", "bob", 100.0, "d1"),
@@ -720,7 +711,6 @@ mod tests {
             RecordOutcome::Duplicate
         );
         assert_eq!(store.stats().entries, 2);
-        let _ = std::fs::remove_file(&path);
     }
 
     #[test]
@@ -728,7 +718,8 @@ mod tests {
         // Acceptance test for the permanent-ledger correction: an exchange
         // recorded at t0 still counts 9 days later — earned credits never
         // expire, and spending does not disappear with age either.
-        let path = temp_path("permanent");
+        let dir = TempDir::new("exchange-permanent");
+        let path = dir.file("exchange");
         let store = ExchangeStore::open(&path).unwrap();
         let t0 = now() - 8.0 * 86400.0;
         store.record_exchange_at("alice", "bob", 100.0, "old-1", t0);
@@ -745,7 +736,6 @@ mod tests {
         let recent = store.recent("alice", 10);
         assert_eq!(recent.len(), 2);
         assert!(recent.iter().all(|e| e.exchange_id == "old-1"));
-        let _ = std::fs::remove_file(&path);
     }
 
     #[test]
@@ -809,7 +799,8 @@ mod tests {
 
     #[test]
     fn stale_reservations_pruned_on_open() {
-        let path = temp_path("stale");
+        let dir = TempDir::new("exchange-stale");
+        let path = dir.file("exchange");
         let stale_ts = now() - 3600.0; // older than RESERVATION_TTL_SECS (900)
         let fresh_ts = now();
         // Build the file with serde_json (hand-escaped format strings are
@@ -826,12 +817,12 @@ mod tests {
         assert_eq!(store.outstanding_reserved("alice"), 0.0);
         assert_eq!(store.outstanding_reserved("bob"), 25.0);
         assert_eq!(store.stats().reservations, 1);
-        let _ = std::fs::remove_file(&path);
     }
 
     #[test]
     fn a_corrupt_exchange_ledger_opens_from_its_backup() {
-        let path = temp_path("backup");
+        let dir = TempDir::new("exchange-backup");
+        let path = dir.file("exchange");
         let store = ExchangeStore::open(&path).unwrap();
         assert_eq!(store.record_exchange("alice", "bob", 250.0, "b-1"), RecordOutcome::Recorded);
         store.flush().unwrap();
@@ -843,14 +834,12 @@ mod tests {
         let store = ExchangeStore::open(&path).expect("the backup must be used");
         assert!(store.supplied_total("alice") > 0.0, "the backup holds the first exchange");
         assert!(store.supplied_total("alice") < first, "the second exchange came after the backup");
-        for leftover in [path.clone(), crate::persist::backup_path(&path)] {
-            let _ = std::fs::remove_file(leftover);
-        }
     }
 
     #[test]
     fn persistence_roundtrip() {
-        let path = temp_path("persist");
+        let dir = TempDir::new("exchange-persist");
+        let path = dir.file("exchange");
         {
             let store = ExchangeStore::open(&path).unwrap();
             assert_eq!(
@@ -893,7 +882,6 @@ mod tests {
             store.record_exchange("alice", "bob", 1.0, "rt-1"),
             RecordOutcome::Duplicate
         );
-        let _ = std::fs::remove_file(&path);
     }
 
     #[test]
@@ -923,7 +911,8 @@ mod tests {
 
     #[test]
     fn entry_cap_prunes_oldest_but_balances_survive() {
-        let path = temp_path("cap");
+        let dir = TempDir::new("exchange-cap");
+        let path = dir.file("exchange");
         let store = ExchangeStore::open_with_config(&path, 10).unwrap();
         let base = 1_000_000.0;
         for i in 0..15u32 {
@@ -953,7 +942,6 @@ mod tests {
         let as_of = 1_000_150.0;
         assert_eq!(store.balance_at("p0", as_of), 1.0);
         assert_eq!(store.balance_at("r10", as_of), -1.0);
-        let _ = std::fs::remove_file(&path);
     }
 
     #[test]
@@ -987,7 +975,8 @@ mod tests {
         // SAFETY: serialized by env_lock() against other tests mutating
         // process env vars (cargo test runs tests in parallel).
         let _guard = env_lock();
-        let path = temp_path("window-env");
+        let dir = TempDir::new("exchange-window-env");
+        let path = dir.file("exchange");
         unsafe { std::env::set_var("RELAY_EXCHANGE_WINDOW_SECS", "0.001") };
         let store = ExchangeStore::open(&path).unwrap();
         let t0 = now();
@@ -995,7 +984,6 @@ mod tests {
         assert_eq!(store.balance("alice"), 50.0);
         assert_eq!(store.balance("bob"), -50.0);
         unsafe { std::env::remove_var("RELAY_EXCHANGE_WINDOW_SECS") };
-        let _ = std::fs::remove_file(&path);
     }
 
     #[test]
@@ -1003,8 +991,8 @@ mod tests {
         // Every mutation used to rewrite the whole file under the store
         // lock. They now only mark the store dirty; the saver (or drop)
         // writes it later.
-        let path = temp_path("deferred");
-        let _ = std::fs::remove_file(&path);
+        let dir = TempDir::new("exchange-deferred");
+        let path = dir.file("exchange");
         {
             let store = ExchangeStore::open(&path).unwrap();
             store.record_exchange("alice", "bob", 40.0, "df-1");
@@ -1029,7 +1017,6 @@ mod tests {
         assert_eq!(stats.invalid_count, 1);
         assert_eq!(store.balance("alice"), 40.0);
         assert_eq!(store.outstanding_reserved("alice"), 15.0);
-        let _ = std::fs::remove_file(&path);
     }
 
     #[test]
@@ -1037,7 +1024,8 @@ mod tests {
         // With a big audit log, each mutation used to serialize and write
         // the whole file (about 100 ms per call at the 250k cap, in a
         // release build). Mutations must not scale with the ledger size.
-        let path = temp_path("large");
+        let dir = TempDir::new("exchange-large");
+        let path = dir.file("exchange");
         let entries: VecDeque<ExchangeEntry> = (0..100_000u32)
             .map(|i| ExchangeEntry {
                 ts: 1_000_000.0 + f64::from(i),
@@ -1070,7 +1058,6 @@ mod tests {
             "200 mutations took {elapsed:?} on a 100k-entry ledger"
         );
         drop(store);
-        let _ = std::fs::remove_file(&path);
     }
 
     #[test]
@@ -1079,7 +1066,8 @@ mod tests {
         // entries and shifted the whole list to drop the oldest two, under
         // the store lock (ST-03). A record must not scale with the cap.
         let cap = 100_000;
-        let path = temp_path("at-cap");
+        let dir = TempDir::new("exchange-at-cap");
+        let path = dir.file("exchange");
         let entries: VecDeque<ExchangeEntry> = (0..cap as u32)
             .map(|i| ExchangeEntry {
                 ts: 1_000_000.0 + f64::from(i),
@@ -1110,14 +1098,14 @@ mod tests {
         assert_eq!(store.recent("alice", 1)[0].exchange_id, "new-1999");
         assert_eq!(store.balance("alice"), 2_000.0);
         std::mem::forget(store); // skip the 100k-entry write on drop
-        let _ = std::fs::remove_file(&path);
     }
 
     #[test]
     fn entries_stay_oldest_first_when_timestamps_arrive_out_of_order() {
         // Pruning drops the oldest by timestamp, not by arrival, so a
         // backdated record (or a clock that stepped back) is pruned first.
-        let store = ExchangeStore::open_with_config(temp_path("order"), 4).unwrap();
+        let dir = TempDir::new("exchange-order");
+        let store = ExchangeStore::open_with_config(dir.file("exchange"), 4).unwrap();
         store.record_exchange_at("a", "b", 1.0, "late", 300.0);
         store.record_exchange_at("a", "b", 1.0, "early", 100.0);
         store.record_exchange_at("a", "b", 1.0, "middle", 200.0);
@@ -1129,7 +1117,8 @@ mod tests {
     fn many_self_service_records_cost_one_write() {
         // Fleets that mostly serve their own requests used to rewrite the
         // whole file for every completed request just to bump a counter.
-        let path = temp_path("self-writes");
+        let dir = TempDir::new("exchange-self-writes");
+        let path = dir.file("exchange");
         let store = ExchangeStore::open(&path).unwrap();
         for i in 0..1000 {
             store.record_exchange("alice", "alice", 1.0, &format!("ss-{i}"));
@@ -1144,13 +1133,13 @@ mod tests {
         let store = ExchangeStore::open(&path).unwrap();
         assert_eq!(store.stats().self_service_count, 1000);
         drop(store);
-        let _ = std::fs::remove_file(&path);
     }
 
     #[test]
     fn failed_flush_keeps_the_store_dirty() {
         // A parent that is a regular file makes the write fail.
-        let blocker = temp_path("blocker");
+        let dir = TempDir::new("exchange-blocker");
+        let blocker = dir.file("exchange");
         std::fs::write(&blocker, b"not a directory").unwrap();
         let store = ExchangeStore::open(blocker.join("exchange.json")).unwrap();
         store.record_exchange("alice", "bob", 1.0, "ff-1");
@@ -1158,12 +1147,12 @@ mod tests {
         assert!(store.flush().is_err(), "the retry found nothing to write");
         assert_eq!(store.disk_writes(), 0);
         std::mem::forget(store); // its drop would only log the same error
-        let _ = std::fs::remove_file(&blocker);
     }
 
     #[tokio::test]
     async fn spawn_saver_writes_pending_changes() {
-        let path = temp_path("saver");
+        let dir = TempDir::new("exchange-saver");
+        let path = dir.file("exchange");
         let store = std::sync::Arc::new(ExchangeStore::open(&path).unwrap());
         let saver = crate::persist::spawn_saver(
             "exchange ledger", store.clone(), std::time::Duration::from_millis(20));
@@ -1176,6 +1165,5 @@ mod tests {
         assert!(store.disk_writes() >= 1, "the saver never wrote the file");
         let reopened = ExchangeStore::open(&path).unwrap();
         assert_eq!(reopened.balance("alice"), 7.0);
-        let _ = std::fs::remove_file(&path);
     }
 }

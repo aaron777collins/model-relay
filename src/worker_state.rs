@@ -159,13 +159,8 @@ impl Drop for WorkerStateStore {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::test_support::TempDir;
     use std::fs;
-
-    fn temp_path(tag: &str) -> std::path::PathBuf {
-        let path = std::env::temp_dir().join(format!("worker-state-{tag}-{}.json", std::process::id()));
-        let _ = fs::remove_file(&path);
-        path
-    }
 
     fn quarantined() -> Retained {
         Retained {
@@ -176,7 +171,8 @@ mod tests {
 
     #[test]
     fn a_corrupt_file_starts_empty() {
-        let path = temp_path("corrupt");
+        let dir = TempDir::new("worker-state-corrupt");
+        let path = dir.file("worker-state");
         fs::write(&path, b"[{").unwrap();
         let store = WorkerStateStore::open(&path).expect("a corrupt worker state file must not block startup");
         assert_eq!(store.recall("alice", "gpu-box", now_secs()), None);
@@ -185,7 +181,8 @@ mod tests {
 
     #[test]
     fn state_survives_a_reopen() {
-        let path = temp_path("reopen");
+        let dir = TempDir::new("worker-state-reopen");
+        let path = dir.file("worker-state");
         let now = now_secs();
         {
             let store = WorkerStateStore::open(&path).unwrap();
@@ -196,7 +193,6 @@ mod tests {
         assert_eq!(store.recall("alice", "gpu-box", now), Some(Retained { saved_at: now, ..quarantined() }));
         assert_eq!(store.recall("alice", "other", now), None);
         assert_eq!(store.recall("bob", "gpu-box", now), None);
-        let _ = fs::remove_file(&path);
     }
 
     #[test]
@@ -212,7 +208,8 @@ mod tests {
 
     #[test]
     fn only_health_changes_rewrite_the_file() {
-        let path = temp_path("dirty");
+        let dir = TempDir::new("worker-state-dirty");
+        let path = dir.file("worker-state");
         let store = WorkerStateStore::open(&path).unwrap();
         let now = now_secs();
         store.remember("alice", "w", quarantined(), now);
@@ -228,6 +225,5 @@ mod tests {
         store.flush().unwrap();
         store.remember("alice", "w", Retained { paused: false, ..busier }, now + 20 + REFRESH_SECS);
         assert!(store.file.is_dirty(), "an unchanged record is refreshed hourly");
-        let _ = fs::remove_file(&path);
     }
 }
