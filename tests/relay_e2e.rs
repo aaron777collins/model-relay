@@ -4934,7 +4934,7 @@ async fn real_worker_delivers_a_large_non_streaming_reply() {
     let key = owner_api_key(server.port, "alice", "alice-password-1").await;
     let answer = "z".repeat(200 * 1024);
     let backend = start_mock_backend(completion_body(&answer).to_string()).await;
-    let _worker = spawn_real_worker(&server, &key, "w-real", backend, "big-model");
+    let _worker = spawn_real_worker(server.port, &key, "w-real", backend, "big-model");
     wait_for_free_workers(&server, 1).await;
 
     let (status, body) = chat_status(server.port, &key, "big-model").await;
@@ -4949,10 +4949,10 @@ async fn real_worker_delivers_a_large_non_streaming_reply() {
 
 /// Starts the real relay-worker binary for alice, serving `model` from
 /// the backend on `backend_port`.
-fn spawn_real_worker(server: &Server, key: &str, name: &str, backend_port: u16,
+fn spawn_real_worker(hub_port: u16, key: &str, name: &str, backend_port: u16,
                      model: &str) -> tokio::process::Child {
     tokio::process::Command::new(env!("CARGO_BIN_EXE_relay-worker"))
-        .args(["--server", &format!("ws://127.0.0.1:{}/worker", server.port),
+        .args(["--server", &format!("ws://127.0.0.1:{hub_port}/worker"),
                "--owner", "alice", "--name", name,
                "--backend", &format!("http://127.0.0.1:{backend_port}/v1"),
                "--models", model, "--context", &format!("{model}=8k"),
@@ -5018,7 +5018,7 @@ async fn real_worker_backend_failures_strike_it_and_fail_over() {
         let key = owner_api_key(server.port, "alice", "alice-password-1").await;
         let (bad_port, failed) = start_failing_backend(status, body).await;
         let bad_name = format!("w1-{tag}");
-        let _bad = spawn_real_worker(&server, &key, &bad_name, bad_port, "fault-model");
+        let _bad = spawn_real_worker(server.port, &key, &bad_name, bad_port, "fault-model");
         wait_for_free_workers(&server, 1).await;
 
         // Alone, the broken worker cannot pass its failure off as an answer.
@@ -5033,7 +5033,7 @@ async fn real_worker_backend_failures_strike_it_and_fail_over() {
         // With a healthy worker beside it, the caller gets a real answer
         // and the response says who gave it.
         let good_port = start_mock_backend(completion_body("healthy").to_string()).await;
-        let _good = spawn_real_worker(&server, &key, "w2-well", good_port, "fault-model");
+        let _good = spawn_real_worker(server.port, &key, "w2-well", good_port, "fault-model");
         wait_for_free_workers(&server, 2).await;
         let response = reqwest::Client::new()
             .post(format!("http://127.0.0.1:{}/v1/chat/completions", server.port))
@@ -5063,7 +5063,7 @@ async fn real_worker_delivers_an_empty_non_streaming_reply() {
     server.ledger.credit_owner_for_test("alice", 100_000.0);
     let key = owner_api_key(server.port, "alice", "alice-password-1").await;
     let backend = start_mock_backend(String::new()).await;
-    let _worker = spawn_real_worker(&server, &key, "w-empty", backend, "empty-model");
+    let _worker = spawn_real_worker(server.port, &key, "w-empty", backend, "empty-model");
     wait_for_free_workers(&server, 1).await;
 
     let response = reqwest::Client::new()
@@ -5277,7 +5277,7 @@ async fn real_worker_hides_the_usage_tail_unless_the_client_asked() {
     server.ledger.credit_owner_for_test("alice", 100_000.0);
     let key = owner_api_key(server.port, "alice", "alice-password-1").await;
     let backend = start_usage_tail_backend().await;
-    let _worker = spawn_real_worker(&server, &key, "w-usage", backend, "usage-model");
+    let _worker = spawn_real_worker(server.port, &key, "w-usage", backend, "usage-model");
     wait_for_free_workers(&server, 1).await;
 
     let stream = |extra: Value| {
@@ -5341,7 +5341,7 @@ async fn event_stream_answers_ask_proxies_not_to_buffer() {
     server.ledger.credit_owner_for_test("alice", 100_000.0);
     let key = owner_api_key(server.port, "alice", "alice-password-1").await;
     let backend = start_usage_tail_backend().await;
-    let _worker = spawn_real_worker(&server, &key, "w-buffering", backend, "buffer-model");
+    let _worker = spawn_real_worker(server.port, &key, "w-buffering", backend, "buffer-model");
     wait_for_free_workers(&server, 1).await;
 
     let send = |stream: bool| {
@@ -5486,6 +5486,32 @@ async fn real_worker_confirms_its_update_after_registering() {
     let _ = std::fs::remove_file(&server.path);
 }
 
+/// relayd on `port` with every store file in `dir`, logging only errors,
+/// killed when the handle drops. Tests change single settings on the
+/// returned command before spawning it.
+fn relayd_in(dir: &std::path::Path, port: u16) -> tokio::process::Command {
+    let file = |name: &str| dir.join(name);
+    let mut command = tokio::process::Command::new(env!("CARGO_BIN_EXE_relayd"));
+    command
+        .env("RELAY_DASHBOARD_PASSWORD", "e2e-dashboard-pass")
+        .env("RELAY_BIND", format!("127.0.0.1:{port}"))
+        .env("RELAY_OWNERS_FILE", file("owners.json"))
+        .env("RELAY_KEYS_FILE", file("keys.json"))
+        .env("RELAY_USAGE_FILE", file("usage.json"))
+        .env("RELAY_LEDGER_FILE", file("ledger.json"))
+        .env("RELAY_EXCHANGE_FILE", file("exchange.json"))
+        .env("RELAY_AVAILABILITY_FILE", file("availability.json"))
+        .env("RELAY_ABUSE_FILE", file("abuse.json"))
+        .env("RELAY_WORKER_STATE_FILE", file("worker-state.json"))
+        .env("RELAY_COMMS_FILE", file("comms.json"))
+        .env("RELAY_RELEASES_DIR", file("releases"))
+        .env("RUST_LOG", "error")
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .kill_on_drop(true);
+    command
+}
+
 // A power cut can leave a store's file empty or cut short. relayd used to
 // exit on any such file, so a service manager restarted it into the same
 // error forever. Statistics now start empty and authoritative files fall back
@@ -5503,25 +5529,7 @@ async fn relayd_starts_with_corrupt_store_files() {
     std::fs::write(file("owners.json.bak"), b"{}").unwrap();
     let port = std::net::TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap().port();
 
-    let mut relayd = tokio::process::Command::new(env!("CARGO_BIN_EXE_relayd"))
-        .env("RELAY_DASHBOARD_PASSWORD", "e2e-dashboard-pass")
-        .env("RELAY_BIND", format!("127.0.0.1:{port}"))
-        .env("RELAY_OWNERS_FILE", file("owners.json"))
-        .env("RELAY_KEYS_FILE", file("keys.json"))
-        .env("RELAY_USAGE_FILE", file("usage.json"))
-        .env("RELAY_LEDGER_FILE", file("ledger.json"))
-        .env("RELAY_EXCHANGE_FILE", file("exchange.json"))
-        .env("RELAY_AVAILABILITY_FILE", file("availability.json"))
-        .env("RELAY_ABUSE_FILE", file("abuse.json"))
-        .env("RELAY_WORKER_STATE_FILE", file("worker-state.json"))
-        .env("RELAY_COMMS_FILE", file("comms.json"))
-        .env("RELAY_RELEASES_DIR", file("releases"))
-        .env("RUST_LOG", "error")
-        .stdout(std::process::Stdio::null())
-        .stderr(std::process::Stdio::null())
-        .kill_on_drop(true)
-        .spawn()
-        .unwrap();
+    let mut relayd = relayd_in(&dir, port).spawn().unwrap();
 
     let client = reqwest::Client::new();
     let mut healthy = false;
@@ -5563,23 +5571,9 @@ async fn relayd_reports_a_store_it_cannot_save() {
     let owners = blocker.join("owners.json");
     let port = std::net::TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap().port();
 
-    let mut relayd = tokio::process::Command::new(env!("CARGO_BIN_EXE_relayd"))
-        .env("RELAY_DASHBOARD_PASSWORD", "e2e-dashboard-pass")
-        .env("RELAY_BIND", format!("127.0.0.1:{port}"))
+    let mut relayd = relayd_in(&dir, port)
         .env("RELAY_OWNERS_FILE", &owners)
-        .env("RELAY_KEYS_FILE", file("keys.json"))
-        .env("RELAY_USAGE_FILE", file("usage.json"))
-        .env("RELAY_LEDGER_FILE", file("ledger.json"))
-        .env("RELAY_EXCHANGE_FILE", file("exchange.json"))
-        .env("RELAY_AVAILABILITY_FILE", file("availability.json"))
-        .env("RELAY_ABUSE_FILE", file("abuse.json"))
-        .env("RELAY_WORKER_STATE_FILE", file("worker-state.json"))
-        .env("RELAY_COMMS_FILE", file("comms.json"))
-        .env("RELAY_RELEASES_DIR", file("releases"))
-        .env("RUST_LOG", "error")
         .stdout(std::process::Stdio::piped())
-        .stderr(std::process::Stdio::null())
-        .kill_on_drop(true)
         .spawn()
         .unwrap();
     let log = Arc::new(std::sync::Mutex::new(String::new()));
@@ -5713,25 +5707,7 @@ async fn relayd_finishes_requests_and_saves_everything_on_sigterm() {
         registry.verify_email(&token).unwrap();
     }
     let port = std::net::TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap().port();
-    let mut relayd = tokio::process::Command::new(env!("CARGO_BIN_EXE_relayd"))
-        .env("RELAY_DASHBOARD_PASSWORD", "e2e-dashboard-pass")
-        .env("RELAY_BIND", format!("127.0.0.1:{port}"))
-        .env("RELAY_OWNERS_FILE", file("owners.json"))
-        .env("RELAY_KEYS_FILE", file("keys.json"))
-        .env("RELAY_USAGE_FILE", file("usage.json"))
-        .env("RELAY_LEDGER_FILE", file("ledger.json"))
-        .env("RELAY_EXCHANGE_FILE", file("exchange.json"))
-        .env("RELAY_AVAILABILITY_FILE", file("availability.json"))
-        .env("RELAY_ABUSE_FILE", file("abuse.json"))
-        .env("RELAY_WORKER_STATE_FILE", file("worker-state.json"))
-        .env("RELAY_COMMS_FILE", file("comms.json"))
-        .env("RELAY_RELEASES_DIR", file("releases"))
-        .env("RUST_LOG", "error")
-        .stdout(std::process::Stdio::null())
-        .stderr(std::process::Stdio::null())
-        .kill_on_drop(true)
-        .spawn()
-        .unwrap();
+    let mut relayd = relayd_in(&dir, port).spawn().unwrap();
     let client = reqwest::Client::new();
     for _ in 0..100 {
         if client.get(format!("http://127.0.0.1:{port}/healthz")).send().await.is_ok() {
@@ -5776,5 +5752,74 @@ async fn relayd_finishes_requests_and_saves_everything_on_sigterm() {
     let last_used = keys.as_object().unwrap().values().next().unwrap()["last_used_at"].clone();
     assert!(last_used.is_number(), "the key's last use must be saved at shutdown: {keys}");
     worker.abort();
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// T9: the real relay-worker survives a hub restart. relayd is killed
+/// outright, so the worker gets no goodbye, then started again on the same
+/// port with the same files. The same worker process must reconnect on its
+/// own and serve again.
+#[tokio::test]
+async fn real_worker_reconnects_after_the_hub_restarts() {
+    let dir = std::env::temp_dir().join(format!("model-relay-e2e-hub-restart-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    {
+        let registry = Registry::open(dir.join("owners.json")).unwrap();
+        let (_, token, _) = registry.signup("alice@example.com", "alice-password-123").unwrap();
+        registry.verify_email(&token).unwrap();
+    }
+    let port = std::net::TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap().port();
+    let client = reqwest::Client::new();
+    let healthy = || async {
+        for _ in 0..100 {
+            if client.get(format!("http://127.0.0.1:{port}/healthz")).send().await.is_ok() {
+                return true;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+        }
+        false
+    };
+    // Ask until a worker answers, for up to 20 seconds.
+    let answer = |key: String| {
+        let client = client.clone();
+        async move {
+            for _ in 0..40 {
+                let reply = client.post(format!("http://127.0.0.1:{port}/v1/chat/completions"))
+                    .bearer_auth(&key)
+                    .timeout(std::time::Duration::from_secs(5))
+                    .json(&serde_json::json!({ "model": "restart-model",
+                        "messages": [{ "role": "user", "content": "hello" }] }))
+                    .send().await;
+                if let Ok(reply) = reply
+                    && reply.status() == 200 {
+                    return reply.json::<Value>().await.unwrap();
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(500)).await;
+            }
+            panic!("no worker answered within 20 seconds");
+        }
+    };
+
+    let mut relayd = relayd_in(&dir, port).spawn().unwrap();
+    assert!(healthy().await, "relayd starts");
+    let key = owner_api_key(port, "alice", "alice-password-123").await;
+    let backend = start_mock_backend(completion_body("from the real worker").to_string()).await;
+    let mut worker = spawn_real_worker(port, &key, "w-restart", backend, "restart-model");
+    let body = answer(key.clone()).await;
+    assert_eq!(body["choices"][0]["message"]["content"], "from the real worker");
+
+    relayd.kill().await.unwrap();
+    assert!(client.get(format!("http://127.0.0.1:{port}/healthz")).send().await.is_err(),
+        "the hub is down");
+    let mut relayd = relayd_in(&dir, port).spawn().unwrap();
+    assert!(healthy().await, "relayd starts again on the same port");
+    let body = answer(key).await;
+    assert_eq!(body["choices"][0]["message"]["content"], "from the real worker",
+        "the worker reconnected and serves again");
+    assert!(worker.try_wait().unwrap().is_none(), "the same worker process reconnected");
+
+    relayd.kill().await.unwrap();
+    worker.kill().await.unwrap();
     let _ = std::fs::remove_dir_all(&dir);
 }
