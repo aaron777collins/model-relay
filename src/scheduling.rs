@@ -38,6 +38,13 @@ pub const SUSPEND_SECS: u64 = 300;
 pub const SUSPEND_MAX_SECS: u64 = 3600;
 /// Successive suspensions multiply by this.
 pub const SUSPEND_FACTOR: u64 = 3;
+/// How long a strike pushes a worker to the back of the routing order.
+/// Strikes only clear on a success, and a worker ranked last under light
+/// load never gets the job that would clear them, so without a limit one
+/// stray failure sidelined a fast machine until a busy spell or a
+/// reconnect. Past this, its strikes still count toward suspension, but
+/// it ranks like a clean worker again.
+pub const STRIKE_RANK_SECS: u64 = 600;
 /// Reap leases whose worker has not reported anything for this long, so a
 /// wedged job cannot pin a worker's slot forever. Every Headers, Chunk and
 /// Stats frame restarts the clock, so a long answer that keeps streaming
@@ -262,8 +269,9 @@ pub struct CallerLoad {
 }
 
 /// Live network-capacity snapshot for the dashboard (contribution system).
-/// `available_tok_s` weights each unpaused worker's measured throughput by its
-/// free slots, so it reflects capacity actually usable right now.
+/// Paused and suspended workers count as online only. `total_tok_s` weights
+/// each routable worker's measured throughput by its slots, and
+/// `available_tok_s` by its free slots, so "free" can never exceed the total.
 #[derive(Debug, Clone, Copy, Default, serde::Serialize)]
 pub struct CapacityInfo {
     pub workers_online: usize,
@@ -835,6 +843,8 @@ pub struct WorkerState {
     /// timeouts, backend errors). Reset to zero on the first success.
     /// SUSPEND after BAD_STRIKES.
     pub failures: AtomicU32,
+    /// Epoch seconds of the last strike (see STRIKE_RANK_SECS).
+    pub last_failure: AtomicU64,
     /// Timeouts in a row (worker Error frames with reason "timeout": no
     /// bytes from the backend for 300s). Reset to zero by a real answer.
     /// One is tolerated as a long prefill; from TIMEOUT_STRIKES in a row on
@@ -905,6 +915,7 @@ impl WorkerState {
             paused: AtomicBool::new(false),
             job_count: AtomicUsize::new(0),
             failures: AtomicU32::new(0),
+            last_failure: AtomicU64::new(0),
             timeouts: AtomicU32::new(0),
             suspended_until: AtomicU64::new(0),
             suspensions: AtomicU32::new(0),
@@ -936,6 +947,11 @@ impl WorkerState {
     fn restore(&self, state: &Retained) {
         self.paused.store(state.paused, Ordering::Relaxed);
         self.failures.store(state.failures, Ordering::Relaxed);
+        // The saved state has no strike time: count restored strikes from
+        // now, so they rank for one STRIKE_RANK_SECS window at most.
+        if state.failures > 0 {
+            self.last_failure.store(epoch() as u64, Ordering::Relaxed);
+        }
         self.timeouts.store(state.timeouts, Ordering::Relaxed);
         self.suspended_until.store(state.suspended_until, Ordering::Relaxed);
         self.suspensions.store(state.suspensions, Ordering::Relaxed);
@@ -945,6 +961,15 @@ impl WorkerState {
 
     fn busy(&self) -> usize {
         self.job_count.load(Ordering::Relaxed)
+    }
+
+    /// Strikes that still count for the routing order at `now` (epoch
+    /// seconds): all of them within STRIKE_RANK_SECS of the last one,
+    /// none after.
+    fn ranking_strikes(&self, now: u64) -> u32 {
+        let failures = self.failures.load(Ordering::Relaxed);
+        let last = self.last_failure.load(Ordering::Relaxed);
+        if failures > 0 && now.saturating_sub(last) < STRIKE_RANK_SECS { failures } else { 0 }
     }
 
     fn free(&self) -> bool {
@@ -1551,6 +1576,7 @@ impl RelayCore {
     /// zero on the first success.
     pub fn note_failure(&self, worker: &Arc<WorkerState>, reason: &str) {
         let strikes = worker.failures.fetch_add(1, Ordering::Relaxed) + 1;
+        worker.last_failure.store(epoch() as u64, Ordering::Relaxed);
         if strikes >= BAD_STRIKES {
             // Ladder: first suspension SUSPEND_SECS, each subsequent one
             // multiplies by SUSPEND_FACTOR up to SUSPEND_MAX_SECS. The count
@@ -1570,10 +1596,19 @@ impl RelayCore {
             if until <= now {
                 worker.generation.fetch_add(1, Ordering::Relaxed);
             }
-            tracing::warn!(
-                "worker {} ({}) suspended as bad after {strikes} consecutive failures ({reason}); \
-                 out of routing for {span}s (suspension #{rung}, backoff ladder resets on recovery)",
-                worker.name, worker.id);
+            // A busy worker can fail several jobs that were already
+            // running when it hit the limit. Each one extends the same
+            // suspension; only the first is worth a warning.
+            if still_suspended {
+                tracing::debug!(
+                    "worker {} ({}) failed again while suspended ({reason}, {strikes} strikes); \
+                     suspension extended to {span}s from now", worker.name, worker.id);
+            } else {
+                tracing::warn!(
+                    "worker {} ({}) suspended as bad after {strikes} consecutive failures ({reason}); \
+                     out of routing for {span}s (suspension #{rung}, backoff ladder resets on recovery)",
+                    worker.name, worker.id);
+            }
             // Auto-quarantine (Dec 22 2026, Doug): a worker that has cycled
             // through `auto_pause_suspensions` suspension ROUNDS without a
             // single success is deterministically broken (dead backend,
@@ -1803,7 +1838,9 @@ impl RelayCore {
                 continue;
             }
             info.workers_online += 1;
-            if w.paused.load(Ordering::Relaxed) {
+            // A suspended worker takes no jobs, so its slots are not free
+            // capacity (the card said "18/18 free" with 8 of them suspended).
+            if w.paused.load(Ordering::Relaxed) || Self::suspended_now(w) {
                 continue;
             }
             let slots = w.slots as usize;
@@ -1816,10 +1853,13 @@ impl RelayCore {
             }
             info.available_slots += free;
             let tps = w.measured_tok_s().unwrap_or(0.0);
-            info.total_tok_s += tps;
             info.available_tok_s += tps * free as f64;
             slot_tok_s_total += tps * slots as f64;
         }
+        // Same weighting as available_tok_s. Adding plain tps here put a
+        // per-worker total next to a per-slot "free" figure, and the card
+        // showed "169.1 / 47.3 tok/s free".
+        info.total_tok_s = slot_tok_s_total;
         // Idle shares (dashboard "network available right now"): throughput
         // weighted by slots so a 2-slot worker counts its full capacity.
         info.idle_tok_s_pct = if slot_tok_s_total > 0.0 {
@@ -1948,6 +1988,7 @@ impl RelayCore {
             if existing.name == worker.name && existing.owner == worker.owner {
                 has_twin = true;
                 worker.failures.store(existing.failures.load(Ordering::Relaxed), Ordering::Relaxed);
+                worker.last_failure.store(existing.last_failure.load(Ordering::Relaxed), Ordering::Relaxed);
                 worker.timeouts.store(existing.timeouts.load(Ordering::Relaxed), Ordering::Relaxed);
                 worker.suspended_until.store(existing.suspended_until.load(Ordering::Relaxed), Ordering::Relaxed);
                 worker.suspensions.store(existing.suspensions.load(Ordering::Relaxed), Ordering::Relaxed);
@@ -1980,10 +2021,17 @@ impl RelayCore {
         }
         if let (false, Some(state)) = (has_twin, recalled) {
             worker.restore(&state);
-            tracing::warn!(
-                "worker {} (owner {}) reconnected with its saved state: paused={}, {} failure strikes, \
-                 suspended until {}", worker.name, worker.owner, state.paused, state.failures,
-                state.suspended_until);
+            // Only a worker that comes back paused, struck or suspended is
+            // worth a warning; a clean saved state is routine.
+            if state.paused || state.failures > 0 || state.suspended_until > epoch() as u64 {
+                tracing::warn!(
+                    "worker {} (owner {}) reconnected with its saved state: paused={}, {} failure strikes, \
+                     suspended until {}", worker.name, worker.owner, state.paused, state.failures,
+                    state.suspended_until);
+            } else {
+                tracing::info!("worker {} (owner {}) reconnected with a clean saved state",
+                               worker.name, worker.owner);
+            }
         }
         let worker = Arc::new(worker);
         core.workers.insert(worker.id.clone(), worker.clone());
@@ -2218,7 +2266,9 @@ impl RelayCore {
             let eligible = !already_failing_over && self.failover_eligible(&lease);
             {
                 let mut core = self.lock();
-                if eligible {
+                // Mid-stream too: the hub log and comms log used to call a
+                // job cut off by a dropped worker "abandoned".
+                if !already_failing_over {
                     self.set_outcome(&lease, "worker_disconnected");
                 }
                 self.drop_lease(&lease, &mut core);
@@ -2689,7 +2739,7 @@ impl RelayCore {
                     } else {
                         0
                     };
-                    (w.failures.load(Ordering::Relaxed), std::cmp::Reverse(score), dispatched)
+                    (w.ranking_strikes(epoch() as u64), std::cmp::Reverse(score), dispatched)
                 };
                 let ranked = |workers: Vec<Arc<WorkerState>>| -> Vec<Arc<WorkerState>> {
                     let mut keyed: Vec<_> = workers.into_iter().map(|w| (rank_key(&w), w)).collect();
@@ -5546,6 +5596,32 @@ mod contribution_tests {
             "idle tok/s pct={}", cap.idle_tok_s_pct);
     }
 
+    /// The capacity card showed "169.1 / 47.3 tok/s free" (free above the
+    /// total, because the total was per worker and free per slot) and
+    /// "18/18 free" with two suspended workers that could take no job.
+    #[test]
+    fn capacity_free_never_exceeds_total_and_skips_suspended_workers() {
+        let f = fixture("capacity-slots");
+        add_worker(&f, "alice", "w1", 4);
+        add_worker(&f, "bob", "w2", 4);
+        {
+            let core = f.core.lock();
+            for w in core.workers.values() {
+                w.record(JobKind::Chat, 20.0);
+            }
+            let w2 = core.workers.values().find(|w| w.name == "w2").unwrap();
+            w2.suspended_until.store(epoch() as u64 + 300, Ordering::Relaxed);
+        }
+        let cap = f.core.capacity();
+        assert_eq!(cap.workers_online, 2, "a suspended worker is still online");
+        assert_eq!(cap.workers_available, 1);
+        assert_eq!(cap.total_slots, 4, "suspended slots are not capacity");
+        assert_eq!(cap.available_slots, 4);
+        assert!((cap.total_tok_s - 80.0).abs() < 1e-9, "total={}", cap.total_tok_s);
+        assert!(cap.available_tok_s <= cap.total_tok_s + 1e-9,
+            "free {} above total {}", cap.available_tok_s, cap.total_tok_s);
+    }
+
     /// A benchmark probe alone never feeds the availability score.
     #[test]
     fn effective_tps_ignores_benchmark_probe() {
@@ -7008,6 +7084,57 @@ mod strike_tests {
         assert_eq!(lease.worker, striked.id, "a striked worker still serves when it is the only one");
     }
 
+    /// A worker that drops mid-stream used to be logged as "abandoned" in
+    /// the hub log and the comms log, though the caller got the right
+    /// worker_disconnected error.
+    #[tokio::test]
+    async fn a_mid_stream_disconnect_is_logged_as_worker_disconnected() {
+        let core = fixture("drop-mid-stream");
+        let worker = attach_worker(&core, "alice", "w1");
+        let (session, _rx) = chat_session(false);
+        let lease = {
+            let mut c = core.lock();
+            core.lease_locked(session, &worker, Allocation::None, None, &mut c, None)
+        };
+        core.route(&worker.id, WorkerFrame::Headers {
+            id: lease.id.clone(), status: 200, content_type: "text/event-stream".to_string() }).await;
+        core.route(&worker.id, WorkerFrame::Chunk {
+            id: lease.id.clone(), data: STANDARD.encode("data: {\"choices\":[]}\n\n") }).await;
+        assert!(lease.session.response_started.load(Ordering::Relaxed), "bytes reached the client");
+        core.close_worker(&worker);
+        let outcome = lease.outcome.lock().unwrap().clone();
+        assert_eq!(outcome.as_deref(), Some("worker_disconnected"));
+    }
+
+    /// A strike used to rank a worker last for good: strikes clear only on
+    /// a success, and under light load a worker ranked last never gets the
+    /// job that would clear them. After STRIKE_RANK_SECS it ranks like a
+    /// clean worker again (its strikes still count toward suspension).
+    #[tokio::test]
+    async fn an_old_strike_stops_ranking_a_worker_last() {
+        let core = fixture("strike-rank-decay");
+        let fast = attach_worker(&core, "alice", "a-fast");
+        let other = attach_worker(&core, "alice", "b-other");
+        *other.record.lock().unwrap() = Some(crate::routing::WorkerRecord::new(
+            (Some("alice".to_string()), "m".to_string()), Vec::new(), None, epoch()));
+        core.note_failure(&fast, "test");
+
+        let (session, _rx) = chat_session(false);
+        let lease = core.reserve(session, false, Duration::from_millis(50), None).await.unwrap();
+        assert_eq!(lease.worker, other.id, "a fresh strike ranks last");
+        {
+            let mut c = core.lock();
+            core.drop_lease(&lease, &mut c);
+        }
+
+        let long_ago = epoch() as u64 - STRIKE_RANK_SECS - 1;
+        fast.last_failure.store(long_ago, Ordering::Relaxed);
+        let (session, _rx) = chat_session(false);
+        let lease = core.reserve(session, false, Duration::from_millis(50), None).await.unwrap();
+        assert_eq!(lease.worker, fast.id, "an old strike no longer ranks it last");
+        assert_eq!(strikes(&fast), 1, "the strike itself stays until a success");
+    }
+
     /// HF-11: a reissue skips every worker this request already tried, not
     /// only the one that just failed. Before, the second failover (away
     /// from B) went straight back to A, so one client request struck the
@@ -7204,20 +7331,42 @@ mod strike_tests {
         core.route(&worker.id, WorkerFrame::End { id: lease.id.clone() }).await;
     }
 
-    /// A backend that answers 500 failed the job, even though the worker
+    /// A backend that answers 503 failed the job, even though the worker
     /// ended it with End: a strike and a hang failure, never a success, and
     /// BAD_STRIKES of them suspend the worker.
     #[tokio::test]
-    async fn headers_500_then_end_is_a_strike() {
-        let core = fixture("strike-http-500");
+    async fn headers_503_then_end_is_a_strike() {
+        let core = fixture("strike-http-503");
         let worker = attach_worker(&core, "alice", "w1");
         for round in 1..=BAD_STRIKES {
             let lease = lease_for(&core, &worker);
-            answer(&core, &worker, &lease, 500, r#"{"error":"internal"}"#).await;
-            assert_eq!(strikes(&worker), round, "a 500 is a strike");
+            answer(&core, &worker, &lease, 503, r#"{"error":"loading"}"#).await;
+            assert_eq!(strikes(&worker), round, "a 503 is a strike");
             assert_eq!(worker.hang_failures.load(Ordering::Relaxed), round);
         }
         assert!(suspended(&worker), "{BAD_STRIKES} failed answers suspend the worker");
+    }
+
+    /// A plain 500 may be the request's fault (llama-server's answer to a
+    /// bad chat template), so a lone worker that gives one is not struck,
+    /// however many arrive. It is not counted as healthy either: strikes it
+    /// already had stay.
+    #[tokio::test]
+    async fn a_plain_500_with_nobody_else_to_ask_is_no_strike() {
+        let core = fixture("strike-http-500");
+        let worker = attach_worker(&core, "alice", "w1");
+        core.note_failure(&worker, "earlier");
+        for _ in 0..(BAD_STRIKES * 2) {
+            let lease = lease_for(&core, &worker);
+            answer(&core, &worker, &lease, 500, r#"{"error":"internal"}"#).await;
+            for _ in 0..100 {
+                if core.lock().jobs.is_empty() { break; }
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        }
+        assert_eq!(strikes(&worker), 1, "no new strike, and the old one stays");
+        assert_eq!(worker.hang_failures.load(Ordering::Relaxed), 0);
+        assert!(!suspended(&worker));
     }
 
     /// A plain 400 is the caller's fault: the backend answered correctly,
