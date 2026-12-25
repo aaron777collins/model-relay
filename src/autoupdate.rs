@@ -108,15 +108,20 @@ pub fn idle_gate(busy_jobs: usize) -> Result<(), usize> {
 
 /// Whether auto-update is enabled given the CLI flag and the environment.
 pub fn autoupdate_enabled(flag_disabled: bool) -> bool {
+    autoupdate_enabled_with(flag_disabled, std::env::var(ENV_AUTOUPDATE).ok().as_deref())
+}
+
+/// Same as `autoupdate_enabled`, with the env var's value passed in.
+pub fn autoupdate_enabled_with(flag_disabled: bool, env_value: Option<&str>) -> bool {
     if flag_disabled {
         return false;
     }
-    match std::env::var(ENV_AUTOUPDATE) {
-        Ok(value) => !matches!(
+    match env_value {
+        Some(value) => !matches!(
             value.trim().to_ascii_lowercase().as_str(),
             "0" | "false" | "off" | "no"
         ),
-        Err(_) => true,
+        None => true,
     }
 }
 
@@ -834,9 +839,6 @@ pub fn next_delay(outcome: &Result<CheckOutcome, String>, interval: Duration,
 mod tests {
     use super::*;
     use crate::releases::{MANIFEST_SCHEMA, sha256_hex};
-    use std::sync::Mutex;
-
-    static ENV_LOCK: Mutex<()> = Mutex::new(());
 
     fn manifest_with(version: &str, platform: &str, min_protocol: u32) -> ReleaseManifest {
         ReleaseManifest {
@@ -960,19 +962,17 @@ mod tests {
 
     #[test]
     fn autoupdate_opt_out_flag_and_env() {
-        let _lock = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
-        unsafe { std::env::remove_var(ENV_AUTOUPDATE) };
-        assert!(autoupdate_enabled(false));
-        assert!(!autoupdate_enabled(true));
+        assert!(autoupdate_enabled_with(false, None));
+        assert!(!autoupdate_enabled_with(true, None));
+        assert!(!autoupdate_enabled_with(true, Some("1")), "the flag wins over the env var");
         for disabled in ["0", "false", "OFF", "no", " 0 "] {
-            unsafe { std::env::set_var(ENV_AUTOUPDATE, disabled) };
-            assert!(!autoupdate_enabled(false), "value {disabled:?} should disable updates");
+            assert!(!autoupdate_enabled_with(false, Some(disabled)),
+                "value {disabled:?} should disable updates");
         }
         for enabled in ["1", "true", "yes", "anything"] {
-            unsafe { std::env::set_var(ENV_AUTOUPDATE, enabled) };
-            assert!(autoupdate_enabled(false), "value {enabled:?} should keep updates on");
+            assert!(autoupdate_enabled_with(false, Some(enabled)),
+                "value {enabled:?} should keep updates on");
         }
-        unsafe { std::env::remove_var(ENV_AUTOUPDATE) };
     }
 
     #[test]

@@ -612,16 +612,6 @@ impl Drop for ExchangeStore {
 mod tests {
     use super::*;
     use crate::test_support::{InTempDir, TempDir};
-    use std::sync::{Mutex, OnceLock};
-
-    /// Serializes tests that mutate process-wide env vars (cargo runs tests
-    /// in parallel threads; same pattern as ledger.rs).
-    fn env_lock() -> std::sync::MutexGuard<'static, ()> {
-        static LOCK: OnceLock<Mutex<()>> = OnceLock::new();
-        LOCK.get_or_init(|| Mutex::new(()))
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-    }
 
     fn open_tmp(name: &str) -> InTempDir<ExchangeStore> {
         InTempDir::open(&format!("exchange-{name}"), "exchange", |p| ExchangeStore::open(p).unwrap())
@@ -968,22 +958,16 @@ mod tests {
     }
 
     #[test]
-    fn exchange_window_env_is_ignored() {
-        // RELAY_EXCHANGE_WINDOW_SECS no longer drives balances (the
-        // permanent-ledger correction removed the rolling window). Even a
-        // tiny value must not expire anything.
-        // SAFETY: serialized by env_lock() against other tests mutating
-        // process env vars (cargo test runs tests in parallel).
-        let _guard = env_lock();
-        let dir = TempDir::new("exchange-window-env");
-        let path = dir.file("exchange");
-        unsafe { std::env::set_var("RELAY_EXCHANGE_WINDOW_SECS", "0.001") };
-        let store = ExchangeStore::open(&path).unwrap();
+    fn old_exchanges_never_expire() {
+        // The permanent-ledger correction removed the rolling window, so
+        // RELAY_EXCHANGE_WINDOW_SECS is no longer read and an exchange from
+        // an hour ago still counts in full.
+        let dir = TempDir::new("exchange-old");
+        let store = ExchangeStore::open(dir.file("exchange")).unwrap();
         let t0 = now();
         store.record_exchange_at("alice", "bob", 50.0, "w1", t0 - 3600.0);
         assert_eq!(store.balance("alice"), 50.0);
         assert_eq!(store.balance("bob"), -50.0);
-        unsafe { std::env::remove_var("RELAY_EXCHANGE_WINDOW_SECS") };
     }
 
     #[test]

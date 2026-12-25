@@ -197,21 +197,25 @@ pub struct AvailabilityStore {
     inner: Mutex<Inner>,
 }
 
+/// The window and grace settings read through `get`; a missing,
+/// unparseable or non-positive value keeps its default.
+fn window_and_grace(get: impl Fn(&str) -> Option<String>) -> (f64, f64) {
+    let secs = |name: &str, default: f64| {
+        get(name)
+            .and_then(|v| v.trim().parse::<f64>().ok())
+            .filter(|v| *v > 0.0)
+            .unwrap_or(default)
+    };
+    (secs("RELAY_AVAILABILITY_WINDOW_SECS", AVAILABILITY_WINDOW_SECS_DEFAULT),
+     secs("RELAY_DISCONNECT_GRACE_SECS", DISCONNECT_GRACE_SECS_DEFAULT))
+}
+
 impl AvailabilityStore {
     /// Open (creating if needed) from `path`, honoring env overrides:
     /// - RELAY_AVAILABILITY_WINDOW_SECS (f64 > 0, else default 7 days)
     /// - RELAY_DISCONNECT_GRACE_SECS (f64 > 0, else default 5 minutes)
     pub fn open(path: impl AsRef<Path>) -> Result<Self, std::io::Error> {
-        let window_secs = std::env::var("RELAY_AVAILABILITY_WINDOW_SECS")
-            .ok()
-            .and_then(|v| v.trim().parse::<f64>().ok())
-            .filter(|v| *v > 0.0)
-            .unwrap_or(AVAILABILITY_WINDOW_SECS_DEFAULT);
-        let grace_secs = std::env::var("RELAY_DISCONNECT_GRACE_SECS")
-            .ok()
-            .and_then(|v| v.trim().parse::<f64>().ok())
-            .filter(|v| *v > 0.0)
-            .unwrap_or(DISCONNECT_GRACE_SECS_DEFAULT);
+        let (window_secs, grace_secs) = window_and_grace(|name| std::env::var(name).ok());
         Self::open_with_config(path, window_secs, grace_secs, AVAILABILITY_MAX_SEGMENTS)
     }
 
@@ -586,16 +590,6 @@ mod tests {
     use super::*;
     use crate::test_support::{InTempDir, TempDir};
     use std::fs;
-    use std::sync::{Mutex, OnceLock};
-
-    /// Serializes the tests that mutate process-wide env vars so they cannot
-    /// race each other (cargo test runs tests in parallel threads).
-    fn env_lock() -> std::sync::MutexGuard<'static, ()> {
-        static LOCK: OnceLock<Mutex<()>> = OnceLock::new();
-        LOCK.get_or_init(|| Mutex::new(()))
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-    }
 
     fn open_test(name: &str) -> InTempDir<AvailabilityStore> {
         InTempDir::open(&format!("availability-{name}"), "availability", |p| {
@@ -1071,32 +1065,26 @@ mod tests {
     // 14. Env overrides for window/grace, with fallback to defaults.
     #[test]
     fn env_overrides_window_and_grace() {
-        let _guard = env_lock();
-        unsafe {
-            std::env::set_var("RELAY_AVAILABILITY_WINDOW_SECS", "120");
-            std::env::set_var("RELAY_DISCONNECT_GRACE_SECS", "5");
-        }
-        let dir = TempDir::new("availability-env");
-        let path = dir.file("availability");
-        let store = AvailabilityStore::open(&path).unwrap();
-        assert!((store.window_secs() - 120.0).abs() < 1e-9);
-        assert!((store.grace_secs() - 5.0).abs() < 1e-9);
+        let read = |vars: &'static [(&'static str, &'static str)]| {
+            window_and_grace(move |name| {
+                vars.iter().find(|(key, _)| *key == name).map(|(_, value)| value.to_string())
+            })
+        };
+        let (window, grace) = read(&[
+            ("RELAY_AVAILABILITY_WINDOW_SECS", "120"),
+            ("RELAY_DISCONNECT_GRACE_SECS", "5"),
+        ]);
+        assert!((window - 120.0).abs() < 1e-9);
+        assert!((grace - 5.0).abs() < 1e-9);
 
-        // Unparseable values fall back to the defaults.
-        unsafe {
-            std::env::set_var("RELAY_AVAILABILITY_WINDOW_SECS", "abc");
-            std::env::set_var("RELAY_DISCONNECT_GRACE_SECS", "-1");
-        }
-        let dir2 = TempDir::new("availability-env2");
-        let path2 = dir2.file("availability");
-        let store2 = AvailabilityStore::open(&path2).unwrap();
-        assert!((store2.window_secs() - AVAILABILITY_WINDOW_SECS_DEFAULT).abs() < 1e-9);
-        assert!((store2.grace_secs() - DISCONNECT_GRACE_SECS_DEFAULT).abs() < 1e-9);
-
-        unsafe {
-            std::env::remove_var("RELAY_AVAILABILITY_WINDOW_SECS");
-            std::env::remove_var("RELAY_DISCONNECT_GRACE_SECS");
-        }
+        // Unparseable or non-positive values fall back to the defaults.
+        let (window, grace) = read(&[
+            ("RELAY_AVAILABILITY_WINDOW_SECS", "abc"),
+            ("RELAY_DISCONNECT_GRACE_SECS", "-1"),
+        ]);
+        assert!((window - AVAILABILITY_WINDOW_SECS_DEFAULT).abs() < 1e-9);
+        assert!((grace - DISCONNECT_GRACE_SECS_DEFAULT).abs() < 1e-9);
+        assert_eq!(read(&[]), (AVAILABILITY_WINDOW_SECS_DEFAULT, DISCONNECT_GRACE_SECS_DEFAULT));
     }
 
     // 21. The 15 s ticker rebases every eligible worker. A tick with the same
