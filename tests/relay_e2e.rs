@@ -4703,17 +4703,7 @@ async fn real_worker_delivers_a_large_non_streaming_reply() {
     let key = owner_api_key(server.port, "alice", "alice-password-1").await;
     let answer = "z".repeat(200 * 1024);
     let backend = start_mock_backend(completion_body(&answer).to_string()).await;
-    let _worker = tokio::process::Command::new(env!("CARGO_BIN_EXE_relay-worker"))
-        .args(["--server", &format!("ws://127.0.0.1:{}/worker", server.port),
-               "--owner", "alice", "--name", "w-real",
-               "--backend", &format!("http://127.0.0.1:{backend}/v1"),
-               "--models", "big-model", "--context", "big-model=8k",
-               "--no-auto-update"])
-        .env("RELAY_OWNER_PASSWORD", &key)
-        .stdout(std::process::Stdio::null())
-        .stderr(std::process::Stdio::null())
-        .kill_on_drop(true)
-        .spawn().unwrap();
+    let _worker = spawn_real_worker(&server, &key, "w-real", backend, "big-model");
     wait_for_free_workers(&server, 1).await;
 
     let (status, body) = chat_status(server.port, &key, "big-model").await;
@@ -4726,6 +4716,112 @@ async fn real_worker_delivers_a_large_non_streaming_reply() {
     let _ = std::fs::remove_file(&server.path);
 }
 
+/// Starts the real relay-worker binary for alice, serving `model` from
+/// the backend on `backend_port`.
+fn spawn_real_worker(server: &Server, key: &str, name: &str, backend_port: u16,
+                     model: &str) -> tokio::process::Child {
+    tokio::process::Command::new(env!("CARGO_BIN_EXE_relay-worker"))
+        .args(["--server", &format!("ws://127.0.0.1:{}/worker", server.port),
+               "--owner", "alice", "--name", name,
+               "--backend", &format!("http://127.0.0.1:{backend_port}/v1"),
+               "--models", model, "--context", &format!("{model}=8k"),
+               "--no-auto-update"])
+        .env("RELAY_OWNER_PASSWORD", key)
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .kill_on_drop(true)
+        .spawn().unwrap()
+}
+
+/// A backend that fails every real question ("question ..." in the
+/// message) with `status` and `body`, the way a crashed or out-of-memory
+/// llama-server does. Anything else, the vision probe and the benchmark
+/// included, gets `mock_chat_router`'s answer, so the worker joins the
+/// pool cleanly. Returns the port and a count of the failed questions.
+async fn start_failing_backend(status: u16, body: &'static str)
+    -> (u16, Arc<std::sync::atomic::AtomicUsize>) {
+    use axum::response::IntoResponse;
+    let failed = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let count = failed.clone();
+    let healthy_port = start_mock_backend(completion_body("ok").to_string()).await;
+    let handler = move |axum::Json(request): axum::Json<Value>| {
+        let count = count.clone();
+        async move {
+            let question = request["messages"][0]["content"].as_str()
+                .is_some_and(|text| text.starts_with("question"));
+            if question {
+                count.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                let code = axum::http::StatusCode::from_u16(status).unwrap();
+                return (code, [(axum::http::header::CONTENT_TYPE, "application/json")], body)
+                    .into_response();
+            }
+            let reply = reqwest::Client::new()
+                .post(format!("http://127.0.0.1:{healthy_port}/v1/chat/completions"))
+                .json(&request).send().await.unwrap();
+            let code = axum::http::StatusCode::from_u16(reply.status().as_u16()).unwrap();
+            let kind = reply.headers().get("content-type").and_then(|v| v.to_str().ok())
+                .unwrap_or("application/json").to_string();
+            let text = reply.text().await.unwrap();
+            (code, [(axum::http::header::CONTENT_TYPE, kind)], text).into_response()
+        }
+    };
+    let app = axum::Router::new().route("/v1/chat/completions", axum::routing::post(handler));
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+    (port, failed)
+}
+
+/// T2 and HF-1 through the real relay-worker binary. A backend that
+/// answers with a 500, or with llama.cpp's CUDA out-of-memory 400, is the
+/// worker's fault: the worker strikes itself, the caller never sees that
+/// reply while a healthy worker can answer, and the response names the
+/// machine that did. The scripted workers in the HF tests send the frames
+/// by hand, so only this test proves the real binary sends them.
+#[tokio::test]
+async fn real_worker_backend_failures_strike_it_and_fail_over() {
+    for (tag, status, body) in [("crash", 500, r#"{"error":"llama runner process has terminated"}"#),
+                                ("oom", 400, OOM_BODY)] {
+        let server = start_server(&format!("real-fault-{tag}"), &[("alice", "alice-password-1")]).await;
+        server.ledger.credit_owner_for_test("alice", 100_000.0);
+        let key = owner_api_key(server.port, "alice", "alice-password-1").await;
+        let (bad_port, failed) = start_failing_backend(status, body).await;
+        let bad_name = format!("w1-{tag}");
+        let _bad = spawn_real_worker(&server, &key, &bad_name, bad_port, "fault-model");
+        wait_for_free_workers(&server, 1).await;
+
+        // Alone, the broken worker cannot pass its failure off as an answer.
+        let (alone, reply) = chat_status_with_content(
+            server.port, &key, "fault-model", "question alone").await;
+        assert_ne!(alone, 200, "{tag}: {reply}");
+        assert_eq!(failed.load(std::sync::atomic::Ordering::SeqCst), 1, "{tag}: one attempt");
+        let worker = worker_status(&server, &bad_name);
+        assert_eq!(worker["failures"].as_u64(), Some(1), "{tag}: one strike: {worker}");
+        assert_eq!(worker["hang_failures"].as_u64(), Some(1), "{tag}: {worker}");
+
+        // With a healthy worker beside it, the caller gets a real answer
+        // and the response says who gave it.
+        let good_port = start_mock_backend(completion_body("healthy").to_string()).await;
+        let _good = spawn_real_worker(&server, &key, "w2-well", good_port, "fault-model");
+        wait_for_free_workers(&server, 2).await;
+        let response = reqwest::Client::new()
+            .post(format!("http://127.0.0.1:{}/v1/chat/completions", server.port))
+            .bearer_auth(&key)
+            .json(&serde_json::json!({
+                "model": "fault-model",
+                "messages": [{ "role": "user", "content": "question shared" }],
+                "stream": false,
+            }))
+            .send().await.unwrap();
+        assert_eq!(response.status(), 200, "{tag}: the healthy worker answers");
+        assert_eq!(header(&response, "x-relay-worker-name").as_deref(), Some("w2-well"), "{tag}");
+        let answer: Value = response.json().await.unwrap();
+        assert_eq!(answer["choices"][0]["message"]["content"], "healthy", "{tag}");
+
+        let _ = std::fs::remove_file(&server.path);
+    }
+}
+
 /// W2: the real relay-worker binary used to send an empty backend reply
 /// as one empty Chunk frame, which the hub refused: a 502 bad_chunk and a
 /// hang strike on a healthy worker. It now sends Headers then End, and the
@@ -4736,17 +4832,7 @@ async fn real_worker_delivers_an_empty_non_streaming_reply() {
     server.ledger.credit_owner_for_test("alice", 100_000.0);
     let key = owner_api_key(server.port, "alice", "alice-password-1").await;
     let backend = start_mock_backend(String::new()).await;
-    let _worker = tokio::process::Command::new(env!("CARGO_BIN_EXE_relay-worker"))
-        .args(["--server", &format!("ws://127.0.0.1:{}/worker", server.port),
-               "--owner", "alice", "--name", "w-empty",
-               "--backend", &format!("http://127.0.0.1:{backend}/v1"),
-               "--models", "empty-model", "--context", "empty-model=8k",
-               "--no-auto-update"])
-        .env("RELAY_OWNER_PASSWORD", &key)
-        .stdout(std::process::Stdio::null())
-        .stderr(std::process::Stdio::null())
-        .kill_on_drop(true)
-        .spawn().unwrap();
+    let _worker = spawn_real_worker(&server, &key, "w-empty", backend, "empty-model");
     wait_for_free_workers(&server, 1).await;
 
     let response = reqwest::Client::new()
@@ -4960,17 +5046,7 @@ async fn real_worker_hides_the_usage_tail_unless_the_client_asked() {
     server.ledger.credit_owner_for_test("alice", 100_000.0);
     let key = owner_api_key(server.port, "alice", "alice-password-1").await;
     let backend = start_usage_tail_backend().await;
-    let _worker = tokio::process::Command::new(env!("CARGO_BIN_EXE_relay-worker"))
-        .args(["--server", &format!("ws://127.0.0.1:{}/worker", server.port),
-               "--owner", "alice", "--name", "w-usage",
-               "--backend", &format!("http://127.0.0.1:{backend}/v1"),
-               "--models", "usage-model", "--context", "usage-model=8k",
-               "--no-auto-update"])
-        .env("RELAY_OWNER_PASSWORD", &key)
-        .stdout(std::process::Stdio::null())
-        .stderr(std::process::Stdio::null())
-        .kill_on_drop(true)
-        .spawn().unwrap();
+    let _worker = spawn_real_worker(&server, &key, "w-usage", backend, "usage-model");
     wait_for_free_workers(&server, 1).await;
 
     let stream = |extra: Value| {
@@ -5034,17 +5110,7 @@ async fn event_stream_answers_ask_proxies_not_to_buffer() {
     server.ledger.credit_owner_for_test("alice", 100_000.0);
     let key = owner_api_key(server.port, "alice", "alice-password-1").await;
     let backend = start_usage_tail_backend().await;
-    let _worker = tokio::process::Command::new(env!("CARGO_BIN_EXE_relay-worker"))
-        .args(["--server", &format!("ws://127.0.0.1:{}/worker", server.port),
-               "--owner", "alice", "--name", "w-buffering",
-               "--backend", &format!("http://127.0.0.1:{backend}/v1"),
-               "--models", "buffer-model", "--context", "buffer-model=8k",
-               "--no-auto-update"])
-        .env("RELAY_OWNER_PASSWORD", &key)
-        .stdout(std::process::Stdio::null())
-        .stderr(std::process::Stdio::null())
-        .kill_on_drop(true)
-        .spawn().unwrap();
+    let _worker = spawn_real_worker(&server, &key, "w-buffering", backend, "buffer-model");
     wait_for_free_workers(&server, 1).await;
 
     let send = |stream: bool| {
