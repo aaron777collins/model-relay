@@ -677,11 +677,15 @@ async fn docs_endpoints_serve_embedded_readme() {
         ("/docs/HOW-TO-ADD-A-WORKER.md", "How to add a worker"),
         ("/docs/HOW-TO-SETUP-A-SERVER.md", "How to set up a server"),
         ("/docs/HOW-TOKENS-ARE-EARNED-AND-EXCHANGED.md", "How Tokens Are Earned and Exchanged"),
+        ("/docs/AGENT-ONBOARDING.md", ""),
+        ("/docs/STRATA-NODE-SETUP-GUIDE.md", ""),
+        ("/docs/ADVANCED.md", "x-relay-preference"),
     ] {
         let response = client.get(format!("{base}{path}")).send().await.unwrap();
         assert_eq!(response.status(), 200, "{path}");
-        assert!(response.headers().get(reqwest::header::CONTENT_TYPE).unwrap()
-            .to_str().unwrap().starts_with("text/markdown"));
+        // text/plain, not text/markdown: Chrome and Safari download a
+        // text/markdown page instead of showing it.
+        assert_eq!(response.headers()[reqwest::header::CONTENT_TYPE], "text/plain; charset=utf-8", "{path}");
         let body = response.text().await.unwrap();
         assert!(body.contains(needle), "{path} missing {needle:?}");
     }

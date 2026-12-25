@@ -471,32 +471,36 @@ const AGENT_ONBOARDING_MD: &str = include_str!("../docs/AGENT-ONBOARDING.md");
 const TOKENS_GUIDE_MD: &str = include_str!("../docs/HOW-TOKENS-ARE-EARNED-AND-EXCHANGED.md");
 const ADVANCED_MD: &str = include_str!("../docs/ADVANCED.md");
 
+/// The docs go out as plain text: Chrome and Safari download a text/markdown
+/// page instead of showing it, and agents read plain text just as well.
+const DOC_CONTENT_TYPE: &str = "text/plain; charset=utf-8";
+
 async fn readme_doc() -> Response {
-    asset(README_MD, "text/markdown; charset=utf-8")
+    asset(README_MD, DOC_CONTENT_TYPE)
 }
 
 async fn worker_guide_doc() -> Response {
-    asset(WORKER_GUIDE_MD, "text/markdown; charset=utf-8")
+    asset(WORKER_GUIDE_MD, DOC_CONTENT_TYPE)
 }
 
 async fn server_guide_doc() -> Response {
-    asset(SERVER_GUIDE_MD, "text/markdown; charset=utf-8")
+    asset(SERVER_GUIDE_MD, DOC_CONTENT_TYPE)
 }
 
 async fn strata_guide_doc() -> Response {
-    asset(STRATA_GUIDE_MD, "text/markdown; charset=utf-8")
+    asset(STRATA_GUIDE_MD, DOC_CONTENT_TYPE)
 }
 
 async fn agent_onboarding_doc() -> Response {
-    asset(AGENT_ONBOARDING_MD, "text/markdown; charset=utf-8")
+    asset(AGENT_ONBOARDING_MD, DOC_CONTENT_TYPE)
 }
 
 async fn tokens_guide_doc() -> Response {
-    asset(TOKENS_GUIDE_MD, "text/markdown; charset=utf-8")
+    asset(TOKENS_GUIDE_MD, DOC_CONTENT_TYPE)
 }
 
 async fn advanced_doc() -> Response {
-    asset(ADVANCED_MD, "text/markdown; charset=utf-8")
+    asset(ADVANCED_MD, DOC_CONTENT_TYPE)
 }
 #[cfg(test)]
 mod tests {
