@@ -15,7 +15,7 @@ run one server per pool and point workers at it.
 cargo build --release        # -> target/release/relayd
 ```
 
-Rust 1.85+ (edition 2024). Tests: `cargo test` (unit + routing).
+Rust 1.89+ (edition 2024). Tests: `cargo test` (unit + routing).
 
 ## 2. Configure
 

@@ -70,7 +70,7 @@ the platform you run, or cross-compile with
 ```bash
 git clone https://github.com/Dougie777/model-relay
 cd model-relay
-cargo build --release --bin relay-worker     # Rust 1.85+, edition 2024
+cargo build --release --bin relay-worker     # Rust 1.89+, edition 2024
 # binary: target/release/relay-worker
 ```
 

@@ -53,7 +53,7 @@ never need to re-download by hand.
 
 ### Build from source instead
 
-The repo is public — `github.com/Dougie777/model-relay`. With Rust 1.85+
+The repo is public — `github.com/Dougie777/model-relay`. With Rust 1.89+
 (edition 2024):
 
 ```bash

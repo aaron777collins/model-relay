@@ -70,3 +70,90 @@ fn build_helper_symlinks_resolve_in_a_fresh_clone() {
         );
     }
 }
+
+/// Parses "1.89" or "1.89.0" into (major, minor, patch).
+fn parse_version(text: &str) -> (u64, u64, u64) {
+    let mut parts = text.split('.').map(|part| {
+        part.parse::<u64>()
+            .unwrap_or_else(|_| panic!("bad rust-version {text:?}"))
+    });
+    let mut next = || parts.next().unwrap_or(0);
+    (next(), next(), next())
+}
+
+/// The highest `rust-version` any locked dependency declares, with its name.
+fn highest_dependency_msrv() -> (String, (u64, u64, u64)) {
+    let cargo = std::env::var("CARGO").unwrap_or_else(|_| "cargo".into());
+    let output = std::process::Command::new(cargo)
+        .args(["metadata", "--format-version", "1", "--locked", "--offline"])
+        .current_dir(repo())
+        .output()
+        .expect("run cargo metadata");
+    assert!(
+        output.status.success(),
+        "cargo metadata failed: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let metadata: serde_json::Value =
+        serde_json::from_slice(&output.stdout).expect("cargo metadata prints JSON");
+    metadata["packages"]
+        .as_array()
+        .expect("packages list")
+        .iter()
+        .filter(|package| package["name"] != env!("CARGO_PKG_NAME"))
+        .filter_map(|package| {
+            let version = package["rust_version"].as_str()?;
+            let name = format!("{} {}", package["name"].as_str()?, package["version"].as_str()?);
+            Some((name, parse_version(version)))
+        })
+        .max_by_key(|(_, version)| *version)
+        .expect("some dependency declares a rust-version")
+}
+
+/// `rust-version` in Cargo.toml must be at least what the locked
+/// dependencies need. Otherwise an older compiler that Cargo accepts fails
+/// deep inside a dependency instead of with Cargo's clear MSRV message.
+#[test]
+fn declared_rust_version_covers_every_locked_dependency() {
+    let declared = parse_version(env!("CARGO_PKG_RUST_VERSION"));
+    let (name, needed) = highest_dependency_msrv();
+    assert!(
+        declared >= needed,
+        "Cargo.toml says rust-version = {:?}, but {name} needs Rust {}.{}.{}. \
+         Raise rust-version and the 'Rust X+' lines in the docs.",
+        env!("CARGO_PKG_RUST_VERSION"),
+        needed.0,
+        needed.1,
+        needed.2
+    );
+}
+
+/// The build instructions must name the same minimum Rust as Cargo.toml.
+#[test]
+fn docs_name_the_declared_rust_version() {
+    let wanted = format!("Rust {}+", env!("CARGO_PKG_RUST_VERSION"));
+    for doc in [
+        "README.md",
+        "docs/HOW-TO-SETUP-A-SERVER.md",
+        "docs/HOW-TO-ADD-A-WORKER.md",
+    ] {
+        let text = fs::read_to_string(repo().join(doc)).expect("read doc");
+        let named: Vec<&str> = text
+            .match_indices("Rust 1.")
+            .map(|(at, _)| {
+                let rest = &text[at..];
+                let version_end = "Rust ".len()
+                    + rest["Rust ".len()..]
+                        .find(|c: char| !(c.is_ascii_digit() || c == '.'))
+                        .unwrap_or(rest.len() - "Rust ".len());
+                let with_plus = rest[version_end..].starts_with('+');
+                &rest[..version_end + usize::from(with_plus)]
+            })
+            .collect();
+        assert!(!named.is_empty(), "{doc} does not say which Rust it needs");
+        assert!(
+            named.iter().all(|found| *found == wanted),
+            "{doc} names {named:?}, but Cargo.toml says {wanted}"
+        );
+    }
+}
