@@ -358,16 +358,18 @@ function renderAdminContribution(contribution) {
   if (abuseRow) {
     abuseRow.replaceChildren();
     const abuse = contribution.abuse && typeof contribution.abuse === 'object' ? contribution.abuse : {};
+    // The hub's counts (AbuseMonitor::summary_json) sit under abuse.summary.
+    // Self-service is normal use, not a warning, so it shows muted.
+    const summary = abuse.summary && typeof abuse.summary === 'object' ? abuse.summary : {};
     let any = false;
-    for (const [key, label] of [
-      ['duplicates', 'Duplicates'],
-      ['self_service', 'Self-service'],
-      ['reciprocal_pairs', 'Reciprocal pairs'],
-      ['disposable_accounts', 'Disposable accounts'],
+    for (const [key, label, style] of [
+      ['duplicate_count', 'Duplicates', 'warning'],
+      ['open_flags', 'Open flags', 'warning'],
+      ['self_service_count', 'Self-service', 'muted'],
     ]) {
-      const count = Number(abuse[key]);
+      const count = Number(summary[key]);
       if (Number.isFinite(count) && count > 0) {
-        abuseRow.append(tag(`${label}: ${count}`, 'warning'));
+        abuseRow.append(tag(`${label}: ${count}`, style));
         any = true;
       }
     }

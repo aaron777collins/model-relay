@@ -5326,6 +5326,12 @@ mod contribution_tests {
         assert!((row["earned_breakdown"]["exchange"].as_f64().unwrap() - 300.0).abs() < 1e-9);
         assert!((row["earned_breakdown"]["contribution"].as_f64().unwrap() - contribution).abs() < 1e-9);
         assert!(row["uptime_pct"].is_number(), "Dec 20 uptime fields stay");
+        // The dashboard's abuse tags read these keys (tests/abuse_tags.rs).
+        let summary = &overview["abuse"]["summary"];
+        for key in ["duplicate_count", "self_service_count", "open_flags"] {
+            assert!(summary[key].is_u64(), "contribution.abuse.summary.{key}: {summary}");
+        }
+        assert!(overview["abuse"]["flags"].is_array(), "contribution.abuse.flags");
     }
 
     /// Attach a worker and hand back its command receiver so preemption tests
