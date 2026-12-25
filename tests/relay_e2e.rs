@@ -3774,10 +3774,9 @@ const TEMPLATE_500: &str = r#"{"error":{"code":500,"message":"Conversation roles
 
 /// A plain 500 used to strike every worker it was tried on, so one client
 /// retrying a bad conversation suspended every worker for the model (and
-/// three rounds of that auto-paused them). Now a plain 500 is unsure: it
-/// is tried on another worker without a strike, and when every worker
-/// answers the same, the caller gets the backend's own 500 and nobody is
-/// struck.
+/// three rounds of that auto-paused them). Now, as on main, a plain 500
+/// goes straight back to the caller with the backend's own status and
+/// message: no strike, no failover, no suspension.
 #[tokio::test]
 async fn a_plain_500_on_every_worker_reaches_the_caller_and_strikes_nobody() {
     let server = start_server("http-fault-500-all", &[("alice", "alice-password-1")]).await;
@@ -3797,23 +3796,24 @@ async fn a_plain_500_on_every_worker_reaches_the_caller_and_strikes_nobody() {
     a_rx.recv().await.unwrap();
     b_rx.recv().await.unwrap();
 
-    for round in 0..4 {
+    for round in 0..7 {
         wait_for_free_workers(&server, 2).await;
         let (status, body) = chat_status_with_content(
             server.port, &key, "t500-model", &format!("bad conversation {round}")).await;
         assert_eq!(status, 500, "round {round}: the backend's own answer: {body}");
         assert_eq!(body, serde_json::from_str::<Value>(TEMPLATE_500).unwrap());
     }
-    assert_eq!(jobs.load(std::sync::atomic::Ordering::SeqCst), 8,
-        "each request is tried on both workers, then given up");
+    assert_eq!(jobs.load(std::sync::atomic::Ordering::SeqCst), 7,
+        "each request is tried once and given back, as on main");
     for name in ["w1-t500", "w2-t500"] {
         let worker = worker_status(&server, name);
         assert_eq!(worker["failures"].as_u64(), Some(0), "no strike: {worker}");
         assert_eq!(worker["hang_failures"].as_u64(), Some(0), "no hang failure: {worker}");
         assert_eq!(worker["suspended_until"].as_u64(), Some(0), "not suspended: {worker}");
+        assert_eq!(worker["paused"].as_bool(), Some(false), "not paused: {worker}");
     }
 
-    // A third request still finds both workers in routing.
+    // Another request still finds both workers in routing.
     wait_for_free_workers(&server, 2).await;
     let (status, _) = chat_status_with_content(server.port, &key, "t500-model", "again").await;
     assert_eq!(status, 500, "not 503 workers_unhealthy");
@@ -3823,11 +3823,42 @@ async fn a_plain_500_on_every_worker_reaches_the_caller_and_strikes_nobody() {
     let _ = std::fs::remove_file(&server.path);
 }
 
-/// The other side of an unsure 500: when another worker answers the same
-/// request, the request was fine and the first worker was at fault, so it
-/// takes its strike after all.
+/// A 501 (the backend does not support what was asked) is the caller's:
+/// it gets the backend's own status and message and nobody is struck.
 #[tokio::test]
-async fn a_plain_500_answered_elsewhere_strikes_the_first_worker() {
+async fn a_501_reaches_the_caller_and_strikes_nobody() {
+    let server = start_server("http-fault-501", &[("alice", "alice-password-1")]).await;
+    server.ledger.credit_owner_for_test("alice", 100_000.0);
+    let key = owner_api_key(server.port, "alice", "alice-password-1").await;
+    let jobs = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let (a_tx, mut a_rx) = mpsc::channel::<()>(1);
+    let body_501 = r#"{"error":{"code":501,"message":"This server does not support tools.","type":"not_supported_error"}}"#;
+    let w1 = tokio::spawn(http_error_worker(
+        format!("ws://127.0.0.1:{}/worker", server.port), key.clone(),
+        "alice".to_string(), "w1-501".to_string(), "m501".to_string(),
+        501, body_501.to_string(), jobs.clone(), a_tx));
+    a_rx.recv().await.unwrap();
+    for round in 0..4 {
+        wait_for_free_workers(&server, 1).await;
+        let (status, body) = chat_status_with_content(
+            server.port, &key, "m501", &format!("tools {round}")).await;
+        assert_eq!(status, 501, "round {round}: {body}");
+        assert_eq!(body, serde_json::from_str::<Value>(body_501).unwrap());
+    }
+    let worker = worker_status(&server, "w1-501");
+    assert_eq!(worker["failures"].as_u64(), Some(0), "no strike: {worker}");
+    assert_eq!(worker["suspended_until"].as_u64(), Some(0), "not suspended: {worker}");
+
+    w1.abort();
+    let _ = std::fs::remove_file(&server.path);
+}
+
+/// A plain 500 from one worker is not failed over to another: the caller
+/// gets it straight back, as on main, and neither worker is struck. The
+/// hub cannot tell a bad request from a broken backend by a bare 500, and
+/// guessing wrong strikes healthy machines.
+#[tokio::test]
+async fn a_plain_500_is_not_failed_over_and_strikes_nobody() {
     let server = start_server("http-fault-500-one", &[("alice", "alice-password-1")]).await;
     server.ledger.credit_owner_for_test("alice", 100_000.0);
     let key = owner_api_key(server.port, "alice", "alice-password-1").await;
@@ -3849,12 +3880,13 @@ async fn a_plain_500_answered_elsewhere_strikes_the_first_worker() {
     wait_for_free_workers(&server, 2).await;
 
     let (status, body) = chat_status_with_content(server.port, &key, "m500", "hello").await;
-    assert_eq!(status, 200, "served by the healthy worker: {body}");
-    assert_eq!(body["choices"][0]["message"]["content"], "healthy reply from w2");
+    assert_eq!(status, 500, "the backend's own answer: {body}");
+    assert_eq!(body["error"]["message"], "Internal Server Error");
     assert_eq!(jobs.load(std::sync::atomic::Ordering::SeqCst), 1);
-    let broken = worker_status(&server, "w1-broken");
-    assert_eq!(broken["failures"].as_u64(), Some(1), "struck once w2 answered: {broken}");
-    assert_eq!(worker_status(&server, "w2-well")["failures"].as_u64(), Some(0));
+    for name in ["w1-broken", "w2-well"] {
+        let worker = worker_status(&server, name);
+        assert_eq!(worker["failures"].as_u64(), Some(0), "no strike: {worker}");
+    }
 
     w1.abort();
     w2.abort();

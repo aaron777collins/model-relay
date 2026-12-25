@@ -93,6 +93,9 @@ const WORKER_FAULT_MARKERS: &[&str] = &[
     "ggml", "device-side assert", "kv cache",
     // Ollama, when the llama.cpp process under it died.
     "llama runner",
+    // Metal on Apple GPUs ("kIOGPUCommandBufferCallbackErrorOutOfMemory",
+    // "Insufficient Memory").
+    "outofmemory", "insufficient memory",
 ];
 
 /// Who an HTTP error a worker relayed from its backend is down to.
@@ -100,21 +103,20 @@ const WORKER_FAULT_MARKERS: &[&str] = &[
 pub enum Fault {
     /// The worker's backend failed: strike it and fail the job over.
     Worker,
-    /// The request was bad: pass the answer to the caller untouched.
+    /// Anything else: pass the answer to the caller untouched, with no
+    /// strike. That includes a plain 500, because llama-server answers a
+    /// bad conversation (a Jinja template error such as "Conversation
+    /// roles must alternate") with one, and 501, which means the backend
+    /// does not support what was asked.
     Caller,
-    /// Could be either. llama-server answers a bad conversation (a Jinja
-    /// template error such as "roles must alternate") with a plain 500,
-    /// which looks the same as a backend that broke. Try another worker
-    /// without striking anyone; only when another worker then answers the
-    /// same request does the first one take its strike.
-    Unsure,
 }
 
 /// Judge an HTTP error a worker relayed from its backend.
-/// - Worker: 408, 429, 502, 503 or 504, or any 4xx or 5xx whose body
-///   names a resource failure (see WORKER_FAULT_MARKERS).
-/// - Unsure: any other 5xx except 501, such as a plain 500.
-/// - Caller: 501 (the backend does not support what was asked) and every
+/// - Worker: 408, 429, 502, 503 or 504 (the backend is down, overloaded
+///   or did not answer in time), or any 4xx or 5xx whose body names a
+///   resource failure (see WORKER_FAULT_MARKERS: CUDA or Metal out of
+///   memory, a crashed runner).
+/// - Caller: everything else, a plain 500 and 501 included, and every
 ///   other 4xx (a plain 400 invalid request, 401, 404, 413, 422).
 pub fn judge_error(status: u16, body: &[u8]) -> Fault {
     if !(400..=599).contains(&status) {
@@ -127,11 +129,7 @@ pub fn judge_error(status: u16, body: &[u8]) -> Fault {
     if WORKER_FAULT_MARKERS.iter().any(|marker| text.contains(marker)) {
         return Fault::Worker;
     }
-    match status {
-        501 => Fault::Caller,
-        500..=599 => Fault::Unsure,
-        _ => Fault::Caller,
-    }
+    Fault::Caller
 }
 
 /// True when an HTTP error a worker relayed from its backend is certainly
@@ -450,11 +448,6 @@ pub struct Session {
     /// same machine twice. Filled in `lease_locked`; empty on the first
     /// `reserve`, so first routing is unaffected.
     pub tried: Mutex<HashSet<String>>,
-    /// Workers whose attempt at this session ended in an error that could
-    /// be the request's fault or theirs (Fault::Unsure, a plain 500), with
-    /// that status. No strike is given then. When a later attempt answers
-    /// the request, each of them takes its strike after all.
-    pub unsure: Mutex<Vec<(String, u16)>>,
     /// Stable signature of this query (comms::query_signature over cache
     /// key + model + body), computed once here. Identical retries and
     /// failover reissues of the same query share it, powering cross-worker
@@ -535,7 +528,6 @@ impl Session {
             preempted: AtomicBool::new(false),
             attempts: AtomicU32::new(0),
             tried: Mutex::new(HashSet::new()),
-            unsure: Mutex::new(Vec::new()),
             sig,
             request_text,
             stats_optin,
@@ -3628,21 +3620,6 @@ impl RelayCore {
         }
     }
 
-    /// Another worker answered a request that earlier workers failed with
-    /// an unsure error (a plain 500): the request was fine, so those
-    /// workers were at fault after all. Each takes the strike it was
-    /// spared.
-    fn strike_unsure(&self, session: &Arc<Session>) {
-        let blamed = std::mem::take(&mut *session.unsure.lock().unwrap_or_else(|e| e.into_inner()));
-        for (worker_id, status) in blamed {
-            let worker = self.lock().workers.get(&worker_id).cloned();
-            if let Some(worker) = worker {
-                worker.hang_failures.fetch_add(1, Ordering::Relaxed);
-                self.note_failure(&worker, &format!("http_{status}, answered by another worker"));
-            }
-        }
-    }
-
     fn route_terminal(self: &Arc<Self>, worker_id: &str, id: &str, kind: TerminalKind) {
         let (lease, has_headers, abandoned) = {
             let core = self.lock();
@@ -3681,9 +3658,6 @@ impl RelayCore {
             Fault::Caller
         };
         let worker_fault = http_error && fault == Fault::Worker;
-        // A plain 500 on a chat job: maybe the request, maybe the worker
-        // (see Fault::Unsure). No strike and no health credit either way.
-        let unsure = http_error && fault == Fault::Unsure && lease.session.kind == JobKind::Chat;
         // The backend answered for itself: a real response reached the
         // relay and was not the worker's fault (a genuine client error
         // counts, the backend handled it correctly). Only this clears
@@ -3694,7 +3668,7 @@ impl RelayCore {
         // request, so only a 2xx answer to it counts: a model refusing it
         // with a 4xx measured nothing.
         let healthy = !abandoned && kind == TerminalKind::End && has_headers && !worker_fault
-            && !unsure && (lease.session.kind == JobKind::Chat || !http_error);
+            && (lease.session.kind == JobKind::Chat || !http_error);
         let succeeded = healthy && !http_error;
         // Why the attempt failed on the worker's side (an Error frame or a
         // worker-fault HTTP error); None when the worker is not to blame.
@@ -3753,25 +3727,6 @@ impl RelayCore {
         // failing repeatedly => critical failure for admin payloads).
         if let (Some(reason), Some(worker)) = (&failure_reason, &worker) {
             self.note_hang_failure(&lease, worker, reason);
-        }
-        // An unsure error (a plain 500) is tried once more elsewhere, with
-        // no strike and no hang failure: if every worker gives the same
-        // answer, the request is at fault and the caller gets the backend's
-        // own reply. If another worker answers, this one takes its strike
-        // then (see the success path below).
-        if !abandoned && unsure && self.failover_eligible(&lease) {
-            self.set_outcome(&lease, &format!("http_{status}"));
-            self.clear_record(&lease.worker);
-            lease.session.unsure.lock().unwrap_or_else(|e| e.into_inner())
-                .push((lease.worker.clone(), status));
-            let held = self.take_held_response(&lease);
-            {
-                let mut core = self.lock();
-                self.drop_lease(&lease, &mut core);
-            }
-            self.spawn_failover(lease, "backend_error",
-                "The worker could not complete the local model request.", held);
-            return;
         }
         // Failover (Dec 22 2026): a failed attempt of ANY reason, while
         // nothing has reached the client yet (headers-hold keeps the whole
@@ -3841,7 +3796,6 @@ impl RelayCore {
         }
         if lease.session.kind == JobKind::Chat {
             if succeeded {
-                self.strike_unsure(&lease.session);
                 self.update_record(&lease);
                 // Lifecycle reconciliation (observability only): compare the
                 // full relay-side request time against the backend job time
@@ -6938,15 +6892,17 @@ mod http_fault_tests {
 
     /// A plain 500 used to strike every worker it was tried on. llama-server
     /// sends one for a bad conversation, so one client retrying it could
-    /// suspend every worker for a model. Now it is unsure: it fails over
-    /// without a strike.
+    /// suspend every worker for a model. A plain 500 and a 501 are the
+    /// caller's, as on main: no strike, the answer goes back as it is.
     #[test]
-    fn a_plain_500_is_unsure_and_501_is_the_callers() {
+    fn a_plain_500_or_501_is_the_callers() {
         let template = br#"{"error":{"code":500,"message":"Conversation roles must alternate user/assistant/user/assistant/...","type":"server_error"}}"#;
-        assert_eq!(judge_error(500, template), Fault::Unsure);
-        assert_eq!(judge_error(500, b""), Fault::Unsure);
-        assert_eq!(judge_error(505, b""), Fault::Unsure);
+        assert_eq!(judge_error(500, template), Fault::Caller);
+        assert_eq!(judge_error(500, b""), Fault::Caller);
+        assert_eq!(judge_error(505, b""), Fault::Caller);
         assert_eq!(judge_error(501, b"not implemented"), Fault::Caller);
+        let metal = br#"{"error":{"message":"ggml_metal: command buffer failed: Insufficient Memory (00000008:kIOGPUCommandBufferCallbackErrorOutOfMemory)"}}"#;
+        assert_eq!(judge_error(500, metal), Fault::Worker);
         assert!(!is_worker_fault(500, template));
         assert!(!is_worker_fault(501, b""));
     }
@@ -7348,9 +7304,9 @@ mod strike_tests {
     }
 
     /// A plain 500 may be the request's fault (llama-server's answer to a
-    /// bad chat template), so a lone worker that gives one is not struck,
-    /// however many arrive. It is not counted as healthy either: strikes it
-    /// already had stay.
+    /// bad chat template), so a worker that gives one is not struck,
+    /// however many arrive. As on main, the backend answered for itself,
+    /// so it counts as a real answer and resets the run of failures.
     #[tokio::test]
     async fn a_plain_500_with_nobody_else_to_ask_is_no_strike() {
         let core = fixture("strike-http-500");
@@ -7364,7 +7320,7 @@ mod strike_tests {
                 tokio::time::sleep(Duration::from_millis(5)).await;
             }
         }
-        assert_eq!(strikes(&worker), 1, "no new strike, and the old one stays");
+        assert_eq!(strikes(&worker), 0, "no new strike; a real answer resets the run, as on main");
         assert_eq!(worker.hang_failures.load(Ordering::Relaxed), 0);
         assert!(!suspended(&worker));
     }
