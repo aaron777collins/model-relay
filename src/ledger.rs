@@ -289,62 +289,109 @@ pub struct LedgerStore {
     inner: Mutex<Inner>,
 }
 
+/// The tunable settings of a ledger. `from_env` reads them from the
+/// RELAY_* variables relayd is configured with; tests build one directly so
+/// they never change the process environment.
+#[derive(Debug, Clone, PartialEq)]
+pub struct LedgerConfig {
+    /// RELAY_RESERVE_RATIO, in [0, 1).
+    pub reserve_ratio: f64,
+    /// RELAY_SURPLUS_FRESHNESS_SECS, above 0.
+    pub freshness_secs: f64,
+    /// RELAY_SURPLUS_DEMAND_PCT, 0 or more.
+    pub demand_pct: f64,
+    /// RELAY_SURPLUS_SUPPLY_PCT, 0 or more.
+    pub supply_pct: f64,
+    /// RELAY_SURPLUS_UTIL_THRESHOLD, in [0, 1].
+    pub util_threshold: f64,
+    /// RELAY_MAX_SURPLUS_TPS, above 0.
+    pub max_surplus_tps: f64,
+    /// RELAY_MAX_SURPLUS_DAILY, above 0.
+    pub max_surplus_daily: f64,
+    /// RELAY_RESERVE_TRIAL_SLICE, in [0, 1).
+    pub trial_slice: f64,
+    /// RELAY_SURPLUS_TRIAL_CREDITS, 0 or more.
+    pub trial_credits: f64,
+    /// RELAY_BASELINE_MODEL: the model credits are normalized to (Dec 20
+    /// 2026). Model ids change, so this is configurable; an empty value
+    /// falls back to the default rather than disabling normalization.
+    pub baseline_model: String,
+}
+
+impl Default for LedgerConfig {
+    fn default() -> Self {
+        Self {
+            reserve_ratio: DEFAULT_RESERVE_RATIO,
+            freshness_secs: SURPLUS_FRESHNESS_SECS_DEFAULT,
+            demand_pct: SURPLUS_DEMAND_PCT_DEFAULT,
+            supply_pct: SURPLUS_SUPPLY_PCT_DEFAULT,
+            util_threshold: SURPLUS_UTIL_THRESHOLD_DEFAULT,
+            max_surplus_tps: MAX_SURPLUS_TPS_DEFAULT,
+            max_surplus_daily: MAX_SURPLUS_DAILY_DEFAULT,
+            trial_slice: RESERVE_TRIAL_SLICE_DEFAULT,
+            trial_credits: SURPLUS_TRIAL_CREDITS_DEFAULT,
+            baseline_model: DEFAULT_BASELINE_MODEL.to_string(),
+        }
+    }
+}
+
+impl LedgerConfig {
+    /// Read every setting from the process environment.
+    pub fn from_env() -> Self {
+        Self::from_vars(|name| std::env::var(name).ok())
+    }
+
+    /// Read every setting through `get`. A missing, unparseable or out of
+    /// range value keeps its default.
+    pub fn from_vars(get: impl Fn(&str) -> Option<String>) -> Self {
+        let num = |name: &str, valid: fn(f64) -> bool, default: f64| {
+            get(name)
+                .and_then(|v| v.trim().parse::<f64>().ok())
+                .filter(|v| valid(*v))
+                .unwrap_or(default)
+        };
+        let d = Self::default();
+        Self {
+            reserve_ratio: num("RELAY_RESERVE_RATIO", |v| (0.0..1.0).contains(&v), d.reserve_ratio),
+            freshness_secs: num("RELAY_SURPLUS_FRESHNESS_SECS", |v| v > 0.0, d.freshness_secs),
+            demand_pct: num("RELAY_SURPLUS_DEMAND_PCT", |v| v >= 0.0, d.demand_pct),
+            supply_pct: num("RELAY_SURPLUS_SUPPLY_PCT", |v| v >= 0.0, d.supply_pct),
+            util_threshold: num("RELAY_SURPLUS_UTIL_THRESHOLD", |v| (0.0..=1.0).contains(&v),
+                                d.util_threshold),
+            max_surplus_tps: num("RELAY_MAX_SURPLUS_TPS", |v| v > 0.0, d.max_surplus_tps),
+            max_surplus_daily: num("RELAY_MAX_SURPLUS_DAILY", |v| v > 0.0, d.max_surplus_daily),
+            trial_slice: num("RELAY_RESERVE_TRIAL_SLICE", |v| (0.0..1.0).contains(&v), d.trial_slice),
+            trial_credits: num("RELAY_SURPLUS_TRIAL_CREDITS", |v| v >= 0.0, d.trial_credits),
+            baseline_model: get("RELAY_BASELINE_MODEL")
+                .map(|v| v.trim().to_string())
+                .filter(|v| !v.is_empty())
+                .unwrap_or(d.baseline_model),
+        }
+    }
+}
+
 impl LedgerStore {
+    /// Open with the settings in the process environment (see
+    /// `LedgerConfig::from_env`).
     pub fn open(path: impl AsRef<Path>) -> Result<Self, std::io::Error> {
+        Self::open_with(path, LedgerConfig::from_env())
+    }
+
+    /// Open with explicit settings; reads no environment variables.
+    pub fn open_with(path: impl AsRef<Path>, config: LedgerConfig) -> Result<Self, std::io::Error> {
         let path = path.as_ref().to_path_buf();
-        let reserve_ratio = std::env::var("RELAY_RESERVE_RATIO")
-            .ok()
-            .and_then(|v| v.trim().parse::<f64>().ok())
-            .filter(|v| (0.0..1.0).contains(v))
-            .unwrap_or(DEFAULT_RESERVE_RATIO);
-        let freshness_secs = std::env::var("RELAY_SURPLUS_FRESHNESS_SECS")
-            .ok()
-            .and_then(|v| v.trim().parse::<f64>().ok())
-            .filter(|v| *v > 0.0)
-            .unwrap_or(SURPLUS_FRESHNESS_SECS_DEFAULT);
-        let demand_pct = std::env::var("RELAY_SURPLUS_DEMAND_PCT")
-            .ok()
-            .and_then(|v| v.trim().parse::<f64>().ok())
-            .filter(|v| *v >= 0.0)
-            .unwrap_or(SURPLUS_DEMAND_PCT_DEFAULT);
-        let supply_pct = std::env::var("RELAY_SURPLUS_SUPPLY_PCT")
-            .ok()
-            .and_then(|v| v.trim().parse::<f64>().ok())
-            .filter(|v| *v >= 0.0)
-            .unwrap_or(SURPLUS_SUPPLY_PCT_DEFAULT);
-        let util_threshold = std::env::var("RELAY_SURPLUS_UTIL_THRESHOLD")
-            .ok()
-            .and_then(|v| v.trim().parse::<f64>().ok())
-            .filter(|v| (0.0..=1.0).contains(v))
-            .unwrap_or(SURPLUS_UTIL_THRESHOLD_DEFAULT);
-        let max_surplus_tps = std::env::var("RELAY_MAX_SURPLUS_TPS")
-            .ok()
-            .and_then(|v| v.trim().parse::<f64>().ok())
-            .filter(|v| *v > 0.0)
-            .unwrap_or(MAX_SURPLUS_TPS_DEFAULT);
-        let max_surplus_daily = std::env::var("RELAY_MAX_SURPLUS_DAILY")
-            .ok()
-            .and_then(|v| v.trim().parse::<f64>().ok())
-            .filter(|v| *v > 0.0)
-            .unwrap_or(MAX_SURPLUS_DAILY_DEFAULT);
-        let trial_slice = std::env::var("RELAY_RESERVE_TRIAL_SLICE")
-            .ok()
-            .and_then(|v| v.trim().parse::<f64>().ok())
-            .filter(|v| (0.0..1.0).contains(v))
-            .unwrap_or(RESERVE_TRIAL_SLICE_DEFAULT);
-        let trial_credits = std::env::var("RELAY_SURPLUS_TRIAL_CREDITS")
-            .ok()
-            .and_then(|v| v.trim().parse::<f64>().ok())
-            .filter(|v| *v >= 0.0)
-            .unwrap_or(SURPLUS_TRIAL_CREDITS_DEFAULT);
-        // Baseline model for credit normalization (Dec 20 2026). Model ids
-        // change, so this is configurable; empty/whitespace falls back to
-        // the default rather than disabling normalization.
-        let baseline_model = std::env::var("RELAY_BASELINE_MODEL")
-            .ok()
-            .map(|v| v.trim().to_string())
-            .filter(|v| !v.is_empty())
-            .unwrap_or_else(|| DEFAULT_BASELINE_MODEL.to_string());
+        let LedgerConfig {
+            reserve_ratio,
+            freshness_secs,
+            demand_pct,
+            supply_pct,
+            util_threshold,
+            max_surplus_tps,
+            max_surplus_daily,
+            trial_slice,
+            trial_credits,
+            baseline_model,
+        } = config;
         let store = Self {
             file: JsonFile::new(&path),
             reserve_ratio,
@@ -1042,19 +1089,22 @@ mod tests {
     use super::*;
     use crate::test_support::{InTempDir, TempDir};
     use std::fs;
-    use std::sync::{Mutex, OnceLock};
-
-    /// Serializes the tests that mutate process-wide env vars so they cannot
-    /// race each other (cargo test runs tests in parallel threads).
-    fn env_lock() -> std::sync::MutexGuard<'static, ()> {
-        static LOCK: OnceLock<Mutex<()>> = OnceLock::new();
-        LOCK.get_or_init(|| Mutex::new(()))
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-    }
 
     fn temp_store(name: &str) -> InTempDir<LedgerStore> {
         InTempDir::open(&format!("ledger-{name}"), "ledger", |p| LedgerStore::open(p).unwrap())
+    }
+
+    /// A ledger opened with `config` instead of the process environment.
+    fn temp_store_with(name: &str, config: LedgerConfig) -> InTempDir<LedgerStore> {
+        InTempDir::open(&format!("ledger-{name}"), "ledger",
+                        |p| LedgerStore::open_with(p, config).unwrap())
+    }
+
+    /// Settings read from `vars` instead of the process environment.
+    fn config_from(vars: &[(&str, &str)]) -> LedgerConfig {
+        LedgerConfig::from_vars(|name| {
+            vars.iter().find(|(key, _)| *key == name).map(|(_, value)| value.to_string())
+        })
     }
 
     /// Two tests that pick the same name must not share a ledger file. The
@@ -1291,19 +1341,37 @@ mod tests {
 
     #[test]
     fn reserve_ratio_env_override() {
-        // SAFETY note: guarded by env_lock() so no other test mutates env vars
-        // concurrently; set, read, restore.
-        let _guard = env_lock();
-        unsafe { std::env::set_var("RELAY_RESERVE_RATIO", "0.5") };
-        let dir = TempDir::new("ledger-reserve-env");
-        let path = dir.file("ledger");
-        let store = LedgerStore::open(&path).unwrap();
+        let config = config_from(&[("RELAY_RESERVE_RATIO", "0.5")]);
+        assert!((config.reserve_ratio - 0.5).abs() < 0.001);
+        let store = temp_store_with("reserve-env", config);
         assert!((store.reserve_ratio() - 0.5).abs() < 0.001);
         store.record_job("alice", 1000, 20.0, 50.0, None);
         let alice = store.owner("alice").unwrap();
         // 50% reserve, 5% trial slice: locked = 1000 * 0.5 * 0.95 = 475.
         assert!((alice.locked - 475.0).abs() < 1.0, "locked={}", alice.locked);
-        unsafe { std::env::remove_var("RELAY_RESERVE_RATIO") };
+    }
+
+    #[test]
+    fn config_keeps_defaults_for_missing_or_bad_values() {
+        assert_eq!(config_from(&[]), LedgerConfig::default());
+        let bad = config_from(&[
+            ("RELAY_RESERVE_RATIO", "1.5"),
+            ("RELAY_SURPLUS_FRESHNESS_SECS", "0"),
+            ("RELAY_SURPLUS_DEMAND_PCT", "-1"),
+            ("RELAY_SURPLUS_UTIL_THRESHOLD", "2"),
+            ("RELAY_MAX_SURPLUS_TPS", "abc"),
+            ("RELAY_RESERVE_TRIAL_SLICE", "1"),
+            ("RELAY_SURPLUS_TRIAL_CREDITS", "-5"),
+        ]);
+        assert_eq!(bad, LedgerConfig::default());
+        let good = config_from(&[
+            ("RELAY_SURPLUS_FRESHNESS_SECS", " 60 "),
+            ("RELAY_SURPLUS_SUPPLY_PCT", "0.75"),
+            ("RELAY_MAX_SURPLUS_DAILY", "10"),
+        ]);
+        assert_eq!(good.freshness_secs, 60.0);
+        assert_eq!(good.supply_pct, 0.75);
+        assert_eq!(good.max_surplus_daily, 10.0);
     }
 
     #[test]
@@ -1430,18 +1498,14 @@ mod tests {
 
     #[test]
     fn freshness_expiry_after_window() {
-        // Shorten the window via env so the expiry is observable.
-        let _guard = env_lock();
-        unsafe { std::env::set_var("RELAY_SURPLUS_FRESHNESS_SECS", "1") };
-        let dir = TempDir::new("ledger-fresh-env");
-        let path = dir.file("ledger");
-        let store = LedgerStore::open(&path).unwrap();
+        // A one-second window so the expiry is observable.
+        let store = temp_store_with("fresh-window",
+            LedgerConfig { freshness_secs: 1.0, ..LedgerConfig::default() });
         assert!((store.freshness_secs() - 1.0).abs() < 0.001);
         store.record_job("alice", 100, 5.0, 20.0, None);
         assert!(store.is_fresh("alice"));
         std::thread::sleep(std::time::Duration::from_millis(1200));
         assert!(!store.is_fresh("alice"), "rights must expire after the window");
-        unsafe { std::env::remove_var("RELAY_SURPLUS_FRESHNESS_SECS") };
     }
 
     #[test]
@@ -1827,17 +1891,13 @@ mod tests {
 
     #[test]
     fn baseline_model_env_override() {
-        let _guard = env_lock();
-        unsafe { std::env::set_var("RELAY_BASELINE_MODEL", "custom-baseline") };
-        let dir = TempDir::new("ledger-baseline-env");
-        let path = dir.file("ledger");
-        let store = LedgerStore::open(&path).unwrap();
+        let store = temp_store_with("baseline-env",
+            config_from(&[("RELAY_BASELINE_MODEL", "custom-baseline")]));
         assert_eq!(store.baseline_model(), "custom-baseline");
-        // Empty env falls back to the default, never disables normalization.
-        unsafe { std::env::set_var("RELAY_BASELINE_MODEL", "  ") };
-        let store2 = LedgerStore::open(&path).unwrap();
-        assert_eq!(store2.baseline_model(), DEFAULT_BASELINE_MODEL);
-        unsafe { std::env::remove_var("RELAY_BASELINE_MODEL") };
+        // An empty value falls back to the default, never disables
+        // normalization.
+        assert_eq!(config_from(&[("RELAY_BASELINE_MODEL", "  ")]).baseline_model,
+                   DEFAULT_BASELINE_MODEL);
     }
 
     /// Fill both consumption maps for `owner` with one bucket per day for

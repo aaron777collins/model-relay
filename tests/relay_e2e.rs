@@ -1570,12 +1570,15 @@ async fn exchange_recorded_matched_pair_for_cross_owner_service() {
 async fn surplus_gate_freshness_expires_before_allowance_matters() {
     // Freshness is checked before allowance: once the window passes, the
     // legacy surplus rights expire. Unit-level check through the ledger API
-    // (e2e server shares one store).
-    let path = std::env::temp_dir().join(format!("surplus-e2e-fresh-{}.json",
-        std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH)
-            .unwrap().as_secs()));
-    unsafe { std::env::set_var("RELAY_SURPLUS_FRESHNESS_SECS", "1") };
-    let ledger = relay::ledger::LedgerStore::open(&path).unwrap();
+    // (e2e server shares one store). The one-second window is passed to
+    // this ledger only: setting RELAY_SURPLUS_FRESHNESS_SECS would shorten
+    // the window of every server the other tests start meanwhile.
+    let path = temp_path("surplus-fresh");
+    let config = relay::ledger::LedgerConfig {
+        freshness_secs: 1.0,
+        ..relay::ledger::LedgerConfig::default()
+    };
+    let ledger = relay::ledger::LedgerStore::open_with(&path, config).unwrap();
     ledger.record_job("alice", 1000, 20.0, 50.0, None);
     ledger.record_consumption("alice", 3000);
     assert!(ledger.is_fresh("alice"));
@@ -1583,7 +1586,6 @@ async fn surplus_gate_freshness_expires_before_allowance_matters() {
     std::thread::sleep(std::time::Duration::from_millis(1200));
     let verdict = ledger.surplus_eligibility("alice");
     assert!(!verdict.fresh, "rights expire after the freshness window");
-    unsafe { std::env::remove_var("RELAY_SURPLUS_FRESHNESS_SECS") };
     let _ = std::fs::remove_file(&path);
 }
 
