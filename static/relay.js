@@ -619,12 +619,14 @@ function renderTimeAllocation(alloc) {
   }
 }
 
+// Owners sign in with their email, so an owner without one is flagged: the
+// Reset password button can add it.
 function renderOwners(owners) {
   const rows = owners.map(owner => {
     const reset = document.createElement('button');
     reset.className = 'secondary';
-    reset.textContent = 'Reset password';
-    reset.addEventListener('click', () => resetPassword(owner.name));
+    reset.textContent = owner.email ? 'Reset password' : 'Add email';
+    reset.addEventListener('click', () => resetPassword(owner.name, owner.email));
     const del = document.createElement('button');
     del.className = 'secondary danger';
     del.style.marginLeft = '6px';
@@ -632,9 +634,12 @@ function renderOwners(owners) {
     del.addEventListener('click', () => removeOwner(owner.name));
     const actions = document.createElement('span');
     actions.append(reset, del);
-    return row([owner.name, time.format(owner.created_at * 1000), actions]);
+    const email = document.createElement('span');
+    email.textContent = owner.email || 'None, so they cannot sign in';
+    if (!owner.email) email.className = 'muted';
+    return row([owner.name, email, time.format(owner.created_at * 1000), actions]);
   });
-  if (!rows.length) rows.push(emptyRow('No owners yet. Add one below.', 3));
+  if (!rows.length) rows.push(emptyRow('No owners yet. Add one below.', 4));
   byId('owner-rows').replaceChildren(...rows);
 }
 
@@ -1451,15 +1456,21 @@ async function removeOwner(name) {
   } catch (error) { setText('owner-feedback', error.message); }
 }
 
-async function resetPassword(name) {
+async function resetPassword(name, currentEmail) {
+  let email = currentEmail;
+  if (!email) {
+    email = prompt(`${name} has no email, so they cannot sign in. Email to sign in with:`)?.trim();
+    if (!email) return;
+  }
   const password = prompt(`New password for ${name} (8+ characters):`);
   if (!password) return;
   try {
     await api(`/api/owners/${encodeURIComponent(name)}/password`, {
       method: 'POST', headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ password }),
+      body: JSON.stringify(currentEmail ? { password } : { password, email }),
     });
-    setText('owner-feedback', `Password reset for ${name}.`);
+    setText('owner-feedback', `Password reset for ${name}. They sign in as ${email}.`);
+    if (!currentEmail) await refresh();
   } catch (error) { setText('owner-feedback', error.message); }
 }
 
@@ -1622,11 +1633,12 @@ byId('owner-form').addEventListener('submit', async event => {
   event.preventDefault();
   setText('owner-feedback', '');
   try {
+    const email = byId('owner-email').value.trim();
     await api('/api/owners', { method: 'POST', headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ name: byId('owner-name').value, password: byId('owner-password').value }) });
-    byId('owner-name').value = '';
-    byId('owner-password').value = '';
-    setText('owner-feedback', 'Owner added.');
+      body: JSON.stringify({ name: byId('owner-name').value, email,
+        password: byId('owner-password').value }) });
+    for (const id of ['owner-name', 'owner-email', 'owner-password']) byId(id).value = '';
+    setText('owner-feedback', `Owner added. They sign in as ${email}.`);
     await refresh();
   } catch (error) { setText('owner-feedback', error.message); }
 });

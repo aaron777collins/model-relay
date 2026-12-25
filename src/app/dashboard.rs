@@ -189,7 +189,8 @@ pub async fn dashboard_status(State(state): State<AppState>, headers: HeaderMap)
     let mut value = state.core.status();
     if let Some(object) = value.as_object_mut() {
         let owners: Vec<Value> = state.registry.list().into_iter()
-            .map(|owner| json!({"name": owner.name, "created_at": owner.created_at}))
+            .map(|owner| json!({"name": owner.name, "created_at": owner.created_at,
+                                "email": owner.email}))
             .collect();
         object.insert("owners".to_string(), Value::Array(owners));
         let usage = state.usage.snapshot();
@@ -616,6 +617,12 @@ fn owner_status(state: &AppState, name: &str) -> Value {
     value
 }
 
+/// The optional "email" of an admin owner form. Blank means none, so the
+/// older body without an email keeps working.
+fn optional_email(body: &Value) -> Option<&str> {
+    body.get("email").and_then(Value::as_str).map(str::trim).filter(|email| !email.is_empty())
+}
+
 pub async fn create_owner(State(state): State<AppState>, headers: HeaderMap,
                           Json(body): Json<Value>) -> Response {
     if let Err(response) = admin_only(&state, &headers) {
@@ -623,9 +630,10 @@ pub async fn create_owner(State(state): State<AppState>, headers: HeaderMap,
     }
     let name = body.get("name").and_then(Value::as_str).unwrap_or("");
     let password = body.get("password").and_then(Value::as_str).unwrap_or("");
-    match state.registry.create(name, password) {
+    match state.registry.create_with_email(name, password, optional_email(&body)) {
         Ok(owner) => (StatusCode::OK,
-            Json(json!({"name": owner.name, "created_at": owner.created_at}))).into_response(),
+            Json(json!({"name": owner.name, "created_at": owner.created_at, "email": owner.email})))
+            .into_response(),
         Err(err) => registry_response(err),
     }
 }
@@ -930,7 +938,7 @@ pub async fn reset_owner_password(State(state): State<AppState>, headers: Header
         return response;
     }
     let password = body.get("password").and_then(Value::as_str).unwrap_or("");
-    match state.registry.reset_password(&name, password) {
+    match state.registry.reset_password_with_email(&name, password, optional_email(&body)) {
         Ok(()) => (StatusCode::OK, Json(json!({"ok": true}))).into_response(),
         Err(err) => registry_response(err),
     }

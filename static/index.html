@@ -300,11 +300,12 @@
       <section id="owners" class="panel">
         <header class="section-header"><h2>Owners</h2><span>Each owner routes to their own machines first</span></header>
         <div class="table-wrap"><table>
-          <thead><tr><th>Owner</th><th>Created</th><th>Actions</th></tr></thead>
+          <thead><tr><th>Owner</th><th>Email</th><th>Created</th><th>Actions</th></tr></thead>
           <tbody id="owner-rows"></tbody>
         </table></div>
         <form id="owner-form" class="owner-form">
           <input id="owner-name" placeholder="new owner name" autocomplete="off" required>
+          <input id="owner-email" type="email" placeholder="email (they sign in with it)" autocomplete="off" required>
           <input id="owner-password" type="text" placeholder="password (8+ chars)" autocomplete="off" required>
           <button class="primary" type="submit">Add owner</button>
         </form>

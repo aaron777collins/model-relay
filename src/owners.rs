@@ -214,6 +214,20 @@ fn valid_email(raw: &str) -> Option<String> {
     Some(email)
 }
 
+fn checked_email(raw: &str) -> Result<String, RegistryError> {
+    valid_email(raw).ok_or_else(|| RegistryError::Invalid("that email address does not look right".into()))
+}
+
+/// Sign-in finds an account by email, so no two accounts may share one.
+fn email_free(inner: &Inner, email: &str, name: &str) -> Result<(), RegistryError> {
+    let taken = inner.records.iter()
+        .any(|(other, record)| other != name && record.email.as_deref() == Some(email));
+    if taken {
+        return Err(RegistryError::Conflict("an account with that email already exists".into()));
+    }
+    Ok(())
+}
+
 /// Generate a random 6-digit verification code. Uses a fresh UUID as the
 /// entropy source (uuid v4 is 122 random bits) — 48 bits of it are plenty
 /// for a short-lived code that is attempt-limited.
@@ -323,11 +337,21 @@ impl Registry {
     }
 
     pub fn create(&self, raw_name: &str, password: &str) -> Result<Owner, RegistryError> {
+        self.create_with_email(raw_name, password, None)
+    }
+
+    /// Admin-created account. Sign-in is by email, so an owner made without
+    /// one cannot sign in to the dashboard until an admin adds one (see
+    /// `reset_password_with_email`). The admin vouches for the address, so it
+    /// is not sent a verification code.
+    pub fn create_with_email(&self, raw_name: &str, password: &str, raw_email: Option<&str>)
+        -> Result<Owner, RegistryError> {
         let name = valid_name(raw_name).ok_or_else(|| RegistryError::Invalid(format!(
             "owner names use 1-{MAX_OWNER_NAME} characters, starting alphanumeric, then lowercase letters, digits, dot, dash or underscore")))?;
         let password = valid_password(password).ok_or_else(|| RegistryError::Invalid(format!(
             "passwords must be {MIN_PASSWORD}-{MAX_PASSWORD} printable ASCII characters")))?;
-        self.create_internal(name, password, None)
+        let email = raw_email.map(checked_email).transpose()?;
+        self.create_internal(name, password, email)
     }
 
     /// Shared creation path for admin-created and self-signup accounts.
@@ -337,6 +361,9 @@ impl Registry {
         let mut inner = self.lock();
         if inner.records.contains_key(&name) {
             return Err(RegistryError::Conflict("that owner name is already registered".into()));
+        }
+        if let Some(email) = &email {
+            email_free(&inner, email, &name)?;
         }
         let is_founding = ADMIN_NAMES.contains(&name.as_str());
         if inner.records.len() >= MAX_OWNERS && !is_founding {
@@ -552,17 +579,32 @@ impl Registry {
     }
 
     pub fn reset_password(&self, name: &str, password: &str) -> Result<(), RegistryError> {
+        self.reset_password_with_email(name, password, None)
+    }
+
+    /// Admin password reset. With `raw_email`, the owner's sign-in email is
+    /// set too (the admin vouches for it, as in `create_with_email`), which
+    /// is how an owner created without an email gets a way to sign in.
+    /// Nothing changes unless every check passes.
+    pub fn reset_password_with_email(&self, name: &str, password: &str, raw_email: Option<&str>)
+        -> Result<(), RegistryError> {
         let password = valid_password(password).ok_or_else(|| RegistryError::Invalid(format!(
             "passwords must be {MIN_PASSWORD}-{MAX_PASSWORD} printable ASCII characters")))?;
+        let new_email = raw_email.map(checked_email).transpose()?;
         let mut inner = self.lock();
-        if !inner.records.contains_key(name) {
+        let Some(record) = inner.records.get(name) else {
             return Err(RegistryError::Invalid("no such owner".into()));
-        }
+        };
+        let created_at = record.created_at;
+        let (email, email_verified) = match new_email {
+            Some(email) if record.email.as_deref() != Some(email.as_str()) => {
+                email_free(&inner, &email, name)?;
+                (Some(email), None)
+            }
+            _ => (record.email.clone(), record.email_verified),
+        };
         let salt = Uuid::new_v4().simple().to_string();
         let digest = hex::encode(hash(password, &salt));
-        let created_at = inner.records[name].created_at;
-        let email = inner.records[name].email.clone();
-        let email_verified = inner.records[name].email_verified;
         // A fresh record: every pending token and every session ends.
         inner.records.insert(name.to_string(), Record {
             salt, digest, rounds: Some(ROUNDS), created_at, email, email_verified, ..Record::default()

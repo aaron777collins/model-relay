@@ -1560,6 +1560,82 @@ async fn owner_sessions_on_two_devices() {
     let _ = std::fs::remove_file(&server.path);
 }
 
+/// UI-15: sign-in is by email, so an owner added from the admin Owners form
+/// needs one. The form sends it; the old body without an email still
+/// creates the owner, and "Reset password" can add the missing email so
+/// such an owner can sign in at last.
+#[tokio::test]
+async fn admin_created_owner_can_sign_in() {
+    let server = start_server("admin-owner-email", &[("bob", "bob-password-1")]).await;
+    let client = reqwest::Client::new();
+    let base = format!("http://127.0.0.1:{}", server.port);
+    let master = dashboard_cookie(server.port).await;
+    let login = |email: &'static str, password: &'static str| {
+        let client = client.clone();
+        let base = base.clone();
+        async move {
+            client.post(format!("{base}/api/login-owner"))
+                .json(&serde_json::json!({"email": email, "password": password}))
+                .send().await.unwrap().status()
+        }
+    };
+
+    let response = client.post(format!("{base}/api/owners")).header("Cookie", &master)
+        .json(&serde_json::json!({"name": "alice", "email": "Alice@Example.com",
+                                  "password": "alice-password-1"}))
+        .send().await.unwrap();
+    assert_eq!(response.status(), 200);
+    let created: Value = response.json().await.unwrap();
+    assert_eq!(created["email"], "alice@example.com");
+    assert_eq!(login("alice@example.com", "alice-password-1").await, 200,
+        "an owner added with an email signs in with it");
+
+    // Emails stay unique, so a sign-in finds one account.
+    let response = client.post(format!("{base}/api/owners")).header("Cookie", &master)
+        .json(&serde_json::json!({"name": "bobby", "email": "bob@example.com",
+                                  "password": "bobby-password-1"}))
+        .send().await.unwrap();
+    assert_eq!(response.status(), 409, "an email already in use is refused");
+    let response = client.post(format!("{base}/api/owners")).header("Cookie", &master)
+        .json(&serde_json::json!({"name": "carl", "email": "not-an-email",
+                                  "password": "carl-password-1"}))
+        .send().await.unwrap();
+    assert_eq!(response.status(), 400, "a malformed email is refused");
+
+    // The old body (no email) still works, and the owner list says who has none.
+    let response = client.post(format!("{base}/api/owners")).header("Cookie", &master)
+        .json(&serde_json::json!({"name": "dana", "password": "dana-password-1"}))
+        .send().await.unwrap();
+    assert_eq!(response.status(), 200);
+    let status: Value = client.get(format!("{base}/api/status")).header("Cookie", &master)
+        .send().await.unwrap().json().await.unwrap();
+    let owners = status["owners"].as_array().unwrap();
+    let email_of = |name: &str| owners.iter().find(|o| o["name"] == name).unwrap()["email"].clone();
+    assert_eq!(email_of("alice"), "alice@example.com");
+    assert!(email_of("dana").is_null());
+
+    // Reset password with an email gives dana a way in.
+    let response = client.post(format!("{base}/api/owners/dana/password")).header("Cookie", &master)
+        .json(&serde_json::json!({"password": "dana-password-2", "email": "dana@example.com"}))
+        .send().await.unwrap();
+    assert_eq!(response.status(), 200);
+    assert_eq!(login("dana@example.com", "dana-password-2").await, 200);
+    // A reset without an email keeps the one on file.
+    let response = client.post(format!("{base}/api/owners/dana/password")).header("Cookie", &master)
+        .json(&serde_json::json!({"password": "dana-password-3"}))
+        .send().await.unwrap();
+    assert_eq!(response.status(), 200);
+    assert_eq!(login("dana@example.com", "dana-password-3").await, 200);
+    // Another owner's email is refused here too, and the password is kept.
+    let response = client.post(format!("{base}/api/owners/dana/password")).header("Cookie", &master)
+        .json(&serde_json::json!({"password": "dana-password-4", "email": "bob@example.com"}))
+        .send().await.unwrap();
+    assert_eq!(response.status(), 409);
+    assert_eq!(login("dana@example.com", "dana-password-3").await, 200);
+
+    let _ = std::fs::remove_file(&server.path);
+}
+
 #[tokio::test]
 async fn owner_login_and_scoped_status() {
     let server = start_server("user-dash", &[

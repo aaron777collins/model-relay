@@ -230,3 +230,21 @@ fn sessions_are_capped_and_logout_ends_only_one() {
     assert!(tokens[2..].iter().all(|t| registry.resolve_session(t).is_none()));
     let _ = std::fs::remove_file(&path);
 }
+
+#[test]
+fn admin_created_owner_signs_in_with_the_email_given() {
+    let path = temp_path("admin-email");
+    let registry = Registry::open(&path).unwrap();
+    let owner = registry.create_with_email("alice", "alice-pass-123", Some(" Alice@Example.com ")).unwrap();
+    assert_eq!(owner.email.as_deref(), Some("alice@example.com"));
+    assert!(registry.login("alice@example.com", "alice-pass-123").is_some());
+    assert!(registry.create_with_email("alice2", "alice-pass-123", Some("alice@example.com")).is_err(),
+        "two accounts cannot share an email");
+
+    // An owner made without an email gets one through the admin reset.
+    registry.create("bob", "bob-pass-1234").unwrap();
+    assert!(registry.reset_password_with_email("bob", "bob-pass-5678", Some("alice@example.com")).is_err());
+    registry.reset_password_with_email("bob", "bob-pass-5678", Some("bob@example.com")).unwrap();
+    assert!(registry.login("bob@example.com", "bob-pass-5678").is_some());
+    let _ = std::fs::remove_file(&path);
+}
