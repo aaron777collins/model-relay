@@ -101,14 +101,6 @@ fn admin_only(state: &AppState, headers: &HeaderMap) -> Result<(), Response> {
     }
 }
 
-/// The signed-in owner's name, when the session is an owner session.
-fn session_owner_name(state: &AppState, headers: &HeaderMap) -> Option<String> {
-    match session(state, headers) {
-        Some(Session::Owner(owner, _)) => Some(owner.name),
-        _ => None,
-    }
-}
-
 fn set_cookie(token: &str) -> (header::HeaderName, String) {
     (header::SET_COOKIE,
      format!("relay_session={token}; HttpOnly; SameSite=Strict; Path=/"))
@@ -279,10 +271,11 @@ pub async fn dashboard_status(State(state): State<AppState>, headers: HeaderMap)
 }
 
 pub async fn dashboard_logout(State(state): State<AppState>, headers: HeaderMap) -> Response {
-    // Clear the owner session if this was a per-owner login (master sessions
-    // are stateless; the cookie simply expires client-side).
-    if let Some(name) = session_owner_name(&state, &headers) {
-        state.registry.clear_session(&name);
+    // End this device's owner session; the owner's other devices stay signed
+    // in. Master sessions are stateless (the cookie simply expires
+    // client-side) and match no owner session, so this does nothing for them.
+    if let Some(token) = cookie_value(&headers, "relay_session") {
+        state.registry.end_session(&token);
     }
     let cookie = "relay_session=; HttpOnly; SameSite=Strict; Path=/; Max-Age=0";
     (StatusCode::OK, [(header::SET_COOKIE, cookie)], Json(json!({"ok": true}))).into_response()

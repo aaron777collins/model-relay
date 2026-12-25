@@ -20,6 +20,9 @@ const ROUNDS: u32 = 100_000;
 /// verify at it until their next successful login re-hashes them.
 const LEGACY_ROUNDS: u32 = 600_000;
 const DIGEST_LEN: usize = 32;
+/// Dashboard sessions kept per owner (one per device). A sign-in past this
+/// ends the oldest one.
+const MAX_SESSIONS: usize = 8;
 /// How long an email-verification or password-reset token stays valid.
 pub const TOKEN_TTL_SECS: f64 = 24.0 * 60.0 * 60.0;
 /// How long a 6-digit verification CODE stays valid (agent-first flow).
@@ -47,7 +50,7 @@ pub struct Owner {
     pub email_verified: Option<bool>,
 }
 
-#[derive(Debug, Serialize, Deserialize)]
+#[derive(Debug, Default, Serialize, Deserialize)]
 struct Record {
     salt: String,
     digest: String,
@@ -57,11 +60,16 @@ struct Record {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     rounds: Option<u32>,
     created_at: f64,
-    /// SHA-256 of the current dashboard session token (set on owner login,
-    /// cleared on logout / password reset / deletion). None = no active
-    /// session. Persisted, so sessions survive server restarts.
-    #[serde(default)]
+    /// The single-session field older hubs wrote. Read only: load() folds
+    /// it into `sessions`, and it is never written back.
+    #[serde(default, skip_serializing)]
     session_hash: Option<String>,
+    /// SHA-256 of each live dashboard session token, oldest first, so each
+    /// device keeps its own sign-in. Added on owner login (at most
+    /// MAX_SESSIONS, the oldest goes first), removed on logout, cleared on
+    /// password reset. Persisted, so sessions survive server restarts.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    sessions: Vec<String>,
     /// Account email, captured at signup. Optional — older records and
     /// admin-created accounts may not have one.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -246,7 +254,10 @@ impl Registry {
             RegistryError::Io(format!("the owner registry at {} is corrupt", self.path.display()))
         })?;
         let mut inner = self.lock();
-        for (name, record) in data {
+        for (name, mut record) in data {
+            if let Some(hash) = record.session_hash.take() {
+                record.sessions.push(hash);
+            }
             let normalized = valid_name(&name);
             if normalized.is_none() || !record.valid() {
                 return Err(RegistryError::Io(format!(
@@ -335,10 +346,7 @@ impl Registry {
         let digest = hex::encode(hash(password, &salt));
         let created_at = now();
         inner.records.insert(name.clone(), Record {
-            salt, digest, rounds: Some(ROUNDS), created_at, session_hash: None, email: email.clone(),
-            email_verified: None, verify_token_hash: None, verify_token_expire: None,
-            reset_token_hash: None, reset_token_expire: None,
-            verify_code_hash: None, verify_code_expire: None, verify_code_attempts: None,
+            salt, digest, rounds: Some(ROUNDS), created_at, email: email.clone(), ..Record::default()
         });
         self.save(&inner)?;
         Ok(Owner { name, created_at, email, email_verified: None })
@@ -380,12 +388,12 @@ impl Registry {
         let verify_token_hash = sha256_hex(&token);
         let code = generate_code();
         inner.records.insert(name.clone(), Record {
-            salt, digest, rounds: Some(ROUNDS), created_at, session_hash: None, email: Some(email.clone()),
+            salt, digest, rounds: Some(ROUNDS), created_at, email: Some(email.clone()),
             email_verified: Some(false), verify_token_hash: Some(verify_token_hash),
             verify_token_expire: Some(now() + TOKEN_TTL_SECS),
-            reset_token_hash: None, reset_token_expire: None,
             verify_code_hash: Some(sha256_hex(&code)), verify_code_expire: Some(now() + CODE_TTL_SECS),
             verify_code_attempts: Some(0),
+            ..Record::default()
         });
         self.save(&inner)?;
         Ok((Owner { name, created_at, email: Some(email), email_verified: Some(false) }, token, code))
@@ -527,7 +535,7 @@ impl Registry {
         record.rounds = Some(ROUNDS);
         record.reset_token_hash = None;
         record.reset_token_expire = None;
-        record.session_hash = None;
+        record.sessions.clear();
         let created_at = record.created_at;
         let email = record.email.clone();
         let email_verified = record.email_verified;
@@ -555,11 +563,9 @@ impl Registry {
         let created_at = inner.records[name].created_at;
         let email = inner.records[name].email.clone();
         let email_verified = inner.records[name].email_verified;
+        // A fresh record: every pending token and every session ends.
         inner.records.insert(name.to_string(), Record {
-            salt, digest, rounds: Some(ROUNDS), created_at, session_hash: None, email, email_verified,
-            verify_token_hash: None, verify_token_expire: None,
-            reset_token_hash: None, reset_token_expire: None,
-            verify_code_hash: None, verify_code_expire: None, verify_code_attempts: None,
+            salt, digest, rounds: Some(ROUNDS), created_at, email, email_verified, ..Record::default()
         });
         self.save(&inner)
     }
@@ -567,8 +573,9 @@ impl Registry {
     /// Owner dashboard login: email + password (the login identity is the
     /// email; the name is derived and stored). Unverified accounts cannot
     /// log in (Doug: verify-email flow). The token is returned once (only
-    /// its SHA-256 hash is stored); a new login replaces any previous
-    /// session for this owner. None = bad email or password.
+    /// its SHA-256 hash is stored). Each login adds a session, so signing in
+    /// on a second device leaves the first signed in. None = bad email or
+    /// password.
     pub fn login(&self, raw_email: &str, password: &str) -> Option<(Owner, String)> {
         let email = valid_email(raw_email)?;
         let mut inner = self.lock();
@@ -592,7 +599,11 @@ impl Registry {
             return None;
         }
         let token = format!("{}{}", Uuid::new_v4().simple(), Uuid::new_v4().simple());
-        record.session_hash = Some(sha256_hex(&token));
+        record.sessions.push(sha256_hex(&token));
+        if record.sessions.len() > MAX_SESSIONS {
+            let extra = record.sessions.len() - MAX_SESSIONS;
+            record.sessions.drain(..extra);
+        }
         let created_at = record.created_at;
         let email = record.email.clone();
         let email_verified = record.email_verified;
@@ -601,13 +612,18 @@ impl Registry {
         Some((Owner { name, created_at, email, email_verified }, token))
     }
 
-    /// Clear the owner's active dashboard session (logout).
-    pub fn clear_session(&self, name: &str) {
+    /// End one dashboard session (logout on one device). The owner's other
+    /// devices stay signed in. An unknown token does nothing.
+    pub fn end_session(&self, token: &str) {
+        let hash = sha256_hex(token);
         let mut inner = self.lock();
-        if let Some(record) = inner.records.get_mut(name) {
-            if record.session_hash.take().is_some() {
-                let _ = self.save(&inner);
-            }
+        let ended = inner.records.values_mut().any(|record| {
+            let before = record.sessions.len();
+            record.sessions.retain(|session| *session != hash);
+            record.sessions.len() != before
+        });
+        if ended {
+            let _ = self.save(&inner);
         }
     }
 
@@ -634,7 +650,7 @@ impl Registry {
         let hash = sha256_hex(token);
         let inner = self.lock();
         inner.records.iter()
-            .find(|(_, record)| record.session_hash.as_deref() == Some(hash.as_str()))
+            .find(|(_, record)| record.sessions.contains(&hash))
             .map(|(name, record)| Owner {
                 name: name.clone(), created_at: record.created_at, email: record.email.clone(),
                 email_verified: record.email_verified,

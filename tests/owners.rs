@@ -166,3 +166,67 @@ fn agent_code_attempt_limit() {
     assert!(registry.verify_email_code("brute@example.com", &new_code).is_ok());
     let _ = std::fs::remove_file(&path);
 }
+#[test]
+fn a_second_device_does_not_sign_out_the_first() {
+    let path = temp_path("two-devices");
+    let registry = Registry::open(&path).unwrap();
+    let (_, token, _) = registry.signup("gina@example.com", "gina-pass-1234").unwrap();
+    registry.verify_email(&token).unwrap();
+    let (_, laptop) = registry.login("gina@example.com", "gina-pass-1234").unwrap();
+    let (_, phone) = registry.login("gina@example.com", "gina-pass-1234").unwrap();
+    assert_eq!(registry.resolve_session(&laptop).map(|o| o.name).as_deref(), Some("gina"),
+        "signing in on the phone must not end the laptop's session");
+    assert_eq!(registry.resolve_session(&phone).map(|o| o.name).as_deref(), Some("gina"));
+    // Sessions survive a restart.
+    let reopened = Registry::open(&path).unwrap();
+    assert!(reopened.resolve_session(&laptop).is_some());
+    assert!(reopened.resolve_session(&phone).is_some());
+    let _ = std::fs::remove_file(&path);
+}
+
+#[test]
+fn a_session_from_an_older_hub_still_signs_in() {
+    // Older hubs stored one `session_hash` per owner. A hub upgraded in
+    // place must keep that sign-in alive, and must write the list form back.
+    let path = temp_path("legacy-session");
+    let registry = Registry::open(&path).unwrap();
+    let (_, token, _) = registry.signup("hank@example.com", "hank-pass-1234").unwrap();
+    registry.verify_email(&token).unwrap();
+    let (_, session) = registry.login("hank@example.com", "hank-pass-1234").unwrap();
+    drop(registry);
+    let mut data: serde_json::Value = serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
+    let record = data["hank"].as_object_mut().unwrap();
+    let hash = record.remove("sessions").unwrap()[0].clone();
+    record.insert("session_hash".into(), hash);
+    std::fs::write(&path, data.to_string()).unwrap();
+
+    let upgraded = Registry::open(&path).unwrap();
+    assert_eq!(upgraded.resolve_session(&session).map(|o| o.name).as_deref(), Some("hank"));
+    upgraded.login("hank@example.com", "hank-pass-1234").unwrap();
+    let written = std::fs::read_to_string(&path).unwrap();
+    assert!(!written.contains("session_hash"), "the old field is not written back");
+    assert!(upgraded.resolve_session(&session).is_some(), "the old session survives a new sign-in");
+    let _ = std::fs::remove_file(&path);
+}
+
+#[test]
+fn sessions_are_capped_and_logout_ends_only_one() {
+    let path = temp_path("session-cap");
+    let registry = Registry::open(&path).unwrap();
+    let (_, token, _) = registry.signup("iris@example.com", "iris-pass-1234").unwrap();
+    registry.verify_email(&token).unwrap();
+    let tokens: Vec<String> = (0..9)
+        .map(|_| registry.login("iris@example.com", "iris-pass-1234").unwrap().1)
+        .collect();
+    assert!(registry.resolve_session(&tokens[0]).is_none(), "the ninth sign-in ends the oldest");
+    assert!(tokens[1..].iter().all(|t| registry.resolve_session(t).is_some()));
+
+    registry.end_session(&tokens[1]);
+    assert!(registry.resolve_session(&tokens[1]).is_none());
+    assert!(registry.resolve_session(&tokens[2]).is_some(), "other devices stay signed in");
+
+    // A password reset still ends every session.
+    registry.reset_password("iris", "iris-new-pass-1").unwrap();
+    assert!(tokens[2..].iter().all(|t| registry.resolve_session(t).is_none()));
+    let _ = std::fs::remove_file(&path);
+}

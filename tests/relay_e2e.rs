@@ -1530,6 +1530,36 @@ async fn owner_cookie(port: u16, name: &str, password: &str) -> String {
         .unwrap_or("").to_string()
 }
 
+/// UI-15: each device keeps its own dashboard session. Signing in on a
+/// second device used to replace the first device's session, so the first
+/// was bounced to the landing page on its next poll. Logging out on one
+/// device must leave the other signed in.
+#[tokio::test]
+async fn owner_sessions_on_two_devices() {
+    let server = start_server("two-devices", &[("alice", "alice-password-1")]).await;
+    let client = reqwest::Client::new();
+    let base = format!("http://127.0.0.1:{}", server.port);
+    let laptop = owner_cookie(server.port, "alice", "alice-password-1").await;
+    let phone = owner_cookie(server.port, "alice", "alice-password-1").await;
+    for (device, cookie) in [("laptop", &laptop), ("phone", &phone)] {
+        let response = client.get(format!("{base}/api/status"))
+            .header("Cookie", cookie).send().await.unwrap();
+        assert_eq!(response.status(), 200, "the {device} stays signed in");
+    }
+
+    let response = client.post(format!("{base}/api/logout"))
+        .header("Cookie", &phone).send().await.unwrap();
+    assert_eq!(response.status(), 200);
+    let response = client.get(format!("{base}/api/status"))
+        .header("Cookie", &phone).send().await.unwrap();
+    assert_eq!(response.status(), 401, "the phone logged out");
+    let response = client.get(format!("{base}/api/status"))
+        .header("Cookie", &laptop).send().await.unwrap();
+    assert_eq!(response.status(), 200, "logging out the phone leaves the laptop signed in");
+
+    let _ = std::fs::remove_file(&server.path);
+}
+
 #[tokio::test]
 async fn owner_login_and_scoped_status() {
     let server = start_server("user-dash", &[
