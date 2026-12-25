@@ -65,6 +65,11 @@ type BenchmarkJob = (Arc<Lease>, mpsc::Receiver<Downstream>);
 pub const PROBE: Duration = Duration::from_secs(60);
 /// How often models with no vision answer yet are probed again.
 pub const VISION_RETRY: Duration = Duration::from_secs(60);
+/// Longest wait between retry probes of one model. Each retry of a model
+/// that still gave no answer waits twice as long as the one before
+/// (60s, 120s, 240s, ...) up to this, so a model that never fits in memory
+/// does not load and evict the serving model every minute.
+pub const VISION_RETRY_MAX_SECS: u64 = 3600;
 /// Vision probes in flight at once per worker: each is an image chat that
 /// can make the backend load another model.
 pub const VISION_PROBES_AT_ONCE: usize = 2;
@@ -75,6 +80,14 @@ pub const MAX_WORKERS: usize = 128;
 /// past this; a dropped key gets a fresh number if it comes back.
 pub const MAX_CLIENT_KEYS: usize = 4096;
 pub const CHANNEL_CAPACITY: usize = 64;
+/// How long one answer item waits for room in a client's full channel
+/// before the client counts as too slow. Main waited this long on the
+/// worker's frame loop; the wait now runs on its own task (see
+/// RelayCore::forward), so a client that pauses reading for a moment
+/// still gets its whole answer and the worker's other jobs never wait.
+pub const CLIENT_GRACE: Duration = Duration::from_secs(2);
+/// Most answer bytes held for one client while its channel is full.
+pub const CLIENT_BACKLOG_CAP: usize = 8 * 1024 * 1024;
 pub const MAX_SPEED: f64 = 100_000.0;
 /// Prefix-match records older than this score zero (bounded retention).
 pub const RECORD_TTL: f64 = 30.0 * 60.0;
@@ -410,7 +423,18 @@ struct HeldResponse {
     body: Vec<u8>,
 }
 
+/// Answer items waiting, in order, for room in a client's full channel.
+#[derive(Default)]
+struct Backlog {
+    items: std::collections::VecDeque<Downstream>,
+    bytes: usize,
+    /// A task is delivering `items`; new items queue behind them.
+    draining: bool,
+}
+
 pub struct Session {
+    /// Items that found `tx` full, waiting for room (see RelayCore::forward).
+    backlog: Mutex<Backlog>,
     pub caller: Option<String>,
     pub key_id: Option<String>,
     pub min_context: u64,
@@ -515,6 +539,7 @@ impl Session {
         let sig = comms::query_signature(cache_key.as_deref(), &model, &body);
         let request_text = comms::extract_request_text(&body, 8192);
         let session = Arc::new(Self {
+            backlog: Mutex::new(Backlog::default()),
             caller,
             key_id,
             min_context,
@@ -560,6 +585,14 @@ pub struct SelectionTiming {
 /// must still learn how its answer ended, or its stream would wait forever.
 /// The wait ends when the client reads or goes away (its receiver drops).
 fn send_last(session: &Session, item: Downstream) {
+    {
+        let mut backlog = session.backlog.lock().unwrap_or_else(|e| e.into_inner());
+        if backlog.draining {
+            // Content is still waiting for room: this goes after it.
+            backlog.items.push_back(item);
+            return;
+        }
+    }
     if let Err(mpsc::error::TrySendError::Full(item)) = session.tx.try_send(item) {
         let tx = session.tx.clone();
         tokio::spawn(async move {
@@ -805,6 +838,9 @@ pub struct WorkerState {
     /// vision-routed until a probe says otherwise). Filled by the server-side
     /// probe (see RelayCore::probe_vision), not by worker registration.
     pub vision: Mutex<HashMap<String, bool>>,
+    /// Vision retry backoff per model with no answer yet: retry probes
+    /// sent so far, and when the next one may go.
+    pub vision_retry: Mutex<HashMap<String, (u32, tokio::time::Instant)>>,
     pub connected_at: f64,
     pub last_assigned: AtomicU64,
     pub last_request: AtomicU64,
@@ -899,6 +935,7 @@ impl WorkerState {
             models,
             contexts,
             vision: Mutex::new(vision),
+            vision_retry: Mutex::new(HashMap::new()),
             connected_at: epoch(),
             last_assigned: AtomicU64::new(0),
             last_request: AtomicU64::new(0),
@@ -3484,16 +3521,120 @@ impl RelayCore {
             return;
         }
         lease.session.response_started.store(true, Ordering::Relaxed);
+        let session = &lease.session;
+        let mut backlog = session.backlog.lock().unwrap_or_else(|e| e.into_inner());
+        if backlog.draining {
+            let size = match &item { Downstream::Chunk(bytes) => bytes.len(), _ => 0 };
+            if backlog.bytes + size <= CLIENT_BACKLOG_CAP {
+                backlog.bytes += size;
+                backlog.items.push_back(item);
+                return;
+            }
+            // Too far behind: drop the waiting answer bytes, so the
+            // failure queued next reaches the client as soon as it reads.
+            backlog.items.retain(|item| !matches!(item, Downstream::Headers { .. } | Downstream::Chunk(_)));
+            backlog.bytes = 0;
+            drop(backlog);
+            self.client_too_slow(lease);
+            return;
+        }
+        match session.tx.try_send(item) {
+            Ok(()) => {}
+            // A full channel: the client is behind. Main waited up to
+            // CLIENT_GRACE for room on the worker's frame loop. The wait
+            // now runs on its own task, with later items queued behind it
+            // in order, so a short pause in reading loses nothing.
+            Err(mpsc::error::TrySendError::Full(item)) => {
+                let size = match &item { Downstream::Chunk(bytes) => bytes.len(), _ => 0 };
+                backlog.bytes += size;
+                backlog.items.push_back(item);
+                backlog.draining = true;
+                drop(backlog);
+                let core = self.clone();
+                let lease = lease.clone();
+                tokio::spawn(async move { core.drain_backlog(&lease).await });
+            }
+            Err(mpsc::error::TrySendError::Closed(_)) => {
+                drop(backlog);
+                self.client_too_slow(lease);
+            }
+        }
+    }
+
+    /// Deliver a session's backlog in order. Content waits at most
+    /// CLIENT_GRACE per item; the item that ends the answer waits as long
+    /// as the client takes (see send_last).
+    async fn drain_backlog(self: &Arc<Self>, lease: &Arc<Lease>) {
+        let session = &lease.session;
+        loop {
+            let item = {
+                let mut backlog = session.backlog.lock().unwrap_or_else(|e| e.into_inner());
+                match backlog.items.pop_front() {
+                    Some(item) => {
+                        if let Downstream::Chunk(bytes) = &item {
+                            backlog.bytes = backlog.bytes.saturating_sub(bytes.len());
+                        }
+                        item
+                    }
+                    None => {
+                        backlog.draining = false;
+                        return;
+                    }
+                }
+            };
+            let content = matches!(item, Downstream::Headers { .. } | Downstream::Chunk(_));
+            if !content {
+                let _ = session.tx.send(item).await;
+                continue;
+            }
+            match tokio::time::timeout(CLIENT_GRACE, session.tx.send(item)).await {
+                Ok(Ok(())) => {}
+                _ => {
+                    // The client is too slow (or gone). Drop the waiting
+                    // answer bytes. If the answer's ending was already
+                    // queued (a failure, say), it still goes out;
+                    // otherwise the job stops and the answer ends as
+                    // client_too_slow.
+                    let ending = {
+                        let mut backlog = session.backlog.lock().unwrap_or_else(|e| e.into_inner());
+                        let ending = backlog.items.drain(..).find(|item|
+                            !matches!(item, Downstream::Headers { .. } | Downstream::Chunk(_)));
+                        backlog.bytes = 0;
+                        backlog.draining = false;
+                        ending
+                    };
+                    match ending {
+                        Some(item) => {
+                            if !lease.abandoned.load(Ordering::Relaxed) {
+                                self.client_gone(session);
+                            }
+                            send_last(session, item);
+                        }
+                        None if lease.abandoned.load(Ordering::Relaxed) =>
+                            self.fail_session(session, RelayError::new(502, "client_too_slow",
+                                "The answer was stopped because the client fell too far behind reading it.")),
+                        None => self.client_too_slow(lease),
+                    }
+                    return;
+                }
+            }
+        }
+    }
+
+    /// The client fell too far behind (or left): stop the job and end the
+    /// answer with client_too_slow.
+    fn client_too_slow(self: &Arc<Self>, lease: &Arc<Lease>) {
         // An abandoned lease was already given up (release_held can forward
         // a second item after the first found no room): end it only once.
-        if lease.session.tx.try_send(item).is_err() && !lease.abandoned.load(Ordering::Relaxed) {
-            self.client_gone(&lease.session);
-            // The cancelled lease forwards nothing more, and the stream
-            // keeps the sender alive, so without this the client would read
-            // what is buffered and then wait forever.
-            self.fail_session(&lease.session, RelayError::new(502, "client_too_slow",
-                "The answer was stopped because the client fell too far behind reading it."));
+        if lease.abandoned.load(Ordering::Relaxed) {
+            return;
         }
+        self.client_gone(&lease.session);
+        // The cancelled lease forwards nothing more, and the stream
+        // keeps the sender alive, so without this the client would read
+        // what is buffered and then wait forever.
+        self.fail_session(&lease.session, RelayError::new(502, "client_too_slow",
+            "The answer was stopped because the client fell too far behind reading it."));
     }
 
     /// Error-hold: while this lease's response is an HTTP error, keep its
@@ -3894,7 +4035,14 @@ impl RelayCore {
                         // Never wait on the client here (this is the worker's
                         // frame loop), and ignore a send error: the client
                         // may already be gone.
-                        let _ = lease.session.tx.try_send(Downstream::Chunk(line));
+                        // Behind any answer bytes still waiting for room.
+                        let mut backlog = lease.session.backlog.lock()
+                            .unwrap_or_else(|e| e.into_inner());
+                        if backlog.draining {
+                            backlog.items.push_back(Downstream::Chunk(line));
+                        } else {
+                            let _ = lease.session.tx.try_send(Downstream::Chunk(line));
+                        }
                     }
                 }
             }
@@ -4188,7 +4336,14 @@ impl RelayCore {
     /// probed in the background; already-known ones are skipped unless `force`.
     /// Never blocks the caller — returns immediately.
     pub fn discover_vision(self: &Arc<Self>, worker: &Arc<WorkerState>, force: bool) {
-        if Self::suspended_now(worker) {
+        self.probe_models(worker, force, false);
+    }
+
+    /// discover_vision, or with `retry` the background vision retry: that
+    /// skips a worker with jobs running (a probe can make the backend load
+    /// another model) and backs off per model (see VISION_RETRY_MAX_SECS).
+    fn probe_models(self: &Arc<Self>, worker: &Arc<WorkerState>, force: bool, retry: bool) {
+        if Self::suspended_now(worker) || (retry && worker.busy() > 0) {
             return;
         }
         // Pick and mark the models under one lock, so the vision retry and
@@ -4197,11 +4352,32 @@ impl RelayCore {
             let mut core = self.lock();
             let known = worker.vision.lock().unwrap_or_else(|e| e.into_inner());
             let busy = core.probing_models.entry(worker.id.clone()).or_default();
+            let now = tokio::time::Instant::now();
+            let retrying = retry && !force;
+            let mut backoff = worker.vision_retry.lock().unwrap_or_else(|e| e.into_inner());
             let candidates: Vec<String> = worker.models.iter()
                 .filter(|model| force || !known.contains_key(model.as_str()))
                 .filter(|model| !busy.contains(model.as_str()))
+                .filter(|model| !retrying || backoff.get(model.as_str()).is_none_or(|&(_, at)| at <= now))
                 .cloned()
                 .collect();
+            for model in &candidates {
+                if force {
+                    backoff.remove(model);
+                    continue;
+                }
+                if !retrying {
+                    continue;
+                }
+                let sent = backoff.get(model).map_or(0, |&(sent, _)| sent);
+                let wait = VISION_RETRY.as_secs()
+                    .saturating_mul(1u64 << sent.min(16)).min(VISION_RETRY_MAX_SECS);
+                // A little under the full wait, so the retry tick that
+                // lands on it is not skipped by a few milliseconds.
+                let wait = Duration::from_secs(wait).saturating_sub(Duration::from_secs(1));
+                backoff.insert(model.clone(), (sent + 1, now + wait));
+            }
+            drop(backoff);
             busy.extend(candidates.iter().cloned());
             if busy.is_empty() {
                 core.probing_models.remove(&worker.id);
@@ -4253,12 +4429,16 @@ impl RelayCore {
 
     /// Run discover_vision for every connected worker.
     fn discover_all_vision(self: &Arc<Self>, force: bool) {
+        self.probe_all_models(force, false);
+    }
+
+    fn probe_all_models(self: &Arc<Self>, force: bool, retry: bool) {
         let workers: Vec<Arc<WorkerState>> = {
             let core = self.lock();
             core.workers.values().cloned().collect()
         };
         for worker in workers {
-            self.discover_vision(&worker, force);
+            self.probe_models(&worker, force, retry);
         }
     }
 
@@ -4271,7 +4451,7 @@ impl RelayCore {
         tick.tick().await; // fires at once; registration already probes
         loop {
             tick.tick().await;
-            self.discover_all_vision(false);
+            self.probe_all_models(false, true);
         }
     }
 
@@ -7469,6 +7649,8 @@ mod client_gone_tests {
         for _ in 0..CHANNEL_CAPACITY {
             stream_chunk(&core, &worker, &lease).await;
         }
+        assert!(!lease.abandoned.load(Ordering::Relaxed), "a short pause is allowed, as on main");
+        tokio::time::sleep(CLIENT_GRACE + Duration::from_secs(1)).await;
         assert!(lease.abandoned.load(Ordering::Relaxed), "the stuck client gives the lease up");
         assert_eq!(cancels(&mut cmd, &lease), 1, "the worker is told to stop");
         assert_eq!(worker.failures.load(Ordering::Relaxed), 0,
@@ -7508,11 +7690,43 @@ mod client_gone_tests {
         for _ in 0..CHANNEL_CAPACITY {
             stream_chunk(&core, &worker, &lease).await;
         }
+        tokio::time::sleep(CLIENT_GRACE + Duration::from_secs(1)).await;
         assert!(lease.abandoned.load(Ordering::Relaxed), "the stuck client gives the lease up");
         core.route(&worker.id, WorkerFrame::Cancelled { id: lease.id.clone() }).await;
         let (last, items) = drain(&mut rx).await;
         assert!(matches!(last, Downstream::Failed(_)), "the answer ends as failed");
         assert_eq!(items, CHANNEL_CAPACITY + 1, "what was buffered, then the failure");
+    }
+
+    /// A client that pauses reading for a moment still gets its whole
+    /// answer, in order. Main waited up to 2 seconds for room; the branch
+    /// once cut the answer off the moment the 64-item channel was full.
+    #[tokio::test(start_paused = true)]
+    async fn a_client_that_pauses_reading_still_gets_the_whole_answer() {
+        let core = fixture("client-pause");
+        let (worker, mut cmd) = worker_with_rx(&core, "w1");
+        let (session, mut rx) = chat_session(false);
+        let lease = lease_on(&core, &worker, session);
+        core.route(&worker.id, WorkerFrame::Headers {
+            id: lease.id.clone(), status: 200, content_type: "text/event-stream".to_string() }).await;
+        for n in 0..200 {
+            core.route(&worker.id, WorkerFrame::Chunk {
+                id: lease.id.clone(), data: STANDARD.encode(format!("data: {n}\n\n")) }).await;
+        }
+        core.route(&worker.id, WorkerFrame::End { id: lease.id.clone() }).await;
+        // The client reads nothing for a second, then catches up.
+        tokio::time::sleep(Duration::from_secs(1)).await;
+        assert!(!lease.abandoned.load(Ordering::Relaxed), "not given up");
+        assert!(matches!(rx.recv().await, Some(Downstream::Headers { status: 200, .. })));
+        for n in 0..200 {
+            match rx.recv().await {
+                Some(Downstream::Chunk(bytes)) =>
+                    assert_eq!(bytes, format!("data: {n}\n\n").into_bytes(), "in order"),
+                _ => panic!("chunk {n} missing"),
+            }
+        }
+        assert!(matches!(rx.recv().await, Some(Downstream::End)), "a clean End");
+        assert_eq!(cancels(&mut cmd, &lease), 0, "the worker was not told to stop");
     }
 
     /// A terminal item that finds the channel full waits for the client
@@ -7556,6 +7770,7 @@ mod client_gone_tests {
         stream_chunk(&core, &worker, &lease).await;
         let elapsed = started.elapsed();
         assert!(elapsed < Duration::from_millis(500), "the chunk blocked the loop for {elapsed:?}");
+        tokio::time::sleep(CLIENT_GRACE + Duration::from_millis(500)).await;
         assert!(lease.abandoned.load(Ordering::Relaxed), "the stuck client gives the lease up");
         assert_eq!(cancels(&mut cmd, &lease), 1, "the worker is told to stop");
     }
@@ -8089,6 +8304,45 @@ mod probe_tests {
         let id = retry.await.expect("the retry probes within VISION_RETRY").expect("a probe");
         answer(&core, &worker, &id, 200, r#"{"choices":[]}"#).await;
         assert_eq!(vision(&worker), Some(true), "the retried probe records vision");
+    }
+
+    /// A model that never answers its probe (it never fits in memory) is
+    /// retried less and less often: 60s, then 120s, 240s, ... Before, it
+    /// was probed every minute forever, and on a backend that loads models
+    /// on demand each probe evicted the model serving real traffic.
+    #[tokio::test(start_paused = true)]
+    async fn the_vision_retry_backs_off_for_a_model_that_never_answers() {
+        let core = fixture("probe-backoff");
+        let (worker, mut cmd) = worker_with_rx(&core);
+        tokio::spawn(core.clone().vision_task());
+        core.discover_vision(&worker, false);
+        let started = tokio::time::Instant::now();
+        let mut sent = Vec::new();
+        while started.elapsed() < Duration::from_secs(15 * 60) {
+            let left = Duration::from_secs(15 * 60).saturating_sub(started.elapsed());
+            let Ok(Some(id)) = tokio::time::timeout(left, next_probe_after(&mut cmd)).await
+                else { break };
+            sent.push(started.elapsed().as_secs());
+            answer(&core, &worker, &id, 503, "loading model").await;
+        }
+        // Registration at 0, then retries near 60, 180, 420 and 900 seconds.
+        assert!(sent.len() <= 5, "probes at {sent:?}");
+        assert!(sent.len() >= 4, "it is still retried: {sent:?}");
+        assert_eq!(vision(&worker), None);
+    }
+
+    /// The background retry leaves a worker with jobs running alone.
+    #[tokio::test(start_paused = true)]
+    async fn the_vision_retry_skips_a_busy_worker() {
+        let core = fixture("probe-busy");
+        let (worker, mut cmd) = worker_with_rx(&core);
+        worker.job_count.fetch_add(1, Ordering::Relaxed);
+        tokio::spawn(core.clone().vision_task());
+        let probe = tokio::time::timeout(VISION_RETRY * 3, next_probe_after(&mut cmd)).await;
+        assert!(probe.is_err(), "no probe while the worker is busy");
+        worker.job_count.fetch_sub(1, Ordering::Relaxed);
+        let probe = tokio::time::timeout(VISION_RETRY * 2, next_probe_after(&mut cmd)).await;
+        assert!(matches!(probe, Ok(Some(_))), "probed once it is idle");
     }
 
     /// A probe that ends with no answer (an Error frame, or its lease
