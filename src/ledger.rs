@@ -226,7 +226,8 @@ struct LedgerData {
     #[serde(default)]
     owner_days: HashMap<String, HashMap<String, OwnerDayBucket>>,
     /// Per-owner daily consumption buckets: owner -> day -> completion tokens
-    /// consumed (demand side of the dual-bound allowance).
+    /// consumed (demand side of the dual-bound allowance). Trimmed to
+    /// KEEP_DAYS calendar days by `trim_consumption`.
     #[serde(default)]
     consumption_days: HashMap<String, HashMap<String, OwnerDayBucket>>,
     /// Same as consumption_days but ONLY for requests served by the owner's
@@ -358,7 +359,8 @@ impl LedgerStore {
             baseline_model,
             inner: Mutex::new(Inner::default()),
         };
-        if let Some(data) = persist::load_json(&path, IfUnreadable::Fail)? {
+        if let Some(mut data) = persist::load_json(&path, IfUnreadable::Fail)? {
+            Self::trim_consumption(&mut data);
             *store.lock() = Inner { data, ..Inner::default() };
         }
         Ok(store)
@@ -781,12 +783,14 @@ impl LedgerStore {
             return;
         }
         let mut inner = self.lock();
-        let bucket = inner.data.consumption_days
-            .entry(entry_key_of(owner))
-            .or_default()
-            .entry(day_key(now()))
-            .or_default();
+        let today = day_key(now());
+        let days = inner.data.consumption_days.entry(entry_key_of(owner)).or_default();
+        let new_day = !days.contains_key(&today);
+        let bucket = days.entry(today).or_default();
         bucket.tokens = bucket.tokens.saturating_add(tokens);
+        if new_day {
+            Self::trim_consumption(&mut inner.data);
+        }
         self.file.mark_dirty();
     }
 
@@ -814,12 +818,14 @@ impl LedgerStore {
             return;
         }
         let mut inner = self.lock();
-        let bucket = inner.data.own_consumption_days
-            .entry(entry_key_of(owner))
-            .or_default()
-            .entry(day_key(now()))
-            .or_default();
+        let today = day_key(now());
+        let days = inner.data.own_consumption_days.entry(entry_key_of(owner)).or_default();
+        let new_day = !days.contains_key(&today);
+        let bucket = days.entry(today).or_default();
         bucket.tokens = bucket.tokens.saturating_add(tokens);
+        if new_day {
+            Self::trim_consumption(&mut inner.data);
+        }
         self.file.mark_dirty();
     }
 
@@ -982,6 +988,21 @@ impl LedgerStore {
         let fresh = self.is_fresh(owner);
         let allowance = self.surplus_allowance(owner);
         SurplusVerdict { fresh, allowance }
+    }
+
+    /// Drop consumption buckets older than KEEP_DAYS calendar days, and
+    /// owners left with none. Readers only look back WINDOW_DAYS, so this
+    /// changes no figure; it stops the file growing by a bucket per owner
+    /// per day forever. Runs on open and when a new day bucket appears.
+    fn trim_consumption(data: &mut LedgerData) {
+        let days_ago = (now() / 86400.0).floor() as i64 - (KEEP_DAYS as i64 - 1);
+        let oldest = day_key(days_ago as f64 * 86400.0);
+        for map in [&mut data.consumption_days, &mut data.own_consumption_days] {
+            for days in map.values_mut() {
+                days.retain(|day, _| day.as_str() >= oldest.as_str());
+            }
+            map.retain(|_, days| !days.is_empty());
+        }
     }
 
     /// Sum tokens over the trailing WINDOW_DAYS of a per-owner day map.
@@ -1818,6 +1839,75 @@ mod tests {
         let store2 = LedgerStore::open(&path).unwrap();
         assert_eq!(store2.baseline_model(), DEFAULT_BASELINE_MODEL);
         unsafe { std::env::remove_var("RELAY_BASELINE_MODEL") };
+        let _ = fs::remove_file(&path);
+    }
+
+    /// Fill both consumption maps for `owner` with one bucket per day for
+    /// `ages` days ago, the way months of daily use would leave them (ST-14).
+    fn seed_consumption_history(store: &LedgerStore, owner: &str, ages: std::ops::Range<u64>) {
+        let mut inner = store.lock();
+        let data = &mut inner.data;
+        for age in ages {
+            let day = day_key(now() - age as f64 * 86400.0);
+            for map in [&mut data.consumption_days, &mut data.own_consumption_days] {
+                map.entry(owner.to_string()).or_default().entry(day.clone()).or_default().tokens = 1;
+            }
+        }
+    }
+
+    fn oldest_kept_day() -> String {
+        day_key(now() - (KEEP_DAYS as f64 - 1.0) * 86400.0)
+    }
+
+    /// Consumption buckets older than KEEP_DAYS are dropped when a new day
+    /// bucket is recorded, so the ledger file does not grow forever (ST-14).
+    #[test]
+    fn consumption_history_is_trimmed_to_keep_days_on_record() {
+        let store = temp_store("consumption-trim");
+        seed_consumption_history(&store, "alice", 1..200);
+        // An owner who stopped using the relay is trimmed too.
+        seed_consumption_history(&store, "gone", 100..200);
+        store.record_consumption("alice", 5);
+        store.record_own_consumption("alice", 7);
+        let today = day_key(now());
+        let oldest = oldest_kept_day();
+        let inner = store.lock();
+        for map in [&inner.data.consumption_days, &inner.data.own_consumption_days] {
+            let days = &map["alice"];
+            assert!(days.len() <= KEEP_DAYS, "kept {} days", days.len());
+            assert!(days.keys().all(|d| d.as_str() >= oldest.as_str()));
+            assert!(days[&today].tokens >= 5, "today's bucket survives");
+            assert!(!map.contains_key("gone"), "fully expired owner removed");
+        }
+        drop(inner);
+        // Readers still see the whole 30-day window.
+        assert_eq!(store.consumption_30d("alice"), 5 + 29);
+        assert_eq!(store.own_consumption_30d("alice"), 7 + 29);
+    }
+
+    /// A ledger saved before the trim existed is cleaned up on open (ST-14).
+    #[test]
+    fn consumption_history_is_trimmed_on_open() {
+        let path = std::env::temp_dir()
+            .join(format!("ledger-test-consumption-open-{}.json", now() as u64));
+        let store = LedgerStore::open(&path).unwrap();
+        seed_consumption_history(&store, "alice", 0..200);
+        store.file.mark_dirty();
+        store.flush().unwrap();
+        drop(store);
+
+        let reopened = LedgerStore::open(&path).unwrap();
+        let oldest = oldest_kept_day();
+        {
+            let inner = reopened.lock();
+            for map in [&inner.data.consumption_days, &inner.data.own_consumption_days] {
+                let days = &map["alice"];
+                assert_eq!(days.len(), KEEP_DAYS);
+                assert!(days.keys().all(|d| d.as_str() >= oldest.as_str()));
+            }
+        }
+        assert_eq!(reopened.consumption_30d("alice"), 30);
+        drop(reopened);
         let _ = fs::remove_file(&path);
     }
 }
