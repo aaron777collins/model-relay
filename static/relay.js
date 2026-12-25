@@ -671,11 +671,17 @@ function renderKeys(keys, owners) {
 function updateModels() {
   const workers = lastStatus?.workers || [];
   const select = byId('model');
-  const previous = select.value;
   const names = [...new Set(workers.flatMap(worker => worker.models))].sort();
-  select.replaceChildren(...names.map(name => new Option(name, name)));
-  if (!names.length) select.append(new Option('No models online', ''));
-  if (names.includes(previous)) select.value = previous;
+  // This runs on every 3 s poll. Rebuilding an unchanged list would close an
+  // open dropdown, so only rebuild when the names change.
+  const fingerprint = names.join('\n');
+  if (select.dataset.models !== fingerprint) {
+    const previous = select.value;
+    select.dataset.models = fingerprint;
+    select.replaceChildren(...names.map(name => new Option(name, name)));
+    if (!names.length) select.append(new Option('No models online', ''));
+    if (names.includes(previous)) select.value = previous;
+  }
   byId('send').disabled = !names.length || Boolean(generation);
 }
 
