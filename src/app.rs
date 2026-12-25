@@ -52,6 +52,19 @@ pub struct Config {
     pub public_url: String,
 }
 
+/// Where emailed links and agent instructions point when RELAY_PUBLIC_URL is
+/// not set. A self-hosted hub must set it, or its links lead here.
+pub const DEFAULT_PUBLIC_URL: &str = "https://openmytoken.com";
+
+/// RELAY_PUBLIC_URL, looked up through `get`: trimmed, without a trailing
+/// slash, and the default when unset or blank.
+pub fn public_url_from_vars(get: impl Fn(&str) -> Option<String>) -> String {
+    get("RELAY_PUBLIC_URL")
+        .map(|url| url.trim().trim_end_matches('/').to_string())
+        .filter(|url| !url.is_empty())
+        .unwrap_or_else(|| DEFAULT_PUBLIC_URL.to_string())
+}
+
 #[derive(Clone)]
 pub struct AppState {
     pub core: Arc<RelayCore>,

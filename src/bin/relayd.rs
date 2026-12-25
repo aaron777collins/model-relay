@@ -195,8 +195,8 @@ async fn run() -> Result<()> {
         .map(|name| name.trim().to_lowercase())
         .filter(|name| !name.is_empty())
         .collect();
-    let public_url = std::env::var("RELAY_PUBLIC_URL")
-        .unwrap_or_else(|_| "https://openmytoken.com".to_string());
+    let public_url = relay::app::public_url_from_vars(|name| std::env::var(name).ok());
+    tracing::info!("public URL for emailed links and agent instructions: {public_url}");
     let mail = match relay::mail::Mailer::from_env() {
         Ok(Some(mailer)) => {
             tracing::info!("transactional mail enabled (verification + reset emails) via {}", mailer.server());

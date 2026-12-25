@@ -35,6 +35,10 @@ required and most important ones:
 | `RELAY_BIND` | Bind address (default `127.0.0.1:8395` -- keep loopback, proxy TLS) |
 | `RELAY_COOLDOWN_MINUTES` | Cache-affinity cooldown: a worker that served a request keeps its slot N minutes so follow-ups land on the warm machine (default 10; 0 disables) |
 | `RUST_LOG` | Log filter (default `info,relay=debug`) |
+| `RELAY_PUBLIC_URL` | This hub's public address, used in emailed links and in agent sign-up instructions (default `https://openmytoken.com`). **Set it on a self-hosted hub**, or its links point at the wrong server. |
+| `RELAY_SMTP_USER`, `RELAY_SMTP_PASSWORD` | SMTP login for verification and password-reset emails. Leave either blank to turn mail off; signup still works, the links just are not sent. |
+| `RELAY_SMTP_HOST`, `RELAY_SMTP_PORT` | SMTP server (default `smtp.resend.com` and `587`). Port 465 uses implicit TLS; any other port must offer STARTTLS. |
+| `RELAY_MAIL_FROM` | Sender address (default `noreply@openmytoken.com`). A bad address, host or port is logged at startup and mail stays off. |
 
 Never commit `.env` or the `data/` files -- `.gitignore` covers both.
 

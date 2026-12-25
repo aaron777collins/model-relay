@@ -18,7 +18,6 @@ pub struct Mailer {
     host: String,
     port: u16,
     transport: SmtpTransport,
-    public_url: String,
 }
 
 const DEFAULT_SMTP_HOST: &str = "smtp.resend.com";
@@ -64,18 +63,12 @@ impl Mailer {
             .tls(tls)
             .credentials(Credentials::new(user, password))
             .build();
-        let public_url = set("RELAY_PUBLIC_URL").unwrap_or_else(|| "https://openmytoken.com".to_string());
-        Ok(Some(Self { from, host, port, transport, public_url }))
+        Ok(Some(Self { from, host, port, transport }))
     }
 
     /// The SMTP server mail goes to, as host:port, for the startup log.
     pub fn server(&self) -> String {
         format!("{}:{}", self.host, self.port)
-    }
-
-    /// Base URL for email links (no trailing slash).
-    pub fn public_url(&self) -> &str {
-        self.public_url.trim_end_matches('/')
     }
 
     async fn send(&self, to: &str, subject: &str, text: &str) -> Result<(), String> {
