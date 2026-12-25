@@ -1488,7 +1488,7 @@ mod tests {
     use super::{await_registration, backend_answers, backoff_after_drop, clean_hostname,
                 delta_tokens, detect_models, error_chain, jittered, parse_decode_idle_secs,
                 proxy_job, random_roll, resolve_overrides, clamp_slots, MAX_BACKOFF, MAX_SLOTS,
-                resolve_hostname, valid_server, worker_endpoint, Advert, Detector, Rejected,
+                os_hostname, resolve_hostname, valid_server, worker_endpoint, Advert, Detector, Rejected,
                 StreamUsage, UsageTailFilter, watch_health};
     use std::time::{Duration, Instant};
     use tokio_tungstenite::tungstenite::{self, Message};
@@ -1592,6 +1592,15 @@ mod tests {
         assert_eq!(first, name_from(&[], Some("localhost"), Some("4c4c4544-0042-3510-8051-b2c04f4e3332")));
         assert_ne!(first, name_from(&[], None, Some("another-machine")));
         assert_eq!(name_from(&[], None, None), "worker");
+    }
+
+    /// ST-12: HOSTNAME is a shell variable that is not exported on Linux or
+    /// macOS, so the real lookup is what names those machines. It must find
+    /// a name on the machine running the tests, not fall through to "worker".
+    #[test]
+    fn os_hostname_finds_this_machines_name() {
+        let name = os_hostname().expect("the OS host name");
+        assert!(!name.trim().is_empty());
     }
 
     #[test]
