@@ -138,7 +138,7 @@ placement, tuned flags, benchmarking, and a pre-flight checklist.
 
 | Flag | Default | Meaning |
 |---|---|---|
-| `--server` | `wss://127.0.0.1:8395/worker` | Relay URL (`wss://` required except loopback; a root path auto-completes to `/worker`) |
+| `--server` | `ws://127.0.0.1:8395/worker` | Relay URL (`wss://` required except loopback; a root path auto-completes to `/worker`) |
 | `--owner` | -- | Your account name (must match the key's owner) |
 | `--token` | `$RELAY_OWNER_PASSWORD` | An API key (`relay-…`) — the only machine credential |
 | `--backend` | `http://127.0.0.1:11434/v1` | Your local model server's OpenAI-compatible base URL |

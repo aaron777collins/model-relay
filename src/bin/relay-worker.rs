@@ -26,7 +26,7 @@ use relay::scheduling::is_worker_fault;
 struct Cli {
     /// Relay URL: wss:// (or ws:// for a loopback address); a root path is
     /// completed to /worker automatically
-    #[arg(long, default_value = "wss://127.0.0.1:8395/worker")]
+    #[arg(long, default_value = "ws://127.0.0.1:8395/worker")]
     server: String,
     /// Owner name this worker registers under
     #[arg(long)]
@@ -2224,6 +2224,18 @@ mod tests {
         assert!(valid_server("wss://relay.example.com/worker"));
         assert!(!valid_server("ws://relay.example.com/"));
         assert!(!valid_server("http://127.0.0.1:8395/"));
+    }
+
+    #[test]
+    fn the_default_server_is_one_a_local_relay_answers() {
+        // ST-11: the default was wss://127.0.0.1:8395/worker, but relayd
+        // serves plain HTTP, so a worker started without --server could
+        // never connect to a relay on the same machine.
+        use clap::Parser;
+        let cli = super::Cli::try_parse_from(["relay-worker", "--owner", "me"]).unwrap();
+        assert!(cli.server.starts_with("ws://"), "{}", cli.server);
+        assert!(valid_server(&cli.server));
+        assert_eq!(worker_endpoint(&cli.server).unwrap(), "ws://127.0.0.1:8395/worker");
     }
 
     /// The pauses a worker takes when the relay keeps dropping sessions
