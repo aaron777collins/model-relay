@@ -2686,7 +2686,7 @@ async fn stalling_worker(url: String, bearer: String, owner: String, name: Strin
                                 return;
                             }
                         }
-                        let error = WorkerFrame::Error { id, reason: Some("stall".to_string()) };
+                        let error = WorkerFrame::Error { id, reason: Some("stall".to_string()), reply: None };
                         if ws.send(Message::text(serde_json::to_string(&error).unwrap()))
                             .await.is_err() { return; }
                     }
@@ -3768,6 +3768,99 @@ async fn lone_oom_worker_returns_its_own_error_when_failover_finds_nobody() {
     let _ = std::fs::remove_file(&server.path);
 }
 
+/// The 500 llama-server sends for a conversation its chat template
+/// refuses. The request is at fault, not the worker.
+const TEMPLATE_500: &str = r#"{"error":{"code":500,"message":"Conversation roles must alternate user/assistant/user/assistant/...","type":"server_error"}}"#;
+
+/// A plain 500 used to strike every worker it was tried on, so one client
+/// retrying a bad conversation suspended every worker for the model (and
+/// three rounds of that auto-paused them). Now a plain 500 is unsure: it
+/// is tried on another worker without a strike, and when every worker
+/// answers the same, the caller gets the backend's own 500 and nobody is
+/// struck.
+#[tokio::test]
+async fn a_plain_500_on_every_worker_reaches_the_caller_and_strikes_nobody() {
+    let server = start_server("http-fault-500-all", &[("alice", "alice-password-1")]).await;
+    server.ledger.credit_owner_for_test("alice", 100_000.0);
+    let key = owner_api_key(server.port, "alice", "alice-password-1").await;
+    let jobs = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let (a_tx, mut a_rx) = mpsc::channel::<()>(1);
+    let (b_tx, mut b_rx) = mpsc::channel::<()>(1);
+    let w1 = tokio::spawn(http_error_worker(
+        format!("ws://127.0.0.1:{}/worker", server.port), key.clone(),
+        "alice".to_string(), "w1-t500".to_string(), "t500-model".to_string(),
+        500, TEMPLATE_500.to_string(), jobs.clone(), a_tx));
+    let w2 = tokio::spawn(http_error_worker(
+        format!("ws://127.0.0.1:{}/worker", server.port), key.clone(),
+        "alice".to_string(), "w2-t500".to_string(), "t500-model".to_string(),
+        500, TEMPLATE_500.to_string(), jobs.clone(), b_tx));
+    a_rx.recv().await.unwrap();
+    b_rx.recv().await.unwrap();
+
+    for round in 0..4 {
+        wait_for_free_workers(&server, 2).await;
+        let (status, body) = chat_status_with_content(
+            server.port, &key, "t500-model", &format!("bad conversation {round}")).await;
+        assert_eq!(status, 500, "round {round}: the backend's own answer: {body}");
+        assert_eq!(body, serde_json::from_str::<Value>(TEMPLATE_500).unwrap());
+    }
+    assert_eq!(jobs.load(std::sync::atomic::Ordering::SeqCst), 8,
+        "each request is tried on both workers, then given up");
+    for name in ["w1-t500", "w2-t500"] {
+        let worker = worker_status(&server, name);
+        assert_eq!(worker["failures"].as_u64(), Some(0), "no strike: {worker}");
+        assert_eq!(worker["hang_failures"].as_u64(), Some(0), "no hang failure: {worker}");
+        assert_eq!(worker["suspended_until"].as_u64(), Some(0), "not suspended: {worker}");
+    }
+
+    // A third request still finds both workers in routing.
+    wait_for_free_workers(&server, 2).await;
+    let (status, _) = chat_status_with_content(server.port, &key, "t500-model", "again").await;
+    assert_eq!(status, 500, "not 503 workers_unhealthy");
+
+    w1.abort();
+    w2.abort();
+    let _ = std::fs::remove_file(&server.path);
+}
+
+/// The other side of an unsure 500: when another worker answers the same
+/// request, the request was fine and the first worker was at fault, so it
+/// takes its strike after all.
+#[tokio::test]
+async fn a_plain_500_answered_elsewhere_strikes_the_first_worker() {
+    let server = start_server("http-fault-500-one", &[("alice", "alice-password-1")]).await;
+    server.ledger.credit_owner_for_test("alice", 100_000.0);
+    let key = owner_api_key(server.port, "alice", "alice-password-1").await;
+    let jobs = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let (a_tx, mut a_rx) = mpsc::channel::<()>(1);
+    let (h_tx, mut h_rx) = mpsc::channel::<()>(1);
+    // "w1-broken" sorts before "w2-well": the first cold request lands on it.
+    let w1 = tokio::spawn(http_error_worker(
+        format!("ws://127.0.0.1:{}/worker", server.port), key.clone(),
+        "alice".to_string(), "w1-broken".to_string(), "m500".to_string(),
+        500, r#"{"error":{"message":"Internal Server Error"}}"#.to_string(), jobs.clone(), a_tx));
+    let w2 = tokio::spawn(fake_worker(
+        format!("ws://127.0.0.1:{}/worker", server.port), key.clone(),
+        "alice".to_string(), "w2-well".to_string(),
+        vec!["m500".to_string()], HashMap::new(),
+        "healthy reply from w2".to_string(), h_tx));
+    a_rx.recv().await.unwrap();
+    h_rx.recv().await.unwrap();
+    wait_for_free_workers(&server, 2).await;
+
+    let (status, body) = chat_status_with_content(server.port, &key, "m500", "hello").await;
+    assert_eq!(status, 200, "served by the healthy worker: {body}");
+    assert_eq!(body["choices"][0]["message"]["content"], "healthy reply from w2");
+    assert_eq!(jobs.load(std::sync::atomic::Ordering::SeqCst), 1);
+    let broken = worker_status(&server, "w1-broken");
+    assert_eq!(broken["failures"].as_u64(), Some(1), "struck once w2 answered: {broken}");
+    assert_eq!(worker_status(&server, "w2-well")["failures"].as_u64(), Some(0));
+
+    w1.abort();
+    w2.abort();
+    let _ = std::fs::remove_file(&server.path);
+}
+
 /// HF-2 helpers: the worker id the hub assigned to a worker name.
 fn worker_id(server: &Server, name: &str) -> String {
     worker_status(server, name)["id"].as_str().unwrap().to_string()
@@ -4121,7 +4214,7 @@ async fn cancel_counting_worker(url: String, bearer: String, owner: String, name
                                     match ending {
                                         Ending::End => frames.push(WorkerFrame::End { id }),
                                         Ending::Error => frames.push(WorkerFrame::Error {
-                                            id, reason: Some("stall".to_string()) }),
+                                            id, reason: Some("stall".to_string()), reply: None }),
                                         Ending::HangUp => hang_up = true,
                                     }
                                     frames

@@ -124,6 +124,17 @@ pub enum ServerFrame {
     Cancel { id: String },
 }
 
+/// A backend's HTTP error reply, carried on a worker Error frame.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ErrorReply {
+    pub status: u16,
+    #[serde(default)]
+    pub content_type: String,
+    /// The start of the body as text (the worker reads at most 8 KiB).
+    #[serde(default)]
+    pub body: String,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum WorkerFrame {
@@ -173,6 +184,14 @@ pub enum WorkerFrame {
         id: String,
         #[serde(default)]
         reason: Option<String>,
+        /// The backend's own error reply, when the job failed because the
+        /// backend answered with an HTTP error the worker judged to be its
+        /// own fault (out of GPU memory, engine not ready). The hub hands
+        /// it to the caller when no other worker can take the job, so the
+        /// caller still sees the real status and message. Additive: old
+        /// workers omit it and old hubs ignore it.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        reply: Option<ErrorReply>,
     },
     Cancelled { id: String },
 }

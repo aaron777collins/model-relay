@@ -16,7 +16,7 @@ use tokio_tungstenite::tungstenite;
 use tokio_tungstenite::{connect_async_with_config, tungstenite::Message};
 
 use relay::protocol::{
-    parse_context_size, ServerFrame, WorkerFrame, CHUNK_SIZE, MAX_CONTEXT, MAX_SLOTS,
+    parse_context_size, ErrorReply, ServerFrame, WorkerFrame, CHUNK_SIZE, MAX_CONTEXT, MAX_SLOTS,
     MAX_WS_MESSAGE,
 };
 use relay::scheduling::is_worker_fault;
@@ -748,12 +748,23 @@ const HEALTH_MISSES: u32 = 2;
 /// Checks every `every` that the backend still answers /models, and tells
 /// the connection, once, when it has missed HEALTH_MISSES checks in a row.
 /// A check waits at most PROBE_LIMIT, and never longer than `every`.
+///
+/// No check runs while a job is in flight (`busy`). A backend that serves
+/// one request at a time (single-threaded HTTP servers, some MLX and
+/// Python servers) cannot answer /models while it generates, so the check
+/// used to take the worker out of the pool and cut off the very answer it
+/// was streaming, for any job longer than about two check periods. A job
+/// has its own read timeout, and its silence check asks /models anyway.
 async fn watch_health(client: reqwest::Client, backend: String, every: Duration,
-                      down: mpsc::Sender<()>) {
+                      busy: Arc<relay::autoupdate::BusyCounter>, down: mpsc::Sender<()>) {
     let limit = every.min(PROBE_LIMIT);
     let mut misses = 0;
     loop {
         tokio::time::sleep(every).await;
+        if busy.load() > 0 {
+            misses = 0;
+            continue;
+        }
         if backend_answers(&client, &backend, limit).await {
             misses = 0;
             continue;
@@ -933,7 +944,8 @@ async fn run_connection(endpoint: &str, cli: &Cli, password: &str, name: &str, s
     let (down_tx, mut down_rx) = mpsc::channel(1);
     let check_secs = backend_check_secs();
     let health = (check_secs > 0).then(|| tokio::spawn(watch_health(
-        detector.client.clone(), cli.backend.clone(), Duration::from_secs(check_secs), down_tx)));
+        detector.client.clone(), cli.backend.clone(), Duration::from_secs(check_secs),
+        busy.clone(), down_tx)));
     let mut backend_changed = false;
     let mut backend_down = false;
     while !closed {
@@ -1225,9 +1237,18 @@ impl JobLog<'_> {
     /// frame the hub strikes this worker on.
     fn fail(&self, tx: &mpsc::UnboundedSender<WorkerFrame>, reason: &str,
             cause: impl std::fmt::Display) {
+        self.fail_with(tx, reason, cause, None);
+    }
+
+    /// Like `fail`, with the backend's own error reply on the frame, so a
+    /// hub that cannot move the job to another worker still gives the
+    /// caller the real status and message.
+    fn fail_with(&self, tx: &mpsc::UnboundedSender<WorkerFrame>, reason: &str,
+                 cause: impl std::fmt::Display, reply: Option<ErrorReply>) {
         let JobLog { id, model, url, .. } = self;
         tracing::warn!("job {id} failed ({reason}): model {model}, backend {url}: {cause}");
-        let _ = tx.send(WorkerFrame::Error { id: id.to_string(), reason: Some(reason.to_string()) });
+        let _ = tx.send(WorkerFrame::Error {
+            id: id.to_string(), reason: Some(reason.to_string()), reply });
     }
 
     /// The Error reason for a backend reply that broke off while being read.
@@ -1296,7 +1317,8 @@ async fn forward_error_reply(job: &JobLog<'_>, status: u16, content_type: String
     let text = String::from_utf8_lossy(&head);
     let preview: String = text.chars().take(300).collect();
     if let Some(reason) = backend_failure(status, &head) {
-        job.fail(tx, reason, format!("HTTP {status}: {preview}"));
+        let reply = ErrorReply { status, content_type, body: text.into_owned() };
+        job.fail_with(tx, reason, format!("HTTP {status}: {preview}"), Some(reply));
         return;
     }
     if let Some(e) = read_error {
@@ -1320,11 +1342,14 @@ async fn forward_error_reply(job: &JobLog<'_>, status: u16, content_type: String
     let _ = tx.send(WorkerFrame::End { id: id.to_string() });
 }
 
-/// The Error reason for a backend error reply that is the backend's
-/// fault, or None when the request itself was bad. The hub's own rule
-/// (is_worker_fault) decides, so both sides agree: any 5xx, 408 or 429,
-/// or a 4xx that names a resource failure. llama.cpp reports a CUDA
-/// out-of-memory as a 400 invalid_request_error, so the body matters.
+/// The Error reason for a backend error reply that is certainly the
+/// backend's fault, or None to pass the reply on as it is. The hub's own
+/// rule (is_worker_fault) decides, so both sides agree: 408, 429, 502,
+/// 503, 504, or any error that names a resource failure. llama.cpp
+/// reports a CUDA out-of-memory as a 400 invalid_request_error, so the
+/// body matters. A plain 500 may be the request's fault (llama-server
+/// sends one for a bad chat template), so it goes to the hub as it is,
+/// and a current hub judges it there.
 fn backend_failure(status: u16, body: &[u8]) -> Option<&'static str> {
     if !is_worker_fault(status, body) {
         return None;
@@ -1911,10 +1936,42 @@ mod tests {
     async fn backend_server_errors_are_job_errors() {
         let crashed = r#"{"error":"llama runner process has terminated: cudaMalloc failed"}"#;
         assert_eq!(only_error(&frames_for(500, crashed).await), Some("backend_oom"));
-        for (status, body) in [(503, r#"{"error":"loading model"}"#), (500, "{}"),
+        for (status, body) in [(503, r#"{"error":"loading model"}"#), (502, "{}"),
                                (429, "{}"), (408, "{}")] {
             let frames = frames_for(status, body).await;
             assert_eq!(only_error(&frames), Some("backend_status"), "{status}: {frames:?}");
+        }
+    }
+
+    /// The Error frame carries the backend's own reply, so a job the hub
+    /// cannot move still reaches its caller with the real status and
+    /// message instead of a generic 502.
+    #[tokio::test]
+    async fn a_job_error_carries_the_backends_reply() {
+        let oom = r#"{"error":{"type":"invalid_request_error","message":"cudaMemGetInfo: out of memory"}}"#;
+        let frames = frames_for(400, oom).await;
+        match frames.as_slice() {
+            [WorkerFrame::Error { reply: Some(reply), .. }] => {
+                assert_eq!(reply.status, 400);
+                assert_eq!(reply.body, oom);
+                assert!(reply.content_type.contains("json"), "{}", reply.content_type);
+            }
+            other => panic!("expected one Error frame with the reply: {other:?}"),
+        }
+    }
+
+    /// A plain 500 can be the request's fault (llama-server answers a bad
+    /// chat template with one), and a 501 always is. Both reach the hub as
+    /// a reply, as old workers sent them, for the hub to judge.
+    #[tokio::test]
+    async fn a_plain_500_or_501_passes_through_as_a_reply() {
+        let template = r#"{"error":{"code":500,"message":"Conversation roles must alternate user/assistant/user/assistant/...","type":"server_error"}}"#;
+        for (status, body) in [(500, template), (500, "{}"), (501, r#"{"error":"not supported"}"#)] {
+            let frames = frames_for(status, body).await;
+            assert!(only_error(&frames).is_none(), "{status}: {frames:?}");
+            assert!(matches!(frames.first(), Some(WorkerFrame::Headers { status: s, .. }) if *s == status),
+                "{status}: {frames:?}");
+            assert!(matches!(frames.last(), Some(WorkerFrame::End { .. })), "{status}: {frames:?}");
         }
     }
 
@@ -2271,7 +2328,8 @@ mod tests {
         let gone = format!("http://{}/v1", listener.local_addr().unwrap());
         drop(listener);
         let (tx, mut rx) = mpsc::channel(1);
-        tokio::spawn(watch_health(reqwest::Client::new(), gone, every, tx));
+        tokio::spawn(watch_health(reqwest::Client::new(), gone, every,
+                                  relay::autoupdate::BusyCounter::new(), tx));
         tokio::time::timeout(Duration::from_secs(2), rx.recv()).await
             .expect("a gone backend is reported").expect("one report");
 
@@ -2289,9 +2347,34 @@ mod tests {
         let flaky = format!("http://{}/v1", listener.local_addr().unwrap());
         tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
         let (tx, mut rx) = mpsc::channel(1);
-        let watch = tokio::spawn(watch_health(reqwest::Client::new(), flaky, every, tx));
+        let watch = tokio::spawn(watch_health(reqwest::Client::new(), flaky, every,
+                                              relay::autoupdate::BusyCounter::new(), tx));
         assert!(tokio::time::timeout(Duration::from_millis(800), rx.recv()).await.is_err(),
                 "single misses are not reported");
+        watch.abort();
+    }
+
+    /// A backend that serves one request at a time cannot answer /models
+    /// while it generates. The health check used to count that as a hung
+    /// backend and cut off the answer in flight (live check: the stream
+    /// broke at 25s with the check every 5s). While a job runs, the check
+    /// now waits; once the worker is idle it runs again.
+    #[tokio::test]
+    async fn watch_health_waits_while_a_job_is_in_flight() {
+        let every = Duration::from_millis(50);
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let gone = format!("http://{}/v1", listener.local_addr().unwrap());
+        drop(listener);
+        let busy = relay::autoupdate::BusyCounter::new();
+        let job = busy.enter().await;
+        let (tx, mut rx) = mpsc::channel(1);
+        let watch = tokio::spawn(watch_health(reqwest::Client::new(), gone, every,
+                                              busy.clone(), tx));
+        assert!(tokio::time::timeout(Duration::from_millis(600), rx.recv()).await.is_err(),
+                "no report while the job runs");
+        drop(job);
+        tokio::time::timeout(Duration::from_secs(2), rx.recv()).await
+            .expect("reported once the worker is idle").expect("one report");
         watch.abort();
     }
 

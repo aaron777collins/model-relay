@@ -84,22 +84,53 @@ const WORKER_FAULT_MARKERS: &[&str] = &[
     "out of memory", "cuda", "cublas", "cudnn", "failed to allocate",
     "unable to allocate", "model is loading", "loading model", "no slots",
     "ggml", "device-side assert", "kv cache",
+    // Ollama, when the llama.cpp process under it died.
+    "llama runner",
 ];
 
-/// True when an HTTP error a worker relayed from its backend is the
-/// worker's fault: any 5xx, 408 or 429, or a 4xx whose body names a
-/// resource failure (see WORKER_FAULT_MARKERS). Everything else (a plain
-/// 400 invalid request, 401, 404, 413, 422) is the caller's fault and
-/// passes through untouched.
-pub fn is_worker_fault(status: u16, body: &[u8]) -> bool {
-    match status {
-        408 | 429 | 500..=599 => true,
-        400..=499 => {
-            let text = String::from_utf8_lossy(body).to_ascii_lowercase();
-            WORKER_FAULT_MARKERS.iter().any(|marker| text.contains(marker))
-        }
-        _ => false,
+/// Who an HTTP error a worker relayed from its backend is down to.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Fault {
+    /// The worker's backend failed: strike it and fail the job over.
+    Worker,
+    /// The request was bad: pass the answer to the caller untouched.
+    Caller,
+    /// Could be either. llama-server answers a bad conversation (a Jinja
+    /// template error such as "roles must alternate") with a plain 500,
+    /// which looks the same as a backend that broke. Try another worker
+    /// without striking anyone; only when another worker then answers the
+    /// same request does the first one take its strike.
+    Unsure,
+}
+
+/// Judge an HTTP error a worker relayed from its backend.
+/// - Worker: 408, 429, 502, 503 or 504, or any 4xx or 5xx whose body
+///   names a resource failure (see WORKER_FAULT_MARKERS).
+/// - Unsure: any other 5xx except 501, such as a plain 500.
+/// - Caller: 501 (the backend does not support what was asked) and every
+///   other 4xx (a plain 400 invalid request, 401, 404, 413, 422).
+pub fn judge_error(status: u16, body: &[u8]) -> Fault {
+    if !(400..=599).contains(&status) {
+        return Fault::Caller;
     }
+    if matches!(status, 408 | 429 | 502 | 503 | 504) {
+        return Fault::Worker;
+    }
+    let text = String::from_utf8_lossy(body).to_ascii_lowercase();
+    if WORKER_FAULT_MARKERS.iter().any(|marker| text.contains(marker)) {
+        return Fault::Worker;
+    }
+    match status {
+        501 => Fault::Caller,
+        500..=599 => Fault::Unsure,
+        _ => Fault::Caller,
+    }
+}
+
+/// True when an HTTP error a worker relayed from its backend is certainly
+/// the worker's fault (see judge_error).
+pub fn is_worker_fault(status: u16, body: &[u8]) -> bool {
+    judge_error(status, body) == Fault::Worker
 }
 
 /// True for the statuses a backend uses to refuse a vision probe because
@@ -270,7 +301,10 @@ enum TerminalKind {
     /// `reason` is the worker's raw
     /// reason string (None for old workers): it feeds the comms outcome
     /// and the hang-failure tracker verbatim.
-    Error { budget: bool, reason: Option<String> },
+    /// `reply` is the backend's own HTTP error reply, when the worker sent
+    /// it (see WorkerFrame::Error): the answer of last resort for a job
+    /// that cannot fail over.
+    Error { budget: bool, reason: Option<String>, reply: Option<HeldResponse> },
     Cancelled,
 }
 
@@ -360,6 +394,7 @@ pub enum Downstream {
 /// failover finds no other worker, the caller gets this instead of a
 /// generic 502, so the backend's own message (e.g. "cudaMemGetInfo: out of
 /// memory") still reaches them.
+#[derive(Debug, Clone, PartialEq, Eq)]
 struct HeldResponse {
     status: u16,
     content_type: String,
@@ -407,6 +442,11 @@ pub struct Session {
     /// same machine twice. Filled in `lease_locked`; empty on the first
     /// `reserve`, so first routing is unaffected.
     pub tried: Mutex<HashSet<String>>,
+    /// Workers whose attempt at this session ended in an error that could
+    /// be the request's fault or theirs (Fault::Unsure, a plain 500), with
+    /// that status. No strike is given then. When a later attempt answers
+    /// the request, each of them takes its strike after all.
+    pub unsure: Mutex<Vec<(String, u16)>>,
     /// Stable signature of this query (comms::query_signature over cache
     /// key + model + body), computed once here. Identical retries and
     /// failover reissues of the same query share it, powering cross-worker
@@ -487,6 +527,7 @@ impl Session {
             preempted: AtomicBool::new(false),
             attempts: AtomicU32::new(0),
             tried: Mutex::new(HashSet::new()),
+            unsure: Mutex::new(Vec::new()),
             sig,
             request_text,
             stats_optin,
@@ -3537,6 +3578,21 @@ impl RelayCore {
         }
     }
 
+    /// Another worker answered a request that earlier workers failed with
+    /// an unsure error (a plain 500): the request was fine, so those
+    /// workers were at fault after all. Each takes the strike it was
+    /// spared.
+    fn strike_unsure(&self, session: &Arc<Session>) {
+        let blamed = std::mem::take(&mut *session.unsure.lock().unwrap_or_else(|e| e.into_inner()));
+        for (worker_id, status) in blamed {
+            let worker = self.lock().workers.get(&worker_id).cloned();
+            if let Some(worker) = worker {
+                worker.hang_failures.fetch_add(1, Ordering::Relaxed);
+                self.note_failure(&worker, &format!("http_{status}, answered by another worker"));
+            }
+        }
+    }
+
     fn route_terminal(self: &Arc<Self>, worker_id: &str, id: &str, kind: TerminalKind) {
         let (lease, has_headers, abandoned) = {
             let core = self.lock();
@@ -3568,10 +3624,16 @@ impl RelayCore {
         // and ends with End, so the hub is where this must be judged.
         let status = lease.status.load(Ordering::Relaxed);
         let http_error = kind == TerminalKind::End && has_headers && status >= 400;
-        let worker_fault = http_error && {
+        let fault = if http_error {
             let held = lease.held_error.lock().unwrap_or_else(|e| e.into_inner());
-            is_worker_fault(status, held.as_deref().unwrap_or_default())
+            judge_error(status, held.as_deref().unwrap_or_default())
+        } else {
+            Fault::Caller
         };
+        let worker_fault = http_error && fault == Fault::Worker;
+        // A plain 500 on a chat job: maybe the request, maybe the worker
+        // (see Fault::Unsure). No strike and no health credit either way.
+        let unsure = http_error && fault == Fault::Unsure && lease.session.kind == JobKind::Chat;
         // The backend answered for itself: a real response reached the
         // relay and was not the worker's fault (a genuine client error
         // counts, the backend handled it correctly). Only this clears
@@ -3582,7 +3644,7 @@ impl RelayCore {
         // request, so only a 2xx answer to it counts: a model refusing it
         // with a 4xx measured nothing.
         let healthy = !abandoned && kind == TerminalKind::End && has_headers && !worker_fault
-            && (lease.session.kind == JobKind::Chat || !http_error);
+            && !unsure && (lease.session.kind == JobKind::Chat || !http_error);
         let succeeded = healthy && !http_error;
         // Why the attempt failed on the worker's side (an Error frame or a
         // worker-fault HTTP error); None when the worker is not to blame.
@@ -3642,6 +3704,25 @@ impl RelayCore {
         if let (Some(reason), Some(worker)) = (&failure_reason, &worker) {
             self.note_hang_failure(&lease, worker, reason);
         }
+        // An unsure error (a plain 500) is tried once more elsewhere, with
+        // no strike and no hang failure: if every worker gives the same
+        // answer, the request is at fault and the caller gets the backend's
+        // own reply. If another worker answers, this one takes its strike
+        // then (see the success path below).
+        if !abandoned && unsure && self.failover_eligible(&lease) {
+            self.set_outcome(&lease, &format!("http_{status}"));
+            self.clear_record(&lease.worker);
+            lease.session.unsure.lock().unwrap_or_else(|e| e.into_inner())
+                .push((lease.worker.clone(), status));
+            let held = self.take_held_response(&lease);
+            {
+                let mut core = self.lock();
+                self.drop_lease(&lease, &mut core);
+            }
+            self.spawn_failover(lease, "backend_error",
+                "The worker could not complete the local model request.", held);
+            return;
+        }
         // Failover (Dec 22 2026): a failed attempt of ANY reason, while
         // nothing has reached the client yet (headers-hold keeps the whole
         // prefill window eligible, error-hold keeps an error body back),
@@ -3660,7 +3741,11 @@ impl RelayCore {
             self.set_outcome(&lease, failure_reason.as_deref().unwrap_or("backend_error"));
             // Failure: never trust the worker's cached conversation state.
             self.clear_record(&lease.worker);
-            let held = if worker_fault { self.take_held_response(&lease) } else { None };
+            let held = match &kind {
+                _ if worker_fault => self.take_held_response(&lease),
+                TerminalKind::Error { reply, .. } => reply.clone(),
+                _ => None,
+            };
             {
                 let mut core = self.lock();
                 self.drop_lease(&lease, &mut core);
@@ -3679,6 +3764,19 @@ impl RelayCore {
                     Downstream::Failed(self.backend_failed()),
                 TerminalKind::Error { budget: true, .. } => Downstream::Failed(RelayError::new(
                     504, "timeout", "The worker did not respond in time.")),
+                // The worker sent the backend's own error reply and nothing
+                // has reached the caller: hand it over as the answer (a job
+                // pinned to this worker, or out of failover budget), so the
+                // caller sees the real status and message.
+                TerminalKind::Error { budget: false, reply: Some(reply), .. }
+                    if !lease.session.response_started.load(Ordering::Relaxed) => {
+                    self.forward(&lease, Downstream::Headers {
+                        status: reply.status, content_type: reply.content_type.clone() });
+                    if !reply.body.is_empty() {
+                        self.forward(&lease, Downstream::Chunk(reply.body.clone()));
+                    }
+                    Downstream::End
+                }
                 TerminalKind::Error { budget: false, .. } =>
                     Downstream::Failed(self.backend_failed()),
             };
@@ -3693,6 +3791,7 @@ impl RelayCore {
         }
         if lease.session.kind == JobKind::Chat {
             if succeeded {
+                self.strike_unsure(&lease.session);
                 self.update_record(&lease);
                 // Lifecycle reconciliation (observability only): compare the
                 // full relay-side request time against the backend job time
@@ -3859,11 +3958,21 @@ impl RelayCore {
                 }
             }
             WorkerFrame::End { id } => self.route_terminal(worker_id, &id, TerminalKind::End),
-            WorkerFrame::Error { id, reason } => {
+            WorkerFrame::Error { id, reason, reply } => {
                 // Only "timeout" is a healthy-but-long-query signal; anything
                 // else (or absent — old workers) is a plain backend failure.
                 let budget = reason.as_deref() == Some("timeout");
-                self.route_terminal(worker_id, &id, TerminalKind::Error { budget, reason })
+                let reply = reply.filter(|reply| (400..=599).contains(&reply.status))
+                    .map(|reply| HeldResponse {
+                        status: reply.status,
+                        content_type: if reply.content_type.is_empty() {
+                            "application/json".to_string()
+                        } else {
+                            reply.content_type
+                        },
+                        body: reply.body.into_bytes(),
+                    });
+                self.route_terminal(worker_id, &id, TerminalKind::Error { budget, reason, reply })
             }
             WorkerFrame::Cancelled { id } =>
                 self.route_terminal(worker_id, &id, TerminalKind::Cancelled),
@@ -6742,9 +6851,28 @@ mod http_fault_tests {
 
     #[test]
     fn server_side_statuses_are_worker_faults() {
-        for status in [500, 502, 503, 504, 408, 429] {
+        for status in [502, 503, 504, 408, 429] {
             assert!(is_worker_fault(status, b""), "{status} is the worker's fault");
         }
+        let crashed = br#"{"error":{"message":"CUDA error: out of memory"}}"#;
+        assert!(is_worker_fault(500, crashed), "a 500 that names the GPU is the worker's");
+        let died = br#"{"error":"llama runner process has terminated: exit status 2"}"#;
+        assert!(is_worker_fault(500, died), "a 500 for a dead Ollama runner is the worker's");
+    }
+
+    /// A plain 500 used to strike every worker it was tried on. llama-server
+    /// sends one for a bad conversation, so one client retrying it could
+    /// suspend every worker for a model. Now it is unsure: it fails over
+    /// without a strike.
+    #[test]
+    fn a_plain_500_is_unsure_and_501_is_the_callers() {
+        let template = br#"{"error":{"code":500,"message":"Conversation roles must alternate user/assistant/user/assistant/...","type":"server_error"}}"#;
+        assert_eq!(judge_error(500, template), Fault::Unsure);
+        assert_eq!(judge_error(500, b""), Fault::Unsure);
+        assert_eq!(judge_error(505, b""), Fault::Unsure);
+        assert_eq!(judge_error(501, b"not implemented"), Fault::Caller);
+        assert!(!is_worker_fault(500, template));
+        assert!(!is_worker_fault(501, b""));
     }
 
     #[test]
@@ -6911,7 +7039,7 @@ mod strike_tests {
     }
 
     fn timeout_frame(lease: &Arc<Lease>) -> WorkerFrame {
-        WorkerFrame::Error { id: lease.id.clone(), reason: Some("timeout".to_string()) }
+        WorkerFrame::Error { id: lease.id.clone(), reason: Some("timeout".to_string()), reply: None }
     }
 
     /// A lease that cannot fail over, so a test is not held up waiting
@@ -7009,6 +7137,42 @@ mod strike_tests {
         let (session, _rx) = chat_session(false);
         let err = empty.reserve(session, false, Duration::from_millis(50), None).await.unwrap_err();
         assert_eq!(err.code, "no_worker");
+    }
+
+    /// A new worker reports a backend failure as an Error frame that carries
+    /// the backend's own reply. A job that cannot move (pinned here) used to
+    /// get a generic 502 backend_error; the caller now gets the real status
+    /// and message, and the worker still takes its strike.
+    #[tokio::test]
+    async fn a_pinned_job_gets_the_reply_from_a_worker_error_frame() {
+        let core = fixture("error-reply-pinned");
+        let worker = attach_worker(&core, "alice", "w1");
+        let (session, mut rx) = Session::with_pin(
+            Some(worker.id.clone()), Some("alice".to_string()), None, 0, "fast".to_string(),
+            None, false, "m".to_string(), serde_json::json!({}), JobKind::Chat, false);
+        let lease = {
+            let mut c = core.lock();
+            core.lease_locked(session, &worker, Allocation::None, None, &mut c, None)
+        };
+        let oom = r#"{"error":{"type":"invalid_request_error","message":"cudaMemGetInfo: out of memory"}}"#;
+        core.route(&worker.id, WorkerFrame::Error {
+            id: lease.id.clone(), reason: Some("backend_oom".to_string()),
+            reply: Some(crate::protocol::ErrorReply {
+                status: 400, content_type: "application/json".to_string(), body: oom.to_string() }),
+        }).await;
+        let mut items = Vec::new();
+        while let Ok(item) = rx.try_recv() {
+            items.push(item);
+        }
+        assert!(matches!(items.first(), Some(Downstream::Headers { status: 400, .. })),
+            "the backend's status: {:?}", items.len());
+        let body: Vec<u8> = items.iter().filter_map(|item| match item {
+            Downstream::Chunk(bytes) => Some(bytes.clone()),
+            _ => None,
+        }).flatten().collect();
+        assert_eq!(String::from_utf8(body).unwrap(), oom);
+        assert!(matches!(items.last(), Some(Downstream::End)));
+        assert_eq!(strikes(&worker), 1, "still a strike");
     }
 
     /// Control: a real response (Headers, then End) clears strikes and the
@@ -7757,7 +7921,7 @@ mod probe_tests {
         let (worker, mut cmd) = worker_with_rx(&core);
         core.discover_vision(&worker, false);
         let id = next_probe(&mut cmd).await.unwrap();
-        core.route(&worker.id, WorkerFrame::Error { id: id.clone(), reason: None }).await;
+        core.route(&worker.id, WorkerFrame::Error { id: id.clone(), reason: None, reply: None }).await;
         assert_eq!(vision(&worker), None);
 
         core.discover_vision(&worker, false);
@@ -8200,7 +8364,7 @@ mod benchmark_tests {
         core.start_benchmark(&worker).await;
         let (id, _) = next_job(&mut cmd).await.expect("benchmarked");
         core.route(&worker.id, WorkerFrame::Error {
-            id, reason: Some("backend_oom".to_string()) }).await;
+            id, reason: Some("backend_oom".to_string()), reply: None }).await;
         assert!(next_job(&mut cmd).await.is_none(), "no other model is tried");
         assert!(core.lock().jobs.is_empty(), "no benchmark lease is left behind");
     }
@@ -8266,7 +8430,7 @@ mod worker_loop_tests {
                 }
             })
         };
-        frames.send(WorkerFrame::Error { id: a.id.clone(), reason: None }).unwrap();
+        frames.send(WorkerFrame::Error { id: a.id.clone(), reason: None, reply: None }).unwrap();
         tokio::time::sleep(Duration::from_millis(50)).await;
         let started = Instant::now();
         let released = core.cancel_for_preempt(&b).await;
