@@ -1714,6 +1714,82 @@ mod tests {
         assert_eq!(detector.refresh(&current, false).await, current);
     }
 
+    /// A backend whose /v1/models answers 503 "loading" `loading` times,
+    /// then lists the models in `lists`, one list per call (the last one
+    /// repeats). Returns the backend URL.
+    async fn changing_backend(loading: usize, lists: Vec<Vec<&'static str>>) -> String {
+        use axum::{http::StatusCode, response::IntoResponse, routing::get, Json, Router};
+        use std::sync::{atomic::{AtomicUsize, Ordering}, Arc};
+        let calls = Arc::new(AtomicUsize::new(0));
+        let app = Router::new().route("/v1/models", get(move || {
+            let call = calls.fetch_add(1, Ordering::SeqCst);
+            let lists = lists.clone();
+            async move {
+                if call < loading {
+                    return (StatusCode::SERVICE_UNAVAILABLE,
+                            Json(serde_json::json!({"error": {"message": "Loading model"}})))
+                        .into_response();
+                }
+                let list = &lists[(call - loading).min(lists.len() - 1)];
+                let data: Vec<_> = list.iter().map(|id| serde_json::json!({"id": id})).collect();
+                Json(serde_json::json!({"data": data})).into_response()
+            }
+        }));
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let backend = format!("http://{}/v1", listener.local_addr().unwrap());
+        tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        backend
+    }
+
+    fn detector_for(backend: String) -> Detector {
+        Detector { client: reqwest::Client::new(), backend, models: Vec::new(),
+                   contexts: HashMap::new(), vision: HashMap::new() }
+    }
+
+    #[tokio::test]
+    async fn startup_waits_for_a_backend_that_is_still_loading() {
+        // ST-11: a worker started at login before llama-server finished
+        // loading exited with one error line. It must retry instead.
+        let backend = changing_backend(1, vec![vec!["qwen4"]]).await;
+        let models = tokio::time::timeout(Duration::from_secs(10),
+                                          detector_for(backend).wait_for_models()).await
+            .expect("detection retries until the backend is ready");
+        assert_eq!(models, ["qwen4"]);
+    }
+
+    #[tokio::test]
+    async fn startup_waits_for_a_backend_that_is_not_listening_yet() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        drop(listener);
+        let detector = detector_for(format!("http://{addr}/v1"));
+        let late = tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(300)).await;
+            use axum::{routing::get, Json, Router};
+            let app = Router::new().route("/v1/models", get(|| async {
+                Json(serde_json::json!({"data": [{"id": "qwen4"}]}))
+            }));
+            let listener = tokio::net::TcpListener::bind(addr).await.unwrap();
+            axum::serve(listener, app).await.unwrap();
+        });
+        let models = tokio::time::timeout(Duration::from_secs(10), detector.wait_for_models())
+            .await.expect("detection retries until the backend listens");
+        assert_eq!(models, ["qwen4"]);
+        late.abort();
+    }
+
+    #[tokio::test]
+    async fn a_reconnect_advertises_the_backend_models_as_they_are_now() {
+        // ST-11: models must be detected again on each reconnect, so a model
+        // swapped while the relay was away is advertised.
+        let backend = changing_backend(0, vec![vec!["old"], vec!["new", "other"]]).await;
+        let detector = detector_for(backend);
+        let first = detector.advert(detector.wait_for_models().await, &HashMap::new(), true).await;
+        assert_eq!(first.models, ["old"]);
+        let next = detector.refresh(&first, true).await;
+        assert_eq!(next.models, ["new", "other"]);
+    }
+
     /// A fake Ollama: `show` on POST /api/show, `ps` on GET /api/ps, and
     /// no llama.cpp /props. Returns the backend URL.
     async fn ollama_backend(show: serde_json::Value, ps: serde_json::Value) -> String {
