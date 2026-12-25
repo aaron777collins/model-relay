@@ -345,9 +345,7 @@ fn a_legacy_hash_signs_in_and_is_upgraded() {
     let mut data: serde_json::Value = serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
     let record = data["lee"].as_object_mut().unwrap();
     let salt = record["salt"].as_str().unwrap().to_string();
-    let mut digest = [0u8; 32];
-    pbkdf2::pbkdf2_hmac::<sha2::Sha256>(b"lee-password-1", salt.as_bytes(), 600_000, &mut digest);
-    record.insert("digest".into(), hex::encode(digest).into());
+    record.insert("digest".into(), pbkdf2_hex("lee-password-1", &salt, 600_000).into());
     record.remove("rounds");
     std::fs::write(&path, data.to_string()).unwrap();
 
@@ -355,7 +353,50 @@ fn a_legacy_hash_signs_in_and_is_upgraded() {
     assert!(registry.login("lee@example.com", "wrong-password-1").is_none());
     assert!(registry.login("lee@example.com", "lee-password-1").is_some());
     let written: serde_json::Value = serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
-    assert_eq!(written["lee"]["rounds"], 100_000, "the legacy hash is upgraded on sign-in");
-    assert!(Registry::open(&path).unwrap().login("lee@example.com", "lee-password-1").is_some());
+    assert_eq!(written["lee"]["upgraded_digest"], pbkdf2_hex("lee-password-1", &salt, 100_000),
+        "the legacy hash is upgraded on sign-in");
+    let registry = Registry::open(&path).unwrap();
+    assert!(registry.login("lee@example.com", "wrong-password-1").is_none());
+    assert!(registry.login("lee@example.com", "lee-password-1").is_some());
+    let _ = std::fs::remove_file(&path);
+}
+
+fn pbkdf2_hex(password: &str, salt: &str, rounds: u32) -> String {
+    let mut digest = [0u8; 32];
+    pbkdf2::pbkdf2_hmac::<sha2::Sha256>(password.as_bytes(), salt.as_bytes(), rounds, &mut digest);
+    hex::encode(digest)
+}
+
+#[test]
+fn an_upgraded_legacy_record_still_signs_in_after_a_rollback() {
+    // A hub built before the `rounds` field reads only `salt` and `digest`
+    // and checks them at 600k rounds. Upgrading a legacy record on sign-in
+    // must leave that pair intact, or rolling the hub back locks the
+    // account out until its password is reset.
+    let path = temp_path("legacy-rollback");
+    let registry = Registry::open(&path).unwrap();
+    registry.create_with_email("kim", "kim-password-1", Some("kim@example.com")).unwrap();
+    drop(registry);
+    let mut data: serde_json::Value = serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
+    let record = data["kim"].as_object_mut().unwrap();
+    let salt = record["salt"].as_str().unwrap().to_string();
+    let legacy = pbkdf2_hex("kim-password-1", &salt, 600_000);
+    record.insert("digest".into(), legacy.clone().into());
+    record.remove("rounds");
+    std::fs::write(&path, data.to_string()).unwrap();
+
+    assert!(Registry::open(&path).unwrap().login("kim@example.com", "kim-password-1").is_some());
+    let written: serde_json::Value = serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
+    assert_eq!(written["kim"]["salt"], salt.as_str(), "the older hub needs the same salt");
+    assert_eq!(written["kim"]["digest"], legacy.as_str(), "the older hub checks this digest at 600k rounds");
+    assert!(written["kim"].get("rounds").is_none(), "the digest is still the 600k one");
+
+    // A password reset replaces both digests: the old password stops working.
+    let registry = Registry::open(&path).unwrap();
+    registry.reset_password("kim", "kim-password-2").unwrap();
+    let written: serde_json::Value = serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
+    assert!(written["kim"].get("upgraded_digest").is_none());
+    assert!(registry.login("kim@example.com", "kim-password-1").is_none());
+    assert!(registry.login("kim@example.com", "kim-password-2").is_some());
     let _ = std::fs::remove_file(&path);
 }

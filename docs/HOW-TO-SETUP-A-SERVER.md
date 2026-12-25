@@ -70,6 +70,12 @@ from macOS fails on `openssl-sys`); swap the binary, `systemctl restart
 model-relay` -- seconds of downtime, workers reconnect automatically. Keep a
 timestamped backup of the previous binary.
 
+Rolling back past the password work-factor change (Dec 23, 600k to 100k
+PBKDF2 rounds): accounts that existed before it keep signing in on the older
+hub, because their 600k hash stays in `owners.json`. Accounts created, or
+whose password was set or reset, on the newer hub carry only a 100k hash, and
+an older hub rejects their password until it is reset there.
+
 ## 4. Create owners and keys
 
 Open the dashboard, sign in with the dashboard password, and add owners -- or

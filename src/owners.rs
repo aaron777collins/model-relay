@@ -16,8 +16,8 @@ use crate::protocol::{constant_time_eq, MAX_OWNERS, MAX_OWNER_NAME, MAX_PASSWORD
 /// per login under load; 100k keeps a real work factor (OWASP's long-time
 /// recommendation) at a sub-second login.
 const ROUNDS: u32 = 100_000;
-/// Legacy records (no `rounds` field) were hashed at this work factor and
-/// verify at it until their next successful login re-hashes them.
+/// Legacy records (no `rounds` field) were hashed at this work factor. Their
+/// first successful login adds an `upgraded_digest` at ROUNDS beside it.
 const LEGACY_ROUNDS: u32 = 600_000;
 const DIGEST_LEN: usize = 32;
 /// Dashboard sessions kept per owner (one per device). A sign-in past this
@@ -59,6 +59,13 @@ struct Record {
     /// and lazily upgraded on the next successful login.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     rounds: Option<u32>,
+    /// A legacy record's password hashed again at ROUNDS with the same salt,
+    /// added on its first successful login. `digest` keeps the 600k hash, so
+    /// a hub built before the work-factor change (it reads only `salt` and
+    /// `digest`, at 600k) still signs the account in after a rollback. A
+    /// later release can move this into `digest` and `rounds` and drop it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    upgraded_digest: Option<String>,
     created_at: f64,
     /// The single-session field older hubs wrote. Read only: load() folds
     /// it into `sessions`, and it is never written back.
@@ -107,14 +114,19 @@ struct Record {
 impl Record {
     fn valid(&self) -> bool {
         !self.salt.is_empty()
-            && self.digest.len() == DIGEST_LEN * 2
-            && self.digest.chars().all(|c| c.is_ascii_hexdigit())
+            && is_hex_digest(&self.digest)
+            && self.upgraded_digest.as_deref().is_none_or(is_hex_digest)
             && self.created_at.is_finite()
             && self.created_at > 0.0
     }
 
     fn credentials(&self) -> Credentials {
-        Credentials { salt: self.salt.clone(), digest: self.digest.clone(), rounds: self.rounds }
+        Credentials {
+            salt: self.salt.clone(),
+            digest: self.digest.clone(),
+            rounds: self.rounds,
+            upgraded_digest: self.upgraded_digest.clone(),
+        }
     }
 
     /// Copy the display fields out before the record is consumed by save().
@@ -132,6 +144,7 @@ struct Credentials {
     salt: String,
     digest: String,
     rounds: Option<u32>,
+    upgraded_digest: Option<String>,
 }
 
 impl Credentials {
@@ -140,14 +153,22 @@ impl Credentials {
     fn new(password: &str) -> Self {
         let salt = Uuid::new_v4().simple().to_string();
         let digest = hex::encode(hash(password, &salt));
-        Self { salt, digest, rounds: Some(ROUNDS) }
+        Self { salt, digest, rounds: Some(ROUNDS), upgraded_digest: None }
     }
 
     /// Slow: call it with the registry lock released.
     fn verify(&self, password: &str) -> bool {
-        let rounds = self.rounds.unwrap_or(LEGACY_ROUNDS);
-        hex::decode(&self.digest)
+        let (digest, rounds) = match &self.upgraded_digest {
+            Some(upgraded) => (upgraded, ROUNDS),
+            None => (&self.digest, self.rounds.unwrap_or(LEGACY_ROUNDS)),
+        };
+        hex::decode(digest)
             .is_ok_and(|stored| constant_time_eq(&hash_with_rounds(password, &self.salt, rounds), &stored))
+    }
+
+    /// Whether a login should add an `upgraded_digest` (see Record).
+    fn needs_upgrade(&self) -> bool {
+        self.rounds != Some(ROUNDS) && self.upgraded_digest.is_none()
     }
 }
 
@@ -190,6 +211,10 @@ fn hash_with_rounds(password: &str, salt: &str, rounds: u32) -> [u8; DIGEST_LEN]
     let mut out = [0u8; DIGEST_LEN];
     pbkdf2_hmac::<Sha256>(password.as_bytes(), salt.as_bytes(), rounds, &mut out);
     out
+}
+
+fn is_hex_digest(text: &str) -> bool {
+    text.len() == DIGEST_LEN * 2 && text.chars().all(|c| c.is_ascii_hexdigit())
 }
 
 fn sha256_hex(text: &str) -> String {
@@ -374,7 +399,7 @@ impl Registry {
     /// Self-signups count against MAX_OWNERS; founding accounts (doug,
     /// aaron) are exempt so a full registry never locks out the owners.
     fn create_internal(&self, name: String, password: &str, email: Option<String>) -> Result<Owner, RegistryError> {
-        let Credentials { salt, digest, rounds } = Credentials::new(password);
+        let Credentials { salt, digest, rounds, upgraded_digest } = Credentials::new(password);
         let mut inner = self.lock();
         if inner.records.contains_key(&name) {
             return Err(RegistryError::Conflict("that owner name is already registered".into()));
@@ -388,7 +413,7 @@ impl Registry {
         }
         let created_at = now();
         inner.records.insert(name.clone(), Record {
-            salt, digest, rounds, created_at, email: email.clone(), ..Record::default()
+            salt, digest, rounds, upgraded_digest, created_at, email: email.clone(), ..Record::default()
         });
         self.save(&inner)?;
         Ok(Owner { name, created_at, email, email_verified: None })
@@ -409,7 +434,7 @@ impl Registry {
         // Derive an owner name from the email local part; collisions get -2, -3...
         let base = email.split('@').next().unwrap_or("user");
         let mut name = valid_name(base).unwrap_or_else(|| "user".to_string());
-        let Credentials { salt, digest, rounds } = Credentials::new(password);
+        let Credentials { salt, digest, rounds, upgraded_digest } = Credentials::new(password);
         let mut inner = self.lock();
         if inner.records.values().any(|r| r.email.as_deref() == Some(email.as_str())) {
             return Err(RegistryError::Conflict("an account with that email already exists".into()));
@@ -429,7 +454,7 @@ impl Registry {
         let verify_token_hash = sha256_hex(&token);
         let code = generate_code();
         inner.records.insert(name.clone(), Record {
-            salt, digest, rounds, created_at, email: Some(email.clone()),
+            salt, digest, rounds, upgraded_digest, created_at, email: Some(email.clone()),
             email_verified: Some(false), verify_token_hash: Some(verify_token_hash),
             verify_token_expire: Some(now() + TOKEN_TTL_SECS),
             verify_code_hash: Some(sha256_hex(&code)), verify_code_expire: Some(now() + CODE_TTL_SECS),
@@ -562,7 +587,7 @@ impl Registry {
         let password = valid_password(new_password).ok_or_else(|| RegistryError::Invalid(format!(
             "passwords must be {MIN_PASSWORD}-{MAX_PASSWORD} printable ASCII characters")))?;
         let token_hash = sha256_hex(token);
-        let Credentials { salt, digest, rounds } = Credentials::new(password);
+        let Credentials { salt, digest, rounds, upgraded_digest } = Credentials::new(password);
         let mut inner = self.lock();
         let found = inner.records.iter_mut()
             .find(|(_, record)| record.reset_token_hash.as_deref() == Some(token_hash.as_str())
@@ -574,6 +599,7 @@ impl Registry {
         record.salt = salt;
         record.digest = digest;
         record.rounds = rounds;
+        record.upgraded_digest = upgraded_digest;
         record.reset_token_hash = None;
         record.reset_token_expire = None;
         record.sessions.clear();
@@ -605,7 +631,7 @@ impl Registry {
         let password = valid_password(password).ok_or_else(|| RegistryError::Invalid(format!(
             "passwords must be {MIN_PASSWORD}-{MAX_PASSWORD} printable ASCII characters")))?;
         let new_email = raw_email.map(checked_email).transpose()?;
-        let Credentials { salt, digest, rounds } = Credentials::new(password);
+        let Credentials { salt, digest, rounds, upgraded_digest } = Credentials::new(password);
         let mut inner = self.lock();
         let Some(record) = inner.records.get(name) else {
             return Err(RegistryError::Invalid("no such owner".into()));
@@ -620,7 +646,7 @@ impl Registry {
         };
         // A fresh record: every pending token and every session ends.
         inner.records.insert(name.to_string(), Record {
-            salt, digest, rounds, created_at, email, email_verified, ..Record::default()
+            salt, digest, rounds, upgraded_digest, created_at, email, email_verified, ..Record::default()
         });
         self.save(&inner)
     }
@@ -643,10 +669,10 @@ impl Registry {
         if !credentials.verify(password) {
             return None;
         }
-        // Lazy work-factor upgrade: legacy records (hashed at 600k) are
-        // re-hashed at the current ROUNDS on this successful login, so the
-        // slow verify happens at most once per account.
-        let upgrade = (credentials.rounds != Some(ROUNDS))
+        // Lazy work-factor upgrade: legacy records (hashed at 600k) get a
+        // second digest at the current ROUNDS on this successful login, so
+        // the slow verify happens at most once per account.
+        let upgrade = credentials.needs_upgrade()
             .then(|| hex::encode(hash(password, &credentials.salt)));
         let mut inner = self.lock();
         // The password was checked against `credentials`. If the record was
@@ -655,9 +681,8 @@ impl Registry {
         let record = inner.records.get_mut(&name)
             .filter(|record| record.credentials() == credentials
                 && record.email.as_deref() == Some(email.as_str()))?;
-        if let Some(digest) = upgrade {
-            record.digest = digest;
-            record.rounds = Some(ROUNDS);
+        if upgrade.is_some() {
+            record.upgraded_digest = upgrade;
         }
         // Only explicitly-unverified accounts (Some(false), i.e. created
         // through self-signup) are blocked. Legacy accounts (None) predate
