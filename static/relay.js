@@ -1322,7 +1322,7 @@ function renderWorkerTable(workers, data) {
         lastReq = time.format(worker.last_request * 1000);
       }
     }
-    const lastCell = document.createElement('td');
+    const lastCell = document.createElement('span');
     lastCell.textContent = lastReq;
     if (lastReqTitle) lastCell.title = lastReqTitle;
     // Models cell: each model gets a tri-state vision badge —
