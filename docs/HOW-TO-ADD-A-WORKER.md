@@ -103,7 +103,8 @@ chmod +x relay-worker
   `/models` (`RELAY_WORKER_BACKEND_CHECK_SECS`, 0 turns it off). If it
   misses two checks in a row, say after a GPU or driver hang, the worker
   leaves the relay so no jobs wait on it, and rejoins once the backend
-  answers again.
+  answers again. The check pauses while a job is running, because a
+  backend that serves one request at a time cannot answer it then.
 
 The worker connects outbound, auto-detects your models, and reconnects with
 exponential backoff if the network drops. Keep the terminal open for a first
