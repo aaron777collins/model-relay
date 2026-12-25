@@ -6827,6 +6827,36 @@ mod strike_tests {
         assert_eq!(strikes(&worker), 1);
     }
 
+    /// A preempted job is cancelled by the hub, not finished by the
+    /// backend. Its Cancelled ack proves nothing about the backend, even
+    /// after real Headers, so the worker keeps its strikes and its place on
+    /// the backoff ladder.
+    #[tokio::test]
+    async fn preempted_job_keeps_strikes_and_ladder() {
+        let core = fixture("strike-preempted");
+        let worker = attach_worker(&core, "alice", "w1");
+        core.note_failure(&worker, "test");
+        core.note_failure(&worker, "test");
+        worker.suspensions.store(1, Ordering::Relaxed);
+        let lease = lease_for(&core, &worker);
+        core.route(&worker.id, WorkerFrame::Headers {
+            id: lease.id.clone(), status: 200, content_type: "application/json".to_string() }).await;
+
+        let preempt = tokio::spawn({
+            let (core, lease) = (core.clone(), lease.clone());
+            async move { core.cancel_for_preempt(&lease).await }
+        });
+        while !lease.abandoned.load(Ordering::Relaxed) {
+            tokio::task::yield_now().await;
+        }
+        core.route(&worker.id, WorkerFrame::Cancelled { id: lease.id.clone() }).await;
+        assert!(preempt.await.unwrap(), "the ack releases the slot");
+
+        assert_eq!(strikes(&worker), 2, "a preempt must not clear strikes");
+        assert_eq!(worker.suspensions.load(Ordering::Relaxed), 1, "nor the backoff ladder");
+        assert_eq!(lease.outcome.lock().unwrap().as_deref(), Some("preempted"));
+    }
+
     /// A worker with strikes ranks after a clean one. Before, a failure
     /// cleared the worker's record, its dispatch time read as 0.0 and it
     /// sorted FIRST, so a worker that kept failing (the OOM worker) kept
