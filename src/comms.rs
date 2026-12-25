@@ -376,6 +376,7 @@ impl FailureTracker {
     }
 
     /// Record a failed attempt for `sig` (timestamped internally).
+    #[allow(clippy::too_many_arguments)]
     pub fn note_failure(
         &mut self,
         sig: &str,

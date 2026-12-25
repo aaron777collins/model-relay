@@ -450,6 +450,7 @@ impl Session {
     }
 
     /// Like `new`, but with an explicit worker pin (dashboard chat popup).
+    #[allow(clippy::too_many_arguments)]
     pub fn with_pin(
         pinned: Option<String>,
         caller: Option<String>,
@@ -4319,11 +4320,7 @@ impl RelayCore {
             let failures = worker.failures.load(Ordering::Relaxed);
             let last_selection = *worker.last_selection.lock().unwrap_or_else(|e| e.into_inner());
             let suspended_until = worker.suspended_until.load(Ordering::Relaxed);
-            let suspended_remaining_secs = if suspended_until > now_epoch {
-                suspended_until - now_epoch
-            } else {
-                0
-            };
+            let suspended_remaining_secs = suspended_until.saturating_sub(now_epoch);
             let cache = {
                 let stats = worker.cache_stats.lock().unwrap_or_else(|e| e.into_inner());
                 serde_json::json!({

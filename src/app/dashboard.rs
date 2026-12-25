@@ -842,16 +842,21 @@ pub async fn signup_owner(State(state): State<AppState>, Json(body): Json<Value>
     }
 }
 
+/// The value of `key` in a raw query string, wherever it sits. The verify
+/// link used to read only the first pair, so a link that a mail client
+/// rewrote to `?utm_source=x&token=...` failed as an unknown token.
+fn query_param(query: &str, key: &str) -> Option<String> {
+    query.split('&')
+        .filter_map(|pair| pair.split_once('='))
+        .find(|(k, _)| *k == key)
+        .map(|(_, v)| v.to_string())
+}
+
 /// GET /verify-email?token=*** — the link from the verification email.
 /// Marks the email verified, then redirects to the dashboard with a query
 /// param the frontend picks up to show "verified, you can log in".
 pub async fn verify_email(State(state): State<AppState>, axum::extract::RawQuery(query): axum::extract::RawQuery) -> Response {
-    let token = query.unwrap_or_default()
-        .split('&')
-        .find_map(|pair| pair.split_once('=').map(|(k, v)| (k, v)))
-        .filter(|(k, _)| *k == "token")
-        .map(|(_, v)| v.to_string())
-        .unwrap_or_default();
+    let token = query_param(query.as_deref().unwrap_or_default(), "token").unwrap_or_default();
     match state.registry.verify_email(&token) {
         Ok(owner) => {
             tracing::info!(owner = %owner.name, "email verified");
@@ -901,7 +906,7 @@ pub async fn resend_verification(State(state): State<AppState>, Json(body): Json
 pub async fn forgot_password(State(state): State<AppState>, Json(body): Json<Value>) -> Response {
     let email = body.get("email").and_then(Value::as_str).unwrap_or("");
     let neutral = Json(json!({"ok": true, "message": "If an account exists for that email, a reset link is on its way. Check your inbox."}));
-    if let Some((token, mail)) = state.registry.issue_password_reset(email).ok() {
+    if let Ok((token, mail)) = state.registry.issue_password_reset(email) {
         if let Some(mailer) = state.mail.as_ref() {
             let link = format!(
                 "{}/reset-password?token={token}",
@@ -1113,7 +1118,7 @@ pub async fn comms_log(State(state): State<AppState>, headers: HeaderMap,
     entries.sort_by(|a, b| b.ts.partial_cmp(&a.ts).unwrap_or(std::cmp::Ordering::Equal));
     entries.truncate(200);
     let entries: Vec<Value> = entries.iter()
-        .map(|entry| serde_json::to_value(entry).unwrap_or_else(|_| Value::Null))
+        .map(|entry| serde_json::to_value(entry).unwrap_or(Value::Null))
         .collect();
     (StatusCode::OK, Json(json!({
         "entries": entries,
@@ -1123,11 +1128,20 @@ pub async fn comms_log(State(state): State<AppState>, headers: HeaderMap,
 
 #[cfg(test)]
 mod tests {
-    use super::{capacity_estimate, open_capacity_estimate, owner_time_allocation};
+    use super::{capacity_estimate, open_capacity_estimate, owner_time_allocation, query_param};
+
+    #[test]
+    fn query_param_finds_the_token_after_other_pairs() {
+        assert_eq!(query_param("token=abc", "token").as_deref(), Some("abc"));
+        assert_eq!(query_param("utm_source=mail&token=abc", "token").as_deref(), Some("abc"));
+        assert_eq!(query_param("utm_source=mail", "token"), None);
+        assert_eq!(query_param("", "token"), None);
+    }
     use serde_json::{json, Value};
 
     /// Worker JSON shaped exactly like the core status payload (timing +
     /// cache blocks), for exercising the owner aggregation offline.
+    #[allow(clippy::too_many_arguments)]
     fn worker_json(name: &str, jobs: u64, prefill_secs: f64, generation_secs: f64,
                    prefill_tokens: u64, generation_tokens: u64,
                    prompt_tokens: u64, cached_tokens: u64) -> Value {

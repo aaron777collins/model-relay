@@ -167,6 +167,7 @@ pub enum WorkerFrame {
     /// - "timeout" — job ran out of time while the backend stayed responsive
     /// - "connect" — backend unreachable / request could not be sent
     /// - "stall"  — response stream broke mid-body
+    ///
     /// Old workers omit the field: absent = unknown, strikes as before.
     Error {
         id: String,
