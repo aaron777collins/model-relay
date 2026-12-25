@@ -117,7 +117,7 @@ async fn start_server_with_admins(tag: &str, owners: &[(&str, &str)],
         }
     });
     let core = RelayCore::new(usage.clone(), ledger.clone(), exchange, availability, abuse,
-                              Arc::new(relay::worker_state::WorkerStateStore::in_memory()), comms_tx, 2);
+                              comms_tx, 2);
     let state = AppState::new(
         core.clone(),
         registry,
@@ -930,7 +930,6 @@ async fn suspension_backoff_ladder_and_reset() {
         Arc::new(relay::exchange::ExchangeStore::open(temp_path("backoff-exchange")).unwrap()),
         Arc::new(relay::availability::AvailabilityStore::open(temp_path("backoff-avail")).unwrap()),
         Arc::new(relay::abuse::AbuseMonitor::open(temp_path("backoff-abuse")).unwrap()),
-        Arc::new(relay::worker_state::WorkerStateStore::in_memory()),
         mpsc::unbounded_channel().0, 2);
     let now = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH).unwrap().as_secs();
@@ -2282,7 +2281,7 @@ async fn admin_owner_sees_network_but_user_does_not() {
     let abuse = Arc::new(relay::abuse::AbuseMonitor::open(temp_path("admin-abuse")).unwrap());
     let state = AppState::new(
         RelayCore::new(usage.clone(), ledger.clone(), exchange, availability, abuse,
-                       Arc::new(relay::worker_state::WorkerStateStore::in_memory()), mpsc::unbounded_channel().0, 2),
+                       mpsc::unbounded_channel().0, 2),
         registry, keys, usage, ledger,
         Arc::new(relay::releases::ReleaseStore::open(temp_releases_dir("admin")).unwrap()),
         Arc::new(relay::comms::CommsStore::new(500, 8192, None)),
@@ -2968,7 +2967,6 @@ async fn headers_hold_stashes_headers_until_first_chunk() {
         Arc::new(relay::exchange::ExchangeStore::open(temp_path("hh-exchange")).unwrap()),
         Arc::new(relay::availability::AvailabilityStore::open(temp_path("hh-avail")).unwrap()),
         Arc::new(relay::abuse::AbuseMonitor::open(temp_path("hh-abuse")).unwrap()),
-        Arc::new(relay::worker_state::WorkerStateStore::in_memory()),
         comms_tx, 2);
     let (cmd_tx, _cmd_rx) = mpsc::unbounded_channel::<ServerFrame>();
     let worker = core.attach(WorkerState::new(
@@ -3505,14 +3503,11 @@ async fn comms_outcomes(server: &Server, expected: usize) -> Vec<(String, String
     entries.into_iter().map(|entry| (entry.worker, entry.outcome)).collect()
 }
 
-/// HF-1 and HF-6: a worker whose backend answers every job with the CUDA
-/// out-of-memory 400 must not keep the traffic. The first request fails
-/// over to the healthy worker (the caller sees a 200) and the OOM worker
-/// takes a strike. While it holds that strike it ranks after the healthy
-/// worker, so later requests go straight to the healthy one. Before HF-6 a
-/// failure cleared its record, it looked never-used and sorted first, and
-/// every request paid a failed attempt. Left as the only worker, it keeps
-/// failing and is suspended after BAD_STRIKES.
+/// HF-1: a worker whose backend answers every job with the CUDA
+/// out-of-memory 400 must not keep the traffic. Each request fails over to
+/// the healthy worker (the caller sees a 200), the OOM worker takes a strike
+/// per attempt and is suspended after BAD_STRIKES. Strikes play no part in
+/// the routing order, as on main.
 #[tokio::test]
 async fn oom_worker_fails_over_and_is_suspended() {
     let server = start_server("http-fault-oom", &[("alice", "alice-password-1")]).await;
@@ -3521,8 +3516,7 @@ async fn oom_worker_fails_over_and_is_suspended() {
     let jobs = Arc::new(std::sync::atomic::AtomicUsize::new(0));
     let (o_tx, mut o_rx) = mpsc::channel::<()>(1);
     let (h_tx, mut h_rx) = mpsc::channel::<()>(1);
-    // "w1-oom" sorts before "w2-well": the first cold request lands on the
-    // OOM worker.
+    // "w1-oom" sorts before "w2-well": cold requests land on the OOM worker.
     let w1 = tokio::spawn(http_error_worker(
         format!("ws://127.0.0.1:{}/worker", server.port), key.clone(),
         "alice".to_string(), "w1-oom".to_string(), "oom-model".to_string(),
@@ -3535,33 +3529,15 @@ async fn oom_worker_fails_over_and_is_suspended() {
     o_rx.recv().await.unwrap();
     h_rx.recv().await.unwrap();
 
-    for round in 0..8 {
+    let now = || std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH).unwrap().as_secs();
+    for round in 0..12 {
         wait_for_free_workers(&server, 2).await;
         // Distinct content per request: no prefix warmth pulls it to w2.
         let (status, body) = chat_status_with_content(
             server.port, &key, "oom-model", &format!("question {round}")).await;
         assert_eq!(status, 200, "round {round}: the caller is served elsewhere: {body}");
         assert_eq!(body["choices"][0]["message"]["content"], "healthy reply from w2");
-    }
-    assert_eq!(jobs.load(std::sync::atomic::Ordering::SeqCst), 1,
-        "after one failure the OOM worker ranks after the healthy one");
-    let oom = worker_status(&server, "w1-oom");
-    assert_eq!(oom["failures"].as_u64(), Some(1), "one strike: {oom}");
-    assert_eq!(oom["hang_failures"].as_u64(), Some(1), "the OOM attempt is a hang failure: {oom}");
-    let outcomes = comms_outcomes(&server, 1).await;
-    assert!(outcomes.iter().any(|(worker, outcome)| worker == "w1-oom" && outcome == "http_400"),
-        "the comms log names the worker and the HTTP status: {outcomes:?}");
-
-    // Alone, the OOM worker is still a last resort until BAD_STRIKES
-    // suspends it.
-    w2.abort();
-    wait_for_free_workers(&server, 1).await;
-    let now = || std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH).unwrap().as_secs();
-    for round in 0..6 {
-        let (status, body) = chat_status_with_content(
-            server.port, &key, "oom-model", &format!("alone {round}")).await;
-        assert_ne!(status, 200, "round {round}: nobody healthy is left: {body}");
         if worker_status(&server, "w1-oom")["suspended_until"].as_u64().unwrap_or(0) > now() {
             break;
         }
@@ -3571,14 +3547,20 @@ async fn oom_worker_fails_over_and_is_suspended() {
         "the OOM worker is suspended: {oom}");
     let served = jobs.load(std::sync::atomic::Ordering::SeqCst);
     assert_eq!(served, 3, "suspension took BAD_STRIKES attempts: {oom}");
+    assert_eq!(oom["hang_failures"].as_u64(), Some(served as u64),
+        "every OOM attempt is a hang failure: {oom}");
 
     // Once suspended, the OOM worker gets nothing more.
     let (status, _) = chat_status_with_content(server.port, &key, "oom-model", "after").await;
-    assert_ne!(status, 200);
+    assert_eq!(status, 200);
     assert_eq!(jobs.load(std::sync::atomic::Ordering::SeqCst), served,
         "a suspended worker receives no jobs");
+    let outcomes = comms_outcomes(&server, served).await;
+    assert!(outcomes.iter().any(|(worker, outcome)| worker == "w1-oom" && outcome == "http_400"),
+        "the comms log names the worker and the HTTP status: {outcomes:?}");
 
     w1.abort();
+    w2.abort();
     let _ = std::fs::remove_file(&server.path);
 }
 
@@ -5814,7 +5796,6 @@ fn relayd_in(dir: &std::path::Path, port: u16) -> tokio::process::Command {
         .env("RELAY_EXCHANGE_FILE", file("exchange.json"))
         .env("RELAY_AVAILABILITY_FILE", file("availability.json"))
         .env("RELAY_ABUSE_FILE", file("abuse.json"))
-        .env("RELAY_WORKER_STATE_FILE", file("worker-state.json"))
         .env("RELAY_COMMS_FILE", file("comms.json"))
         .env("RELAY_RELEASES_DIR", file("releases"))
         .env("RUST_LOG", "error")

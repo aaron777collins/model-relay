@@ -42,14 +42,9 @@ place as an overall cap."**
 - Fast-fail for dead backends stays (10 s connect timeout).
 - A healthy-but-long query may run up to the relay's existing 300 s overall
   cap instead of being killed at 60 s.
-- The worker reports **why** a job failed; a single `timeout` reason
-  (budget expiry, maybe a long query) does not count as a strike. Broken
-  backends (`connect`, `stall`) still strike exactly as before.
-- Update (Dec 24 2026): two `timeout`s in a row, with no real answer in
-  between, are how a wedged backend looks (no bytes for 300s each time).
-  The second one strikes for both, each later one strikes too, so three in
-  a row suspend the worker. Any real answer ends the run. The dashboard
-  shows the run as `timeouts` in `/api/status`.
+- The worker reports **why** a job failed; a `timeout` reason (budget expiry
+  on a healthy backend) never counts as a strike. Broken backends
+  (`connect`, `stall`) still strike exactly as before.
 
 ## What changed (file by file)
 

@@ -31,7 +31,6 @@ required and most important ones:
 | `RELAY_OWNERS_FILE` | Owner registry (default `data/owners.json`) |
 | `RELAY_KEYS_FILE` | API key registry (default `data/keys.json`) |
 | `RELAY_USAGE_FILE` | Per-key token usage stats (default `data/usage.json`) |
-| `RELAY_WORKER_STATE_FILE` | Each worker's pause, strikes and suspension, kept across reconnects and restarts (default `data/worker-state.json`) |
 | `RELAY_BIND` | Bind address (default `127.0.0.1:8395` -- keep loopback, proxy TLS) |
 | `RELAY_COOLDOWN_MINUTES` | Cache-affinity cooldown: a worker that served a request keeps its slot N minutes so follow-ups land on the warm machine (default 10; 0 disables) |
 | `RUST_LOG` | Log filter (default `info,relay=debug`) |

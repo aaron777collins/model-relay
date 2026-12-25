@@ -18,17 +18,12 @@ use crate::usage::UsageStore;
 use crate::abuse::AbuseMonitor;
 use crate::availability::AvailabilityStore;
 use crate::exchange::ExchangeStore;
-use crate::worker_state::{Retained, WorkerStateStore};
 
 pub const WAIT: Duration = Duration::from_secs(20);
 pub const REISSUE_WAIT: Duration = Duration::from_secs(8);
 pub const JOB: Duration = Duration::from_secs(600);
 /// Bad-worker detection: consecutive failures that trigger suspension.
 pub const BAD_STRIKES: u32 = 3;
-/// Worker "timeout" errors in a row that start counting as strikes. One is
-/// tolerated as a long prefill; a second in a row looks like a wedged
-/// backend, so it strikes for itself and for the first one.
-pub const TIMEOUT_STRIKES: u32 = 2;
 /// How long a bad worker is suspended (out of routing) after BAD_STRIKES
 /// consecutive failures. Decays automatically; one healthy job clears strikes.
 pub const SUSPEND_SECS: u64 = 300;
@@ -38,16 +33,6 @@ pub const SUSPEND_SECS: u64 = 300;
 pub const SUSPEND_MAX_SECS: u64 = 3600;
 /// Successive suspensions multiply by this.
 pub const SUSPEND_FACTOR: u64 = 3;
-/// How long a strike keeps a worker behind clean workers in the routing
-/// order: 7 days. Routing strikes are sticky on purpose, to keep the
-/// network healthy. Successes do not wear them off; only this long expiry,
-/// a dashboard un-pause, or a clean registration benchmark clears them.
-/// They are separate from `failures`, the run of failures in a row that
-/// drives suspension, which a real answer still resets as on main.
-pub const STRIKE_EXPIRY_SECS: u64 = 7 * 24 * 60 * 60;
-/// Most strike times a worker keeps for the routing order (the oldest is
-/// dropped past this).
-pub const RANK_STRIKES_KEPT: usize = 16;
 /// Reap leases whose worker has not reported anything for this long, so a
 /// wedged job cannot pin a worker's slot forever. Every Headers, Chunk and
 /// Stats frame restarts the clock, so a long answer that keeps streaming
@@ -317,10 +302,9 @@ enum AvailTick {
 enum TerminalKind {
     End,
     /// `budget: true` = the worker reported this failure as a time-budget
-    /// expiry (reason "timeout": no bytes from the backend for 300s). One
-    /// may be a long query (a large fresh prefill), so it does not strike;
-    /// a run of them is a wedged backend and does (see note_timeout).
-    /// `reason` is the worker's raw
+    /// expiry on an otherwise-healthy job (reason "timeout": a long query,
+    /// typically a large fresh prefill). Not a broken-backend failure, so
+    /// it must not count toward suspension. `reason` is the worker's raw
     /// reason string (None for old workers): it feeds the comms outcome
     /// and the hang-failure tracker verbatim.
     /// `reply` is the backend's own HTTP error reply, when the worker sent
@@ -874,14 +858,6 @@ pub struct WorkerState {
     /// timeouts, backend errors). Reset to zero on the first success.
     /// SUSPEND after BAD_STRIKES.
     pub failures: AtomicU32,
-    /// Epoch seconds of each recent strike, oldest first, for the routing
-    /// order (see STRIKE_EXPIRY_SECS). Not reset by a success.
-    pub strike_times: Mutex<Vec<u64>>,
-    /// Timeouts in a row (worker Error frames with reason "timeout": no
-    /// bytes from the backend for 300s). Reset to zero by a real answer.
-    /// One is tolerated as a long prefill; from TIMEOUT_STRIKES in a row on
-    /// each one is a strike, because that is how a wedged backend looks.
-    pub timeouts: AtomicU32,
     /// Epoch-seconds suspension marker. A worker is bad while this is in the
     /// future; decays to eligible once the suspension passes, then one probe
     /// request either resets the failures or re-suspends it.
@@ -948,8 +924,6 @@ impl WorkerState {
             paused: AtomicBool::new(false),
             job_count: AtomicUsize::new(0),
             failures: AtomicU32::new(0),
-            strike_times: Mutex::new(Vec::new()),
-            timeouts: AtomicU32::new(0),
             suspended_until: AtomicU64::new(0),
             suspensions: AtomicU32::new(0),
             generation: AtomicU64::new(0),
@@ -963,59 +937,8 @@ impl WorkerState {
         }
     }
 
-    /// The pause and health state kept across reconnects.
-    fn retained(&self) -> Retained {
-        Retained {
-            paused: self.paused.load(Ordering::Relaxed),
-            failures: self.failures.load(Ordering::Relaxed),
-            timeouts: self.timeouts.load(Ordering::Relaxed),
-            suspended_until: self.suspended_until.load(Ordering::Relaxed),
-            suspensions: self.suspensions.load(Ordering::Relaxed),
-            hang_failures: self.hang_failures.load(Ordering::Relaxed),
-            owner_last_used_ms: self.owner_last_used_ms.load(Ordering::Relaxed),
-            saved_at: 0,
-        }
-    }
-
-    fn restore(&self, state: &Retained) {
-        self.paused.store(state.paused, Ordering::Relaxed);
-        self.failures.store(state.failures, Ordering::Relaxed);
-        // The saved state has no strike times: count restored strikes as
-        // struck now.
-        let now = epoch() as u64;
-        for _ in 0..state.failures.min(RANK_STRIKES_KEPT as u32) {
-            self.add_rank_strike(now);
-        }
-        self.timeouts.store(state.timeouts, Ordering::Relaxed);
-        self.suspended_until.store(state.suspended_until, Ordering::Relaxed);
-        self.suspensions.store(state.suspensions, Ordering::Relaxed);
-        self.hang_failures.store(state.hang_failures, Ordering::Relaxed);
-        self.owner_last_used_ms.store(state.owner_last_used_ms, Ordering::Relaxed);
-    }
-
     fn busy(&self) -> usize {
         self.job_count.load(Ordering::Relaxed)
-    }
-
-    /// Strikes that still count for the routing order at `now` (epoch
-    /// seconds): each one younger than STRIKE_EXPIRY_SECS.
-    pub fn ranking_strikes(&self, now: u64) -> u32 {
-        let times = self.strike_times.lock().unwrap_or_else(|e| e.into_inner());
-        times.iter().filter(|&&at| now.saturating_sub(at) < STRIKE_EXPIRY_SECS).count() as u32
-    }
-
-    /// Record a strike at `now` for the routing order, dropping expired
-    /// ones and keeping at most RANK_STRIKES_KEPT.
-    pub fn add_rank_strike(&self, now: u64) {
-        let mut times = self.strike_times.lock().unwrap_or_else(|e| e.into_inner());
-        times.retain(|&at| now.saturating_sub(at) < STRIKE_EXPIRY_SECS);
-        times.push(now);
-        let excess = times.len().saturating_sub(RANK_STRIKES_KEPT);
-        times.drain(..excess);
-    }
-
-    fn clear_rank_strikes(&self) {
-        self.strike_times.lock().unwrap_or_else(|e| e.into_inner()).clear();
     }
 
     fn free(&self) -> bool {
@@ -1537,9 +1460,6 @@ pub struct RelayCore {
     /// Abuse-pattern monitoring (reciprocal traffic, disposable accounts,
     /// replays, self-service). Visibility only — not enforcement.
     pub abuse: Arc<AbuseMonitor>,
-    /// Pause, strikes and suspension per (owner, worker name), kept across
-    /// reconnects and relayd restarts (see `crate::worker_state`).
-    pub worker_state: Arc<WorkerStateStore>,
     /// Earned-credit bump cooldown per worker in milliseconds (initialised
     /// from PREEMPT_COOLDOWN_SECS). Guards §5.2 #4.
     preempt_cooldown_ms: AtomicU64,
@@ -1570,7 +1490,7 @@ impl RelayCore {
     #[allow(clippy::too_many_arguments)] // one argument per store
     pub fn new(usage: Arc<UsageStore>, ledger: Arc<LedgerStore>,
                exchange: Arc<ExchangeStore>, availability: Arc<AvailabilityStore>,
-               abuse: Arc<AbuseMonitor>, worker_state: Arc<WorkerStateStore>,
+               abuse: Arc<AbuseMonitor>,
                comms_tx: mpsc::UnboundedSender<comms::CommsEntry>,
                failover_attempts: u32) -> Arc<Self> {
         let core = Arc::new(Self {
@@ -1582,7 +1502,6 @@ impl RelayCore {
             exchange,
             availability,
             abuse,
-            worker_state,
             preempt_cooldown_ms: AtomicU64::new(preempt_cooldown_ms()),
             owner_affinity_ms: AtomicU64::new(owner_affinity_ms()),
             preempt_hold_ms: AtomicU64::new(preempt_hold_ms()),
@@ -1622,7 +1541,6 @@ impl RelayCore {
     /// zero on the first success.
     pub fn note_failure(&self, worker: &Arc<WorkerState>, reason: &str) {
         let strikes = worker.failures.fetch_add(1, Ordering::Relaxed) + 1;
-        worker.add_rank_strike(epoch() as u64);
         if strikes >= BAD_STRIKES {
             // Ladder: first suspension SUSPEND_SECS, each subsequent one
             // multiplies by SUSPEND_FACTOR up to SUSPEND_MAX_SECS. The count
@@ -1665,7 +1583,6 @@ impl RelayCore {
             let auto_pause = self.auto_pause_suspensions;
             if !still_suspended && auto_pause > 0 && rung >= auto_pause {
                 worker.paused.store(true, Ordering::Relaxed);
-                self.remember_worker(worker);
                 tracing::warn!(
                     "worker {} ({}) AUTO-PAUSED after {rung} suspension rounds without recovery; \
                      out of routing until un-paused on the dashboard",
@@ -1675,29 +1592,6 @@ impl RelayCore {
         self.changed.notify_waiters();
     }
 
-    /// A worker Error frame with reason "timeout": its backend sent nothing
-    /// for 300s. One is tolerated as a long prefill. TIMEOUT_STRIKES in a
-    /// row is a wedged backend (hung CUDA, deadlocked engine): that
-    /// timeout strikes for the whole run so far, and every later one in the
-    /// run strikes too, so BAD_STRIKES timeouts in a row suspend it.
-    fn note_timeout(&self, worker: &Arc<WorkerState>) {
-        let run = worker.timeouts.fetch_add(1, Ordering::Relaxed) + 1;
-        let strikes = match run {
-            n if n < TIMEOUT_STRIKES => 0,
-            n if n == TIMEOUT_STRIKES => TIMEOUT_STRIKES,
-            _ => 1,
-        };
-        if strikes == 0 {
-            tracing::info!(
-                worker = %worker.name,
-                "job exceeded the overall time budget (maybe a long query); not counted as a failure yet"
-            );
-        }
-        for _ in 0..strikes {
-            self.note_failure(worker, "repeated_timeout");
-        }
-    }
-
     /// Clear failure strikes AND any suspension on evidence the worker is
     /// serving again: one healthy completed job fully recovers it. Without
     /// clearing suspended_until here, a suspended worker could never earn
@@ -1705,7 +1599,6 @@ impl RelayCore {
     /// a pinned probe, and the decay timer alone would leave strikes intact
     /// for the next failure to re-suspend instantly).
     pub fn note_success(&self, worker: &Arc<WorkerState>) {
-        worker.timeouts.store(0, Ordering::Relaxed);
         let strikes = worker.failures.swap(0, Ordering::Relaxed);
         let was_suspended = worker.suspended_until.swap(0, Ordering::Relaxed) > epoch() as u64;
         let ladder = worker.suspensions.swap(0, Ordering::Relaxed);
@@ -1725,7 +1618,6 @@ impl RelayCore {
         loop {
             tick.tick().await;
             self.reap(LEASE_REAP, LEASE_MAX).await;
-            self.remember_live_workers();
         }
     }
 
@@ -1990,35 +1882,7 @@ impl RelayCore {
         })
     }
 
-    /// Save `worker`'s pause and health state under its (owner, name).
-    fn remember_worker(&self, worker: &WorkerState) {
-        self.worker_state.remember(&worker.owner, &worker.name, worker.retained(), epoch() as u64);
-    }
-
-    /// Save the state of every connected worker. Run each reap tick so a
-    /// relayd restart loses at most a few seconds of it.
-    fn remember_live_workers(&self) {
-        // While a reconnect overlaps its old socket, both are registered.
-        // The reconnect inherited the old one's generation plus one, so the
-        // highest generation is the connection whose state is current.
-        let mut newest: HashMap<(&str, &str), &Arc<WorkerState>> = HashMap::new();
-        let core = self.lock();
-        for worker in core.workers.values().filter(|w| !w.closing.load(Ordering::Relaxed)) {
-            let slot = newest.entry((&worker.owner, &worker.name)).or_insert(worker);
-            if worker.generation.load(Ordering::Relaxed) > slot.generation.load(Ordering::Relaxed) {
-                *slot = worker;
-            }
-        }
-        let live: Vec<Arc<WorkerState>> = newest.into_values().cloned().collect();
-        drop(core);
-        for worker in live {
-            self.remember_worker(&worker);
-        }
-    }
-
     pub fn attach(&self, mut worker: WorkerState) -> Result<Arc<WorkerState>, RelayError> {
-        // Read before taking the core lock: the two locks never nest.
-        let recalled = self.worker_state.recall(&worker.owner, &worker.name, epoch() as u64);
         let mut core = self.lock();
         if core.workers.len() >= MAX_WORKERS {
             return Err(RelayError::new(503, "relay_full", "The relay already has the maximum number of workers."));
@@ -2027,16 +1891,9 @@ impl RelayCore {
         // Bad workers stay bad across reconnects: if a worker with the same
         // name + owner was suspended, the replacement inherits its failures
         // and suspension so flapping reconnects cannot launder bad state.
-        // With no live twin, the state saved when it disconnected (or before
-        // relayd restarted) is used instead.
-        let mut has_twin = false;
         for existing in core.workers.values() {
             if existing.name == worker.name && existing.owner == worker.owner {
-                has_twin = true;
                 worker.failures.store(existing.failures.load(Ordering::Relaxed), Ordering::Relaxed);
-                *worker.strike_times.lock().unwrap_or_else(|e| e.into_inner()) =
-                    existing.strike_times.lock().unwrap_or_else(|e| e.into_inner()).clone();
-                worker.timeouts.store(existing.timeouts.load(Ordering::Relaxed), Ordering::Relaxed);
                 worker.suspended_until.store(existing.suspended_until.load(Ordering::Relaxed), Ordering::Relaxed);
                 worker.suspensions.store(existing.suspensions.load(Ordering::Relaxed), Ordering::Relaxed);
                 // Inherit the connection/pause/last-request identity too:
@@ -2064,20 +1921,6 @@ impl RelayCore {
                 // caused this reconnect. Make it prove it is alive now
                 // rather than at the next ping stall.
                 existing.liveness_check.notify_one();
-            }
-        }
-        if let (false, Some(state)) = (has_twin, recalled) {
-            worker.restore(&state);
-            // Only a worker that comes back paused, struck or suspended is
-            // worth a warning; a clean saved state is routine.
-            if state.paused || state.failures > 0 || state.suspended_until > epoch() as u64 {
-                tracing::warn!(
-                    "worker {} (owner {}) reconnected with its saved state: paused={}, {} failure strikes, \
-                     suspended until {}", worker.name, worker.owner, state.paused, state.failures,
-                    state.suspended_until);
-            } else {
-                tracing::info!("worker {} (owner {}) reconnected with a clean saved state",
-                               worker.name, worker.owner);
             }
         }
         let worker = Arc::new(worker);
@@ -2282,25 +2125,16 @@ impl RelayCore {
     /// spawns their failovers).
     fn close_worker_sync(&self, worker: &Arc<WorkerState>) -> Vec<Arc<Lease>> {
         worker.closing.store(true, Ordering::Relaxed);
-        let (doomed, has_twin): (Vec<Arc<Lease>>, bool) = {
+        let doomed: Vec<Arc<Lease>> = {
             let mut core = self.lock();
             core.workers.remove(&worker.id);
-            let has_twin = core.workers.values()
-                .any(|w| w.owner == worker.owner && w.name == worker.name);
             core.probing_models.remove(&worker.id);
             core.probing.retain(|_, (wid, _)| wid != &worker.id);
-            let doomed = core.jobs.values()
+            core.jobs.values()
                 .filter(|lease| lease.worker == worker.id)
                 .cloned()
-                .collect();
-            (doomed, has_twin)
+                .collect()
         };
-        // A live twin (the reconnect that replaced this socket) already
-        // carries the state and may have changed it since; only the last
-        // connection of a machine saves it.
-        if !has_twin {
-            self.remember_worker(worker);
-        }
         let mut reissue: Vec<Arc<Lease>> = Vec::new();
         for lease in doomed {
             let already_failing_over = lease.failovering.load(Ordering::Relaxed);
@@ -2550,7 +2384,9 @@ impl RelayCore {
     /// reading): cancel whichever of its leases is still live, so the worker
     /// stops generating for nobody and frees its slot. Scanning the jobs
     /// table instead of holding one lease means a failover replacement is
-    /// cancelled too. A client leaving is not the worker's fault: no strike.
+    /// cancelled too. As on main (where the request guard called abandon),
+    /// a worker that had not produced a response yet takes a strike; its
+    /// Cancelled ack then counts as a healthy response and clears it.
     pub fn client_gone(self: &Arc<Self>, session: &Arc<Session>) {
         let live: Vec<Arc<Lease>> = {
             let core = self.lock();
@@ -2560,7 +2396,7 @@ impl RelayCore {
                 .collect()
         };
         for lease in live {
-            self.cancel_job(&lease, false);
+            self.cancel_job(&lease, true);
         }
     }
 
@@ -2662,9 +2498,8 @@ impl RelayCore {
                         && !tried.contains(&w.id))
                     .collect();
                 // Bad workers are out of circulation while suspended. Once
-                // the suspension decays they stay eligible, but rank last
-                // while they hold strikes, and the next failure re-suspends
-                // instantly (failures>0).
+                // the suspension decays they stay eligible, but the next
+                // failure re-suspends instantly (failures>0).
                 let eligible: Vec<Arc<WorkerState>> = matching.iter()
                     .filter(|w| {
                         let until = w.suspended_until.load(Ordering::Relaxed);
@@ -2765,10 +2600,7 @@ impl RelayCore {
                 // Prefix-match routing: score each eligible worker by the
                 // longest conversation prefix its last successful request
                 // shares with this one (from index zero, scope-checked).
-                // Workers with fewer strikes come first, so one that just
-                // failed (its record is cleared, so it would otherwise look
-                // never-used) is a last resort, not the next pick. Then the
-                // highest score wins; ties (including all-zero) break by
+                // Highest score wins; ties (including all-zero) break by
                 // least recently dispatched, never-used workers first.
                 // Owner-first still applies as the primary partition.
                 let incoming: Option<&Vec<serde_json::Value>> =
@@ -2776,7 +2608,7 @@ impl RelayCore {
                 // Each worker's rank key is computed once: the prefix match
                 // walks the whole stored conversation and runs under the
                 // core lock, so the comparator must not redo it.
-                let rank_key = |w: &WorkerState| -> (u32, std::cmp::Reverse<usize>, f64) {
+                let rank_key = |w: &WorkerState| -> (std::cmp::Reverse<usize>, f64) {
                     let record = w.record.lock().unwrap_or_else(|e| e.into_inner());
                     let record = record.as_ref();
                     let dispatched = record.map(|r| r.dispatched).unwrap_or(0.0);
@@ -2786,13 +2618,13 @@ impl RelayCore {
                     } else {
                         0
                     };
-                    (w.ranking_strikes(epoch() as u64), std::cmp::Reverse(score), dispatched)
+                    (std::cmp::Reverse(score), dispatched)
                 };
                 let ranked = |workers: Vec<Arc<WorkerState>>| -> Vec<Arc<WorkerState>> {
                     let mut keyed: Vec<_> = workers.into_iter().map(|w| (rank_key(&w), w)).collect();
                     keyed.sort_by(|(ka, a), (kb, b)| {
-                        ka.0.cmp(&kb.0).then(ka.1.cmp(&kb.1))
-                            .then(ka.2.total_cmp(&kb.2)).then_with(|| a.name.cmp(&b.name))
+                        ka.0.cmp(&kb.0).then(ka.1.total_cmp(&kb.1))
+                            .then_with(|| a.name.cmp(&b.name))
                     });
                     keyed.into_iter().map(|(_, w)| w).collect()
                 };
@@ -3817,18 +3649,8 @@ impl RelayCore {
             Fault::Caller
         };
         let worker_fault = http_error && fault == Fault::Worker;
-        // The backend answered for itself: a real response reached the
-        // relay and was not the worker's fault (a genuine client error
-        // counts, the backend handled it correctly). Only this clears
-        // strikes. A Cancelled frame is just the worker acknowledging the
-        // relay's own Cancel (sent after abandon() or the reaper already
-        // struck it), and an End with no Headers carried no response, so
-        // neither is evidence of health. A benchmark is the hub's own
-        // request, so only a 2xx answer to it counts: a model refusing it
-        // with a 4xx measured nothing.
-        let healthy = !abandoned && kind == TerminalKind::End && has_headers && !worker_fault
-            && (lease.session.kind == JobKind::Chat || !http_error);
-        let succeeded = healthy && !http_error;
+        // A real answer that reached the caller (not an error status).
+        let succeeded = !abandoned && kind == TerminalKind::End && has_headers && !http_error;
         // Why the attempt failed on the worker's side (an Error frame or a
         // worker-fault HTTP error); None when the worker is not to blame.
         // Feeds the hang tracker and the comms outcome verbatim.
@@ -3843,31 +3665,31 @@ impl RelayCore {
         // protocol level; the worker process is responsive. An explicit
         // worker Error frame (backend failed / stream broke) or a
         // worker-fault HTTP error is a backend failure: count a strike
-        // toward suspension. A healthy response (see `healthy` above)
-        // clears the strike counter; anything else leaves it alone.
-        // EXCEPTION: a "timeout" reason means the backend sent nothing for
-        // 300s. Once that is a long prefill, not a broken machine, so the
-        // first one is free; a run of them is a wedged backend and strikes
-        // (see note_timeout).
+        // toward suspension. Any other End or Cancelled clears the strike
+        // counter, as on main (including a genuine client error, which the
+        // backend handled correctly). EXCEPTION: a "timeout" reason means
+        // the job simply exceeded the overall 300s budget while the backend
+        // stayed healthy (large fresh prefill — a long query, not a broken
+        // machine): no strike. Callers are already protected by the
+        // per-request budget.
         let worker: Option<Arc<WorkerState>> = {
             let core = self.lock();
             let worker = core.workers.get(worker_id).cloned();
             drop(core);
             if let Some(worker) = &worker {
                 match &kind {
-                    TerminalKind::Error { budget: true, .. } => self.note_timeout(worker),
+                    TerminalKind::Error { budget: true, .. } => {
+                        tracing::info!(
+                            worker = %worker.name,
+                            "job exceeded the overall time budget on a healthy backend (long query); not counted as a failure"
+                        );
+                    }
                     TerminalKind::Error { budget: false, .. } =>
                         self.note_failure(worker, "worker_error"),
                     TerminalKind::End if worker_fault =>
                         self.note_failure(worker, failure_reason.as_deref().unwrap_or("http_error")),
-                    TerminalKind::End if healthy => {
+                    TerminalKind::End | TerminalKind::Cancelled => {
                         self.note_success(worker);
-                        // A clean registration benchmark clears routing
-                        // strikes, as it cleared every strike on main. A
-                        // chat success does not (see STRIKE_EXPIRY_SECS).
-                        if succeeded && lease.session.kind == JobKind::Benchmark {
-                            worker.clear_rank_strikes();
-                        }
                         // Owner-affinity window (Feature 1): a healthy
                         // completion by the machine owner refreshes the
                         // window to completion time — long jobs anchor the
@@ -3879,9 +3701,6 @@ impl RelayCore {
                                 (epoch() * 1000.0) as u64, Ordering::Relaxed);
                         }
                     }
-                    // A Cancelled ack, an End without Headers, or an End
-                    // on an abandoned lease: no evidence either way.
-                    TerminalKind::End | TerminalKind::Cancelled => {}
                 }
             }
             worker
@@ -4563,8 +4382,6 @@ impl RelayCore {
             // clear its strikes, suspension, and the backoff ladder so it
             // starts from a clean 300s base, exactly like a fresh recovery.
             worker.failures.store(0, Ordering::Relaxed);
-            worker.clear_rank_strikes();
-            worker.timeouts.store(0, Ordering::Relaxed);
             worker.suspended_until.store(0, Ordering::Relaxed);
             worker.suspensions.store(0, Ordering::Relaxed);
             worker.generation.fetch_add(1, Ordering::Relaxed);
@@ -4572,9 +4389,7 @@ impl RelayCore {
                 "worker {} ({}) un-paused by the dashboard: strikes, suspension, and \
                  backoff ladder reset", worker.name, worker.id);
         }
-        let worker = worker.clone();
         drop(core);
-        self.remember_worker(&worker);
         self.changed.notify_waiters();
         Some(new_state)
     }
@@ -4710,8 +4525,6 @@ impl RelayCore {
                 "cooldown_remaining_secs": worker.cooldown_remaining(cooldown_minutes),
                 "last_client": worker.last_client.load(Ordering::Relaxed),
                 "failures": failures,
-                // Timeouts in a row (see WorkerState::timeouts).
-                "timeouts": worker.timeouts.load(Ordering::Relaxed),
                 // Cumulative lifetime hang failures (never reset by success,
                 // unlike the consecutive strikes above). Visible to all
                 // roles: your machine's reliability history.
@@ -5001,14 +4814,10 @@ mod test_core {
 
     impl TestCore {
         pub(crate) fn new(tag: &str) -> Self {
-            Self::with(tag, Arc::new(WorkerStateStore::in_memory()), 0)
+            Self::with(tag, 0)
         }
 
-        pub(crate) fn with(
-            tag: &str,
-            worker_state: Arc<WorkerStateStore>,
-            auto_pause_suspensions: u32,
-        ) -> Self {
+        pub(crate) fn with(tag: &str, auto_pause_suspensions: u32) -> Self {
             let dir = TempDir::new(&format!("sched-{tag}"));
             let core = Arc::new(RelayCore {
                 inner: Mutex::new(Core::default()),
@@ -5019,7 +4828,6 @@ mod test_core {
                 exchange: Arc::new(ExchangeStore::open(dir.file("exchange")).unwrap()),
                 availability: Arc::new(AvailabilityStore::open(dir.file("avail")).unwrap()),
                 abuse: Arc::new(AbuseMonitor::open(dir.file("abuse")).unwrap()),
-                worker_state,
                 preempt_cooldown_ms: AtomicU64::new(30_000),
                 owner_affinity_ms: AtomicU64::new((OWNER_AFFINITY_SECS * 1000.0) as u64),
                 preempt_hold_ms: AtomicU64::new((PREEMPT_HOLD_SECS * 1000.0) as u64),
@@ -5119,7 +4927,7 @@ mod timing_tests {
         // success must eventually be quarantined (paused, like a manual
         // dashboard pause) instead of being re-admitted forever at the
         // backoff ladder's 1h cap. Field case: aaron-pc burned jobs all day.
-        let core = TestCore::with("auto-pause", Arc::new(WorkerStateStore::in_memory()), 3);
+        let core = TestCore::with("auto-pause", 3);
         let (tx, _rx) = mpsc::unbounded_channel();
         let worker = Arc::new(WorkerState::new(
             "w-auto-pause".to_string(), "owner".to_string(), 1,
@@ -6655,10 +6463,6 @@ mod stats_features_tests {
         TestCore::new(&format!("stats-{tag}"))
     }
 
-    fn fixture_with_state(tag: &str, worker_state: Arc<WorkerStateStore>) -> TestCore {
-        TestCore::with(&format!("stats-{tag}"), worker_state, 0)
-    }
-
     pub(super) fn attach_worker(core: &Arc<RelayCore>, owner: &str, name: &str) -> Arc<WorkerState> {
         let (tx, _rx) = mpsc::unbounded_channel();
         core.attach(WorkerState::new(
@@ -6989,94 +6793,48 @@ mod stats_features_tests {
     fn mark_bad(worker: &WorkerState, until: u64) {
         worker.paused.store(true, Ordering::Relaxed);
         worker.failures.store(3, Ordering::Relaxed);
-        worker.timeouts.store(1, Ordering::Relaxed);
         worker.suspended_until.store(until, Ordering::Relaxed);
         worker.suspensions.store(2, Ordering::Relaxed);
         worker.hang_failures.store(4, Ordering::Relaxed);
         worker.owner_last_used_ms.store(1_234, Ordering::Relaxed);
     }
 
-    fn assert_bad(worker: &WorkerState, until: u64) {
-        assert!(worker.paused.load(Ordering::Relaxed), "pause kept");
-        assert_eq!(worker.failures.load(Ordering::Relaxed), 3, "strikes kept");
-        assert_eq!(worker.timeouts.load(Ordering::Relaxed), 1, "timeout run kept");
-        assert_eq!(worker.suspended_until.load(Ordering::Relaxed), until, "suspension kept");
-        assert_eq!(worker.suspensions.load(Ordering::Relaxed), 2, "backoff ladder kept");
-        assert_eq!(worker.hang_failures.load(Ordering::Relaxed), 4, "hang failures kept");
-        assert_eq!(worker.owner_last_used_ms.load(Ordering::Relaxed), 1_234, "owner affinity kept");
-    }
-
-    /// ST-05: a worker that disconnects and reconnects later (no live twin
-    /// left in the registry) used to come back unpaused with no strikes, so
-    /// an owner's pause was lost and a quarantined worker was routed again.
+    /// As on main: a reconnect that overlaps its old socket (a live twin
+    /// with the same owner and name) inherits its pause, strikes,
+    /// suspension, backoff ladder and hang failures, so flapping cannot
+    /// launder bad state.
     #[test]
-    fn pause_and_strikes_survive_a_disconnect_then_reconnect() {
-        let core = fixture("st05-reconnect");
+    fn a_reconnect_with_a_live_twin_inherits_its_bad_state() {
+        let core = fixture("twin-inherit");
         let until = epoch() as u64 + 3_600;
         let first = attach_worker(&core, "alice", "gpu-box");
         mark_bad(&first, until);
-        core.close_worker_sync(&first);
-        assert!(!core.has_worker(&first.id));
-
         let second = attach_worker(&core, "alice", "gpu-box");
-        assert_bad(&second, until);
+        assert!(second.paused.load(Ordering::Relaxed), "pause kept");
+        assert_eq!(second.failures.load(Ordering::Relaxed), 3, "strikes kept");
+        assert_eq!(second.suspended_until.load(Ordering::Relaxed), until, "suspension kept");
+        assert_eq!(second.suspensions.load(Ordering::Relaxed), 2, "backoff ladder kept");
+        assert_eq!(second.hang_failures.load(Ordering::Relaxed), 4, "hang failures kept");
+        assert_eq!(second.owner_last_used_ms.load(Ordering::Relaxed), 1_234, "owner affinity kept");
         let other_owner = attach_worker(&core, "bob", "gpu-box");
         assert!(!other_owner.paused.load(Ordering::Relaxed), "state is per owner");
         assert_eq!(other_owner.failures.load(Ordering::Relaxed), 0);
     }
 
-    /// ST-05: the state of a worker that is still connected when relayd
-    /// stops comes back when it reconnects to the new process.
+    /// As on main: nothing is saved once the last connection is gone, so a
+    /// worker that reconnects after that starts clean.
     #[test]
-    fn pause_and_strikes_survive_a_relayd_restart() {
-        let dir = crate::test_support::TempDir::new("st05-restart-state");
-        let path = dir.file("worker-state");
-        let until = epoch() as u64 + 3_600;
-        {
-            let core = fixture_with_state("st05-restart-a",
-                Arc::new(WorkerStateStore::open(&path).unwrap()));
-            let worker = attach_worker(&core, "alice", "gpu-box");
-            mark_bad(&worker, until);
-            core.remember_live_workers(); // the reap tick
-            core.worker_state.flush().unwrap(); // the saver
-        }
-        let core = fixture_with_state("st05-restart-b",
-            Arc::new(WorkerStateStore::open(&path).unwrap()));
-        let worker = attach_worker(&core, "alice", "gpu-box");
-        assert_bad(&worker, until);
-    }
-
-    /// ST-05: while a reconnect overlaps its old socket, the periodic save
-    /// takes the new connection's state, not the stale one's.
-    #[test]
-    fn periodic_save_prefers_the_newest_connection() {
-        let core = fixture("st05-overlap");
-        let ghost = attach_worker(&core, "alice", "gpu-box");
-        ghost.paused.store(true, Ordering::Relaxed);
-        let current = attach_worker(&core, "alice", "gpu-box");
-        assert_eq!(core.toggle_pause(&current.id), Some(false));
-        for _ in 0..8 {
-            core.remember_live_workers();
-            let saved = core.worker_state.recall("alice", "gpu-box", epoch() as u64).unwrap();
-            assert!(!saved.paused, "the ghost's old pause must not be saved");
-        }
-    }
-
-    /// ST-05: an un-pause from the dashboard is remembered too, so a later
-    /// reconnect does not bring back the old pause.
-    #[test]
-    fn unpause_is_remembered_across_a_reconnect() {
-        let core = fixture("st05-unpause");
+    fn a_reconnect_after_the_old_entry_is_gone_starts_clean() {
+        let core = fixture("reconnect-clean");
         let first = attach_worker(&core, "alice", "gpu-box");
         mark_bad(&first, epoch() as u64 + 3_600);
         core.close_worker_sync(&first);
+        assert!(!core.has_worker(&first.id));
         let second = attach_worker(&core, "alice", "gpu-box");
-        assert_eq!(core.toggle_pause(&second.id), Some(false));
-        core.close_worker_sync(&second);
-        let third = attach_worker(&core, "alice", "gpu-box");
-        assert!(!third.paused.load(Ordering::Relaxed));
-        assert_eq!(third.failures.load(Ordering::Relaxed), 0);
-        assert_eq!(third.suspensions.load(Ordering::Relaxed), 0);
+        assert!(!second.paused.load(Ordering::Relaxed));
+        assert_eq!(second.failures.load(Ordering::Relaxed), 0);
+        assert_eq!(second.suspended_until.load(Ordering::Relaxed), 0);
+        assert_eq!(second.suspensions.load(Ordering::Relaxed), 0);
     }
 }
 
@@ -7158,43 +6916,41 @@ mod strike_tests {
         worker.suspended_until.load(Ordering::Relaxed) > epoch() as u64
     }
 
-    /// The worker answers the relay's own Cancel with Cancelled even when its
-    /// backend is wedged. That ack is not evidence of health, so it must not
-    /// wipe the strike abandon() just gave it.
+    /// As on main: abandon() strikes a worker that never produced a
+    /// response, and the worker's Cancelled ack then counts as a healthy
+    /// response and clears the strike again.
     #[tokio::test]
-    async fn cancelled_ack_after_abandon_keeps_the_strike() {
+    async fn cancelled_ack_after_abandon_clears_the_strike() {
         let core = fixture("strike-cancelled");
         let worker = attach_worker(&core, "alice", "w1");
-        for round in 1..=BAD_STRIKES {
+        for _ in 0..BAD_STRIKES {
             let lease = lease_for(&core, &worker);
             core.abandon(&lease);
-            assert_eq!(strikes(&worker), round, "abandon with no headers strikes");
+            assert_eq!(strikes(&worker), 1, "abandon with no headers strikes");
             core.route(&worker.id, WorkerFrame::Cancelled { id: lease.id.clone() }).await;
-            assert_eq!(strikes(&worker), round, "the Cancelled ack must not clear the strike");
-            assert!(!core.lock().jobs.contains_key(&lease.id), "the ack still frees the slot");
+            assert_eq!(strikes(&worker), 0, "the Cancelled ack clears it, as on main");
+            assert!(!core.lock().jobs.contains_key(&lease.id), "the ack frees the slot");
         }
-        assert!(suspended(&worker), "{BAD_STRIKES} silent hangs suspend the worker");
-        assert_eq!(worker.suspensions.load(Ordering::Relaxed), 1);
+        assert!(!suspended(&worker));
+        assert_eq!(worker.suspensions.load(Ordering::Relaxed), 0);
     }
 
-    /// An End with no Headers means the worker produced no response at all:
-    /// the caller gets a backend error, and the worker's strikes stay.
+    /// As on main: an End with no Headers still clears strikes (the caller
+    /// gets a backend error).
     #[tokio::test]
-    async fn end_without_headers_does_not_clear_strikes() {
+    async fn end_without_headers_clears_strikes() {
         let core = fixture("strike-end-no-headers");
         let worker = attach_worker(&core, "alice", "w1");
         core.note_failure(&worker, "test");
         let lease = lease_for(&core, &worker);
         core.route(&worker.id, WorkerFrame::End { id: lease.id.clone() }).await;
-        assert_eq!(strikes(&worker), 1);
+        assert_eq!(strikes(&worker), 0);
     }
 
-    /// A preempted job is cancelled by the hub, not finished by the
-    /// backend. Its Cancelled ack proves nothing about the backend, even
-    /// after real Headers, so the worker keeps its strikes and its place on
-    /// the backoff ladder.
+    /// As on main: the Cancelled ack of a preempted job clears the
+    /// worker's strikes and its backoff ladder.
     #[tokio::test]
-    async fn preempted_job_keeps_strikes_and_ladder() {
+    async fn preempted_job_ack_clears_strikes_and_ladder() {
         let core = fixture("strike-preempted");
         let worker = attach_worker(&core, "alice", "w1");
         core.note_failure(&worker, "test");
@@ -7214,17 +6970,16 @@ mod strike_tests {
         core.route(&worker.id, WorkerFrame::Cancelled { id: lease.id.clone() }).await;
         assert!(preempt.await.unwrap(), "the ack releases the slot");
 
-        assert_eq!(strikes(&worker), 2, "a preempt must not clear strikes");
-        assert_eq!(worker.suspensions.load(Ordering::Relaxed), 1, "nor the backoff ladder");
+        assert_eq!(strikes(&worker), 0, "the ack clears strikes, as on main");
+        assert_eq!(worker.suspensions.load(Ordering::Relaxed), 0, "and the backoff ladder");
         assert_eq!(lease.outcome.lock().unwrap().as_deref(), Some("preempted"));
     }
 
-    /// A worker with strikes ranks after a clean one. Before, a failure
-    /// cleared the worker's record, its dispatch time read as 0.0 and it
-    /// sorted FIRST, so a worker that kept failing (the OOM worker) kept
-    /// getting picked over a healthy one that had served recently.
+    /// As on main: strikes play no part in the routing order. A failure
+    /// clears the worker's record, so it reads as never used and sorts
+    /// before a worker that served recently.
     #[tokio::test]
-    async fn a_striked_worker_ranks_after_a_clean_one() {
+    async fn strikes_do_not_change_the_routing_order() {
         let core = fixture("strike-rank");
         let clean = attach_worker(&core, "alice", "clean");
         let striked = attach_worker(&core, "alice", "striked");
@@ -7236,13 +6991,7 @@ mod strike_tests {
 
         let (session, _rx) = chat_session(false);
         let lease = core.reserve(session, false, Duration::from_millis(50), None).await.unwrap();
-        assert_eq!(lease.worker, clean.id, "the clean worker is preferred");
-
-        // Still eligible as a last resort.
-        let (session, _rx) = chat_session(false);
-        let lease = core.reserve(session, false, Duration::from_millis(50), Some(clean.id.clone()))
-            .await.unwrap();
-        assert_eq!(lease.worker, striked.id, "a striked worker still serves when it is the only one");
+        assert_eq!(lease.worker, striked.id, "least recently dispatched first, strikes or not");
     }
 
     /// A worker that drops mid-stream used to be logged as "abandoned" in
@@ -7267,81 +7016,86 @@ mod strike_tests {
         assert_eq!(outcome.as_deref(), Some("worker_disconnected"));
     }
 
-    /// Routing strikes are sticky (Aaron, Dec 24 2026): a worker with a
-    /// real-fault strike still ranks behind a clean worker after many
-    /// successes and a few hours. The run of failures that drives
-    /// suspension still resets on a success, as on main.
+    /// One healthy response clears every strike, the suspension and the
+    /// backoff ladder.
     #[tokio::test]
-    async fn a_strike_outlasts_many_successes_and_hours() {
-        let core = fixture("strike-rank-sticky");
-        let struck = attach_worker(&core, "alice", "a-struck");
-        let clean = attach_worker(&core, "alice", "b-clean");
-        // The clean worker was used most recently, so on dispatch order
-        // alone the struck one would come first.
-        *clean.record.lock().unwrap() = Some(crate::routing::WorkerRecord::new(
-            (Some("alice".to_string()), "m".to_string()), Vec::new(), None, epoch()));
-        let hours_ago = epoch() as u64 - 5 * 3600;
-        struck.add_rank_strike(hours_ago);
-        for _ in 0..20 {
-            core.note_success(&struck);
+    async fn one_success_clears_strikes_suspension_and_ladder() {
+        let core = fixture("strike-one-success");
+        let worker = attach_worker(&core, "alice", "w1");
+        for _ in 0..BAD_STRIKES {
+            core.note_failure(&worker, "test");
         }
-        assert_eq!(strikes(&struck), 0, "the run of failures resets, as on main");
-        assert_eq!(struck.ranking_strikes(epoch() as u64), 1, "the routing strike stays");
+        assert!(suspended(&worker));
+        assert_eq!(worker.suspensions.load(Ordering::Relaxed), 1);
+        let lease = lease_for(&core, &worker);
+        answer(&core, &worker, &lease, 200, r#"{"choices":[]}"#).await;
+        assert_eq!(strikes(&worker), 0);
+        assert!(!suspended(&worker));
+        assert_eq!(worker.suspensions.load(Ordering::Relaxed), 0);
+        assert_eq!(worker.hang_failures.load(Ordering::Relaxed), 0,
+            "the lifetime hang counter is separate");
 
+        // Two more strikes after the success do not suspend: the count
+        // started again from zero.
+        core.note_failure(&worker, "test");
+        core.note_failure(&worker, "test");
+        assert!(!suspended(&worker));
+    }
+
+    /// BAD_STRIKES failures in a row suspend the worker; the suspension
+    /// then decays on its own. A decayed worker is routable again, keeps
+    /// its strikes, and the next failure suspends it at once on the next
+    /// rung of the backoff ladder.
+    #[tokio::test]
+    async fn three_failures_in_a_row_suspend_and_the_suspension_decays() {
+        assert_eq!(BAD_STRIKES, 3);
+        let core = fixture("strike-decay");
+        let worker = attach_worker(&core, "alice", "w1");
+        core.note_failure(&worker, "test");
+        core.note_failure(&worker, "test");
+        assert!(!suspended(&worker), "two strikes do not suspend");
+        core.note_failure(&worker, "test");
+        assert!(suspended(&worker), "the third does");
+        let until = worker.suspended_until.load(Ordering::Relaxed);
+        let now = epoch() as u64;
+        assert!((now + SUSPEND_SECS - 2..=now + SUSPEND_SECS).contains(&until), "{until}");
+        let (session, _rx) = chat_session(false);
+        let err = core.reserve(session, false, Duration::from_millis(50), None).await.unwrap_err();
+        assert_eq!(err.code, "workers_unhealthy", "suspended: out of routing");
+
+        // The suspension runs out (no success, no un-pause needed).
+        worker.suspended_until.store(now - 1, Ordering::Relaxed);
         let (session, _rx) = chat_session(false);
         let lease = core.reserve(session, false, Duration::from_millis(50), None).await.unwrap();
-        assert_eq!(lease.worker, clean.id, "a struck worker ranks behind a clean one");
+        assert_eq!(lease.worker, worker.id, "a decayed suspension is routable again");
+        assert_eq!(strikes(&worker), BAD_STRIKES, "decay keeps the strikes");
         {
             let mut c = core.lock();
             core.drop_lease(&lease, &mut c);
         }
-
-        // A real chat success through the frame loop does not clear it.
-        let lease = lease_for(&core, &struck);
-        answer(&core, &struck, &lease, 200, r#"{"choices":[]}"#).await;
-        assert_eq!(struck.ranking_strikes(epoch() as u64), 1, "a chat success leaves it");
-
-        // When the clean worker is busy, the struck one still gets traffic.
-        let (session, _rx) = chat_session(false);
-        let busy = core.reserve(session, false, Duration::from_millis(50), None).await.unwrap();
-        assert_eq!(busy.worker, clean.id);
-        let (session, _rx) = chat_session(false);
-        let lease = core.reserve(session, false, Duration::from_millis(50), None).await.unwrap();
-        assert_eq!(lease.worker, struck.id, "a struck worker still serves");
-    }
-
-    /// A strike older than STRIKE_EXPIRY_SECS (7 days) no longer counts.
-    #[tokio::test]
-    async fn a_strike_older_than_seven_days_stops_counting() {
-        assert_eq!(STRIKE_EXPIRY_SECS, 7 * 24 * 3600);
-        let core = fixture("strike-rank-expiry");
-        let struck = attach_worker(&core, "alice", "a-struck");
-        let clean = attach_worker(&core, "alice", "b-clean");
-        *clean.record.lock().unwrap() = Some(crate::routing::WorkerRecord::new(
-            (Some("alice".to_string()), "m".to_string()), Vec::new(), None, epoch()));
-        let now = epoch() as u64;
-        struck.add_rank_strike(now - STRIKE_EXPIRY_SECS - 1);
-        struck.add_rank_strike(now - STRIKE_EXPIRY_SECS + 3600);
-        assert_eq!(struck.ranking_strikes(now), 1, "only the one inside 7 days counts");
-        assert_eq!(struck.ranking_strikes(now + 3601), 0, "and then none");
-
-        *struck.strike_times.lock().unwrap() = vec![now - STRIKE_EXPIRY_SECS - 1];
-        let (session, _rx) = chat_session(false);
-        let lease = core.reserve(session, false, Duration::from_millis(50), None).await.unwrap();
-        assert_eq!(lease.worker, struck.id, "an expired strike ranks like a clean worker");
-    }
-
-    /// The clear paths kept from main: a dashboard un-pause and a clean
-    /// registration benchmark clear routing strikes.
-    #[tokio::test]
-    async fn unpause_and_a_clean_benchmark_clear_routing_strikes() {
-        let core = fixture("strike-rank-clear");
-        let worker = attach_worker(&core, "alice", "w1");
         core.note_failure(&worker, "test");
-        assert_eq!(worker.ranking_strikes(epoch() as u64), 1);
+        assert!(suspended(&worker), "the next failure re-suspends at once");
+        assert_eq!(worker.suspensions.load(Ordering::Relaxed), 2);
+        let span = worker.suspended_until.load(Ordering::Relaxed) - epoch() as u64;
+        assert!(span > SUSPEND_SECS && span <= SUSPEND_SECS * SUSPEND_FACTOR, "{span}");
+    }
+
+    /// A dashboard un-pause clears strikes, the suspension and the backoff
+    /// ladder.
+    #[tokio::test]
+    async fn unpause_clears_strikes_suspension_and_ladder() {
+        let core = fixture("strike-unpause");
+        let worker = attach_worker(&core, "alice", "w1");
+        for _ in 0..BAD_STRIKES {
+            core.note_failure(&worker, "test");
+        }
+        assert!(suspended(&worker));
         assert_eq!(core.toggle_pause(&worker.id), Some(true));
+        assert_eq!(strikes(&worker), BAD_STRIKES, "pausing keeps them");
         assert_eq!(core.toggle_pause(&worker.id), Some(false));
-        assert_eq!(worker.ranking_strikes(epoch() as u64), 0, "un-pause clears");
+        assert_eq!(strikes(&worker), 0, "un-pause clears");
+        assert!(!suspended(&worker));
+        assert_eq!(worker.suspensions.load(Ordering::Relaxed), 0);
     }
 
     /// HF-11: a reissue skips every worker this request already tried, not
@@ -7386,55 +7140,21 @@ mod strike_tests {
         lease
     }
 
-    /// A worker that answers "timeout" (no bytes from its backend for 300s)
-    /// on every job has a wedged backend. One timeout is tolerated as a long
-    /// prefill, but a run of them must strike and then suspend it. Before,
-    /// every timeout was strike-free and a hung machine stayed in rotation.
+    /// As on main: a "timeout" is a long query on a healthy backend, never
+    /// a strike, however many arrive in a row.
     #[tokio::test]
-    async fn consecutive_timeouts_suspend_a_hung_worker() {
+    async fn timeouts_never_strike() {
         let core = fixture("strike-timeouts");
         let worker = attach_worker(&core, "alice", "w1");
-
-        let lease = final_lease_for(&core, &worker);
-        core.route(&worker.id, timeout_frame(&lease)).await;
-        assert_eq!(strikes(&worker), 0, "one timeout may be a long prefill");
-        assert_eq!(worker.timeouts.load(Ordering::Relaxed), 1);
-        assert!(!suspended(&worker));
-
-        let lease = final_lease_for(&core, &worker);
-        core.route(&worker.id, timeout_frame(&lease)).await;
-        assert_eq!(strikes(&worker), 2, "a second timeout in a row counts both as strikes");
-        assert!(!suspended(&worker));
-
-        let lease = final_lease_for(&core, &worker);
-        core.route(&worker.id, timeout_frame(&lease)).await;
-        assert_eq!(strikes(&worker), BAD_STRIKES);
-        assert!(suspended(&worker), "{BAD_STRIKES} timeouts in a row suspend the worker");
-        assert_eq!(core.status()["workers"][0]["timeouts"].as_u64(), Some(3),
-            "the dashboard sees the run of timeouts");
-
-        // Suspended: routing skips it.
-        let (session, _rx) = chat_session(false);
-        assert!(core.reserve(session, false, Duration::from_millis(50), None).await.is_err());
-    }
-
-    /// A worker that is only slow, with a real answer between timeouts, is
-    /// never struck: the success ends the run.
-    #[tokio::test]
-    async fn a_success_between_timeouts_keeps_a_slow_worker_clean() {
-        let core = fixture("strike-timeouts-ok");
-        let worker = attach_worker(&core, "alice", "w1");
+        core.note_failure(&worker, "earlier");
         for _ in 0..(BAD_STRIKES * 2) {
             let lease = final_lease_for(&core, &worker);
             core.route(&worker.id, timeout_frame(&lease)).await;
-            let lease = lease_for(&core, &worker);
-            core.route(&worker.id, WorkerFrame::Headers {
-                id: lease.id.clone(), status: 200, content_type: "application/json".to_string() }).await;
-            core.route(&worker.id, WorkerFrame::End { id: lease.id.clone() }).await;
-            assert_eq!(worker.timeouts.load(Ordering::Relaxed), 0, "a success clears the run");
         }
-        assert_eq!(strikes(&worker), 0);
+        assert_eq!(strikes(&worker), 1, "no new strike, and the earlier one stays");
         assert!(!suspended(&worker));
+        assert_eq!(worker.hang_failures.load(Ordering::Relaxed), BAD_STRIKES * 2,
+            "each still counts as a hang failure");
     }
 
     /// Every worker for the model is connected but suspended. The caller
@@ -7880,9 +7600,9 @@ mod client_gone_tests {
 
     /// P6: a client that leaves during prefill (nothing sent back yet) has
     /// its job cancelled. If the worker is slow to acknowledge and the
-    /// reaper runs first, the reaper must neither strike the worker nor
-    /// reissue the request on another one: the abandon was the client's
-    /// doing, and a reissue would burn a second GPU for nobody.
+    /// reaper runs first, the reaper must not reissue the request on
+    /// another one or strike the worker again: the abandon was the
+    /// client's doing, and a reissue would burn a second GPU for nobody.
     #[tokio::test]
     async fn the_reaper_does_not_reissue_or_strike_after_the_client_left() {
         let core = fixture("client-gone-reap");
@@ -7903,9 +7623,12 @@ mod client_gone_tests {
             })
             .collect();
         assert!(jobs.is_empty(), "no reissue for a departed client: {jobs:?}");
-        assert_eq!(w1.failures.load(Ordering::Relaxed), 0, "a client leaving is no strike");
+        assert_eq!(w1.failures.load(Ordering::Relaxed), 1,
+            "as on main, a worker with no response yet takes one strike, not a second from the reaper");
         assert_eq!(session.attempts.load(Ordering::Relaxed), attempts, "no failover attempt is made");
         assert_eq!(cancels(&mut cmd1, &lease), 0, "the Cancel is not sent twice");
+        core.route(&w1.id, WorkerFrame::Cancelled { id: lease.id.clone() }).await;
+        assert_eq!(w1.failures.load(Ordering::Relaxed), 0, "the Cancelled ack clears it, as on main");
     }
 
     /// A reissued attempt gets the same dispatch bookkeeping as a first
@@ -8006,8 +7729,10 @@ mod client_gone_tests {
         core.client_gone(&session);
         assert_eq!(cancels(&mut other_cmd, &replacement), 1,
             "the replacement worker is told to stop");
-        assert_eq!(other.failures.load(Ordering::Relaxed), 0,
-            "a client leaving is not the worker's fault");
+        assert_eq!(other.failures.load(Ordering::Relaxed), 1,
+            "as on main, a worker with no response yet takes a strike until its Cancelled ack");
+        core.route(&other.id, WorkerFrame::Cancelled { id: replacement.id.clone() }).await;
+        assert_eq!(other.failures.load(Ordering::Relaxed), 0, "the ack clears it");
     }
 
     /// Two owner recalls of the same borrowed job, at once, cancel and
@@ -8718,13 +8443,12 @@ mod benchmark_tests {
         assert_eq!(a.benchmark_tok_s(), 0.0, "a-first's benchmark is untouched");
     }
 
-    /// A clean registration benchmark clears routing strikes, the clear
-    /// path main had (there it cleared every strike).
+    /// As on main: a clean registration benchmark clears strikes.
     #[tokio::test]
-    async fn a_clean_benchmark_clears_routing_strikes() {
+    async fn a_clean_benchmark_clears_strikes() {
         let core = fixture("bench-clears-strikes");
         let (w, mut cmd) = worker_with_rx(&core, "w1");
-        w.add_rank_strike(epoch() as u64);
+        core.note_failure(&w, "test");
         core.start_benchmark(&w).await;
         let id = job_id(&mut cmd).expect("benchmarked");
         core.route(&w.id, WorkerFrame::Headers {
@@ -8733,7 +8457,7 @@ mod benchmark_tests {
             id: id.clone(), tokens: 40, seconds: 1.0,
             prompt_tokens: None, cached_tokens: None, ttft_secs: None }).await;
         core.route(&w.id, WorkerFrame::End { id }).await;
-        assert_eq!(w.ranking_strikes(epoch() as u64), 0);
+        assert_eq!(w.failures.load(Ordering::Relaxed), 0);
     }
 
     /// When the registering worker is busy the benchmark is skipped, not
@@ -8784,12 +8508,10 @@ mod benchmark_tests {
         assert!(next_job(&mut cmd).await.is_none(), "one good benchmark is enough");
     }
 
-    /// A benchmark the model refused with a 4xx measured nothing, so it is
-    /// no evidence the worker is healthy: its strikes stay. Before, any End
-    /// after Headers cleared them, so a struck worker that refused the
-    /// benchmark looked healthy again.
+    /// As on main: a benchmark the model refused with a 4xx is still an
+    /// answer from the backend, so it clears strikes (nothing is measured).
     #[tokio::test]
-    async fn a_refused_benchmark_does_not_clear_strikes() {
+    async fn a_refused_benchmark_clears_strikes() {
         let core = fixture("bench-400-strikes");
         let (worker, mut cmd) = worker_serving(&core, "w", &["all-minilm"]);
         core.note_failure(&worker, "test");
@@ -8801,7 +8523,7 @@ mod benchmark_tests {
             data: STANDARD.encode(r#"{"error":"\"all-minilm\" does not support chat"}"#) }).await;
         core.route(&worker.id, WorkerFrame::End { id }).await;
         assert!(next_job(&mut cmd).await.is_none(), "no other model to try");
-        assert_eq!(worker.failures.load(Ordering::Relaxed), 1, "a refusal is not a success");
+        assert_eq!(worker.failures.load(Ordering::Relaxed), 0, "the backend answered, as on main");
         assert_eq!(worker.benchmark_tok_s(), 0.0, "nothing was measured");
     }
 
