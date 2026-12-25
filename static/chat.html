@@ -305,8 +305,15 @@
           }
         });
         lastTurn.ms = Math.round(performance.now() - started);
-        if (!reply) bubble.textContent = '(Empty response)';
-        history.push({ role: 'assistant', content: reply });
+        if (reply) {
+          history.push({ role: 'assistant', content: reply });
+        } else {
+          // Nothing to keep (a reasoning-only answer, say). An empty
+          // assistant message would be resent every turn, and many backends
+          // reject it, so drop the whole turn as the error path does.
+          bubble.textContent = '(Empty response)';
+          history.pop();
+        }
         const meta = document.createElement('span');
         meta.className = 'meta';
         const promptTokens = usage?.prompt_tokens;

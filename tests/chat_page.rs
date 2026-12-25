@@ -166,3 +166,37 @@ console.log(byId('model').options.map(option => option.value).join(','));
     let Some(stdout) = run_node(&script) else { return };
     assert_eq!(stdout.trim(), "model-a");
 }
+
+#[test]
+fn chat_keeps_no_empty_assistant_turn_in_its_history() {
+    let script = page_harness("", r#"
+const say = async (text, answer) => {
+  setFetch(path => path === '/v1/chat/completions' ? answer() : json({ data: [], workers: [] }));
+  byId('prompt').value = text;
+  await send();
+};
+const log = () => byId('log').children.map(child => `${child.className}: ${child.textContent}`);
+
+// A reasoning-only answer has no content to keep.
+await say('first', () => sse([{ choices: [{ delta: { reasoning_content: 'thinking' } }] }]));
+console.log('after empty:', JSON.stringify(history));
+await say('second', () => sse([{ choices: [{ delta: { content: 'hello' } }] }]));
+const sent = requests.filter(r => r.path === '/v1/chat/completions').at(-1).body.messages;
+console.log('second sent:', JSON.stringify(sent));
+console.log('after reply:', JSON.stringify(history));
+
+// An error event mid-stream shows as an error and drops the user turn.
+await say('third', () => sse([{ error: { message: 'boom' } }]));
+console.log('after error:', JSON.stringify(history));
+console.log('last bubble:', log().at(-1));
+"#);
+    let Some(stdout) = run_node(&script) else { return };
+    let lines: Vec<&str> = stdout.lines().collect();
+    assert_eq!(lines, [
+        "after empty: []",
+        r#"second sent: [{"role":"user","content":"second"}]"#,
+        r#"after reply: [{"role":"user","content":"second"},{"role":"assistant","content":"hello"}]"#,
+        r#"after error: [{"role":"user","content":"second"},{"role":"assistant","content":"hello"}]"#,
+        "last bubble: msg error: boom",
+    ]);
+}
