@@ -2108,6 +2108,74 @@ async fn admin_owner_controls_all_workers() {
     let _ = std::fs::remove_file(&server.path);
 }
 
+/// T9: resetting a worker's stats and setting the cooldown are admin
+/// actions. Signed out, or signed in as a plain owner, both are refused
+/// with 401 and change nothing; an admin session resets the stats, sets
+/// the cooldown, and gets a 404 for an unknown worker and a 400 for a
+/// cooldown out of range, which also leaves the setting alone.
+#[tokio::test]
+async fn worker_reset_stats_and_cooldown_are_admin_actions() {
+    let server = start_server("reset-and-cooldown", &[("alice", "alice-password-1")]).await;
+    let base = format!("http://127.0.0.1:{}", server.port);
+    let client = reqwest::Client::new();
+    let key = owner_api_key(server.port, "alice", "alice-password-1").await;
+    let (ready_tx, mut ready_rx) = mpsc::channel(1);
+    let worker = tokio::spawn(fake_worker(format!("ws://127.0.0.1:{}/worker", server.port),
+        key.clone(), "alice".to_string(), "alice-stats".to_string(),
+        vec!["stats-model".to_string()], HashMap::new(), "ok".to_string(), ready_tx));
+    ready_rx.recv().await.unwrap();
+    wait_for_free_workers(&server, 1).await;
+    assert_eq!(chat_completion(server.port, &key, "stats-model").await["choices"][0]
+        ["message"]["content"], "ok");
+    let id = worker_id(&server, "alice-stats");
+    let jobs = || worker_status(&server, "alice-stats")["cache"]["jobs"].as_u64().unwrap();
+    assert_eq!(jobs(), 1, "the chat job is counted");
+
+    let reset = |cookie: Option<String>| {
+        let mut request = client.post(format!("{base}/api/workers/{id}/reset-stats"));
+        if let Some(cookie) = cookie { request = request.header("Cookie", cookie); }
+        request.send()
+    };
+    let cooldown = |cookie: Option<String>, body: Value| {
+        let mut request = client.post(format!("{base}/api/settings/cooldown")).json(&body);
+        if let Some(cookie) = cookie { request = request.header("Cookie", cookie); }
+        request.send()
+    };
+    let minutes = || server.core.status()["cooldown_minutes"].as_u64().unwrap();
+    let default_minutes = minutes();
+    assert_ne!(default_minutes, 30, "the test sets a value that is not the default");
+
+    let owner = owner_cookie(server.port, "alice", "alice-password-1").await;
+    for (who, cookie) in [("signed out", None), ("a plain owner", Some(owner))] {
+        assert_eq!(reset(cookie.clone()).await.unwrap().status(), 401, "{who}: reset-stats");
+        assert_eq!(cooldown(cookie, serde_json::json!({ "minutes": 30 })).await.unwrap().status(),
+            401, "{who}: cooldown");
+        assert_eq!(jobs(), 1, "{who}: the stats are untouched");
+        assert_eq!(minutes(), default_minutes, "{who}: the cooldown is untouched");
+    }
+
+    let admin = Some(dashboard_cookie(server.port).await);
+    assert_eq!(reset(admin.clone()).await.unwrap().status(), 200);
+    assert_eq!(jobs(), 0, "an admin reset clears the stats");
+    let unknown = client.post(format!("{base}/api/workers/no-such-worker/reset-stats"))
+        .header("Cookie", admin.clone().unwrap()).send().await.unwrap();
+    assert_eq!(unknown.status(), 404);
+
+    let set = cooldown(admin.clone(), serde_json::json!({ "minutes": 30 })).await.unwrap();
+    assert_eq!(set.status(), 200);
+    assert_eq!(set.json::<Value>().await.unwrap()["cooldown_minutes"], 30);
+    assert_eq!(minutes(), 30);
+    for body in [serde_json::json!({ "minutes": 1441 }), serde_json::json!({ "minutes": -1 }),
+                 serde_json::json!({})] {
+        let refused = cooldown(admin.clone(), body.clone()).await.unwrap();
+        assert_eq!(refused.status(), 400, "{body}");
+        assert_eq!(minutes(), 30, "{body} leaves the cooldown alone");
+    }
+
+    worker.abort();
+    let _ = std::fs::remove_file(&server.path);
+}
+
 #[tokio::test]
 async fn master_password_works_from_owner_login_form() {
     // Dec 20 2026: the "Master password" tab was removed from the login
