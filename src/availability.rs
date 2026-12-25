@@ -1110,6 +1110,36 @@ mod tests {
         assert!((u.up_secs - 15_000.0).abs() < 1e-6, "up={}", u.up_secs);
     }
 
+    // 21b. The real load: 8 workers ticked every 15 s for a whole day. This
+    //      used to leave 46,080 segments a day, so the 200,000 cap was hit in
+    //      about 4.3 days and in-window history was dropped. Each worker must
+    //      keep one segment, and a full day online must read as 100% uptime.
+    #[test]
+    fn eight_workers_ticking_for_a_day_keep_one_segment_each() {
+        let store = open_test("tick-day");
+        let w = AVAILABILITY_WINDOW_SECS_DEFAULT;
+        let day = 86_400.0;
+        let t0 = now() - day - 100.0;
+        let names: Vec<String> = (0..8).map(|i| format!("w{i}")).collect();
+        for name in &names {
+            store.begin("alice", name, 10.0, t0);
+        }
+        for i in 1..=(day / 15.0) as u64 {
+            let ts = t0 + 15.0 * i as f64;
+            // Measured speed wobbles a little after each job.
+            let tps = if i % 3 == 0 { 10.1 } else { 9.95 };
+            for name in &names {
+                store.tick("alice", name, tps, ts);
+            }
+        }
+        assert_eq!(store.segment_count(), 8, "steady ticks must not add segments");
+        let at = t0 + day;
+        let u = store.uptime_at("alice", at);
+        assert!((u.pct - 100.0).abs() < 1e-6, "uptime={}%", u.pct);
+        let score = store.score_at("alice", at);
+        assert!((score - 8.0 * 10.0 * w).abs() < 1e-3, "score={score}");
+    }
+
     // 22. Small wobble in measured tps (within the rebase tolerance) does not
     //     split the segment either; the open segment keeps its tps.
     #[test]
