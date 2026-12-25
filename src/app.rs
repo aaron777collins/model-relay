@@ -345,12 +345,20 @@ async fn chat_window(State(state): State<AppState>, headers: HeaderMap) -> Respo
     asset(CHAT_HTML, "text/html; charset=utf-8")
 }
 
+// The pages link relay.css and relay.js without a version, so the browser
+// must check them on every load or it keeps running the last deploy's code.
 async fn relay_css() -> Response {
-    asset(RELAY_CSS, "text/css; charset=utf-8")
+    no_cache(asset(RELAY_CSS, "text/css; charset=utf-8"))
 }
 
 async fn relay_js() -> Response {
-    asset(RELAY_JS, "text/javascript; charset=utf-8")
+    no_cache(asset(RELAY_JS, "text/javascript; charset=utf-8"))
+}
+
+fn no_cache(mut response: Response) -> Response {
+    response.headers_mut().insert(axum::http::header::CACHE_CONTROL,
+                                  axum::http::HeaderValue::from_static("no-cache"));
+    response
 }
 
 async fn swap_your_tokens_img(headers: HeaderMap) -> Response {
@@ -373,11 +381,13 @@ async fn favicon_ico(headers: HeaderMap) -> Response {
     binary_asset(&headers, FAVICON_ICO, "image/x-icon")
 }
 
-/// An embedded image or video, served from the binary without copying it.
+/// An embedded image or video, served from the binary without copying it
+/// and cached by the browser for a day.
 /// A single byte range is answered with 206, because Safari and iOS only
 /// play a <video> that supports ranges and other browsers need them to seek.
 fn binary_asset(headers: &HeaderMap, body: &'static [u8], content_type: &'static str) -> Response {
-    use axum::http::header::{ACCEPT_RANGES, CONTENT_RANGE, CONTENT_TYPE, IF_RANGE, RANGE};
+    use axum::http::header::{ACCEPT_RANGES, CACHE_CONTROL, CONTENT_RANGE, CONTENT_TYPE, IF_RANGE,
+                             RANGE};
     use axum::http::HeaderValue;
 
     let total = body.len();
@@ -410,6 +420,10 @@ fn binary_asset(headers: &HeaderMap, body: &'static [u8], content_type: &'static
     let headers = response.headers_mut();
     headers.insert(CONTENT_TYPE, HeaderValue::from_static(content_type));
     headers.insert(ACCEPT_RANGES, HeaderValue::from_static("bytes"));
+    // Images and the video change rarely, and the video and its poster are
+    // linked with ?v= to force a fresh copy. A day in the browser cache saves
+    // the 8 MB video on every visit.
+    headers.insert(CACHE_CONTROL, HeaderValue::from_static("public, max-age=86400"));
     response
 }
 

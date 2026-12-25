@@ -720,6 +720,7 @@ async fn explainer_video_answers_byte_ranges() {
         assert_eq!(part.headers()["content-range"],
                    format!("bytes {start}-{end}/{total}").as_str(), "{range}");
         assert_eq!(part.headers()["content-type"], "video/mp4", "{range}");
+        assert_eq!(part.headers()["cache-control"], "public, max-age=86400", "{range}");
         assert_eq!(&part.bytes().await.unwrap()[..], &EXPLAINER_MP4[start..=end], "{range}");
     }
 
@@ -739,6 +740,32 @@ async fn explainer_video_answers_byte_ranges() {
         let full = client.get(&url).header("Range", range).send().await.unwrap();
         assert_eq!(full.status(), 200, "{range}");
         assert_eq!(full.bytes().await.unwrap().len(), total, "{range}");
+    }
+    let _ = std::fs::remove_file(&server.path);
+}
+
+/// Images and the video carry a ?v= cache buster, so browsers may keep them
+/// for a day. The page's CSS and JS change with every deploy and must be
+/// checked each load.
+#[tokio::test]
+async fn static_assets_send_cache_control() {
+    let server = start_server("asset-cache", &[]).await;
+    let client = reqwest::Client::new();
+    let base = format!("http://127.0.0.1:{}", server.port);
+    for (path, expected) in [
+        ("/static/img/token-swap-explainer.mp4", "public, max-age=86400"),
+        ("/static/img/swap-your-tokens.webp", "public, max-age=86400"),
+        ("/static/img/logo-light.png", "public, max-age=86400"),
+        ("/static/img/logo-dark.png", "public, max-age=86400"),
+        ("/favicon.ico", "public, max-age=86400"),
+        ("/static/relay.js", "no-cache"),
+        ("/static/relay.css", "no-cache"),
+    ] {
+        let response = client.get(format!("{base}{path}")).send().await.unwrap();
+        assert_eq!(response.status(), 200, "{path}");
+        let cache = response.headers().get("cache-control")
+            .unwrap_or_else(|| panic!("{path} has no Cache-Control"));
+        assert_eq!(cache, expected, "{path}");
     }
     let _ = std::fs::remove_file(&server.path);
 }
