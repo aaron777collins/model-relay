@@ -1,6 +1,7 @@
 use std::sync::Arc;
 use std::time::{SystemTime, UNIX_EPOCH};
 
+use axum::body::Bytes;
 use axum::extract::State;
 use axum::http::header::AUTHORIZATION;
 use axum::http::{HeaderMap, StatusCode};
@@ -352,24 +353,98 @@ async fn relay_js() -> Response {
     asset(RELAY_JS, "text/javascript; charset=utf-8")
 }
 
-async fn swap_your_tokens_img() -> Response {
-    ([(axum::http::header::CONTENT_TYPE, "image/webp")], SWAP_YOUR_TOKENS_WEBP.to_vec()).into_response()
+async fn swap_your_tokens_img(headers: HeaderMap) -> Response {
+    binary_asset(&headers, SWAP_YOUR_TOKENS_WEBP, "image/webp")
 }
 
-async fn token_swap_explainer_video() -> Response {
-    ([(axum::http::header::CONTENT_TYPE, "video/mp4")], TOKEN_SWAP_EXPLAINER_MP4.to_vec()).into_response()
+async fn token_swap_explainer_video(headers: HeaderMap) -> Response {
+    binary_asset(&headers, TOKEN_SWAP_EXPLAINER_MP4, "video/mp4")
 }
 
-async fn logo_light_img() -> Response {
-    ([(axum::http::header::CONTENT_TYPE, "image/png")], LOGO_LIGHT_PNG.to_vec()).into_response()
+async fn logo_light_img(headers: HeaderMap) -> Response {
+    binary_asset(&headers, LOGO_LIGHT_PNG, "image/png")
 }
 
-async fn logo_dark_img() -> Response {
-    ([(axum::http::header::CONTENT_TYPE, "image/png")], LOGO_DARK_PNG.to_vec()).into_response()
+async fn logo_dark_img(headers: HeaderMap) -> Response {
+    binary_asset(&headers, LOGO_DARK_PNG, "image/png")
 }
 
-async fn favicon_ico() -> Response {
-    ([(axum::http::header::CONTENT_TYPE, "image/x-icon")], FAVICON_ICO.to_vec()).into_response()
+async fn favicon_ico(headers: HeaderMap) -> Response {
+    binary_asset(&headers, FAVICON_ICO, "image/x-icon")
+}
+
+/// An embedded image or video, served from the binary without copying it.
+/// A single byte range is answered with 206, because Safari and iOS only
+/// play a <video> that supports ranges and other browsers need them to seek.
+fn binary_asset(headers: &HeaderMap, body: &'static [u8], content_type: &'static str) -> Response {
+    use axum::http::header::{ACCEPT_RANGES, CONTENT_RANGE, CONTENT_TYPE, IF_RANGE, RANGE};
+    use axum::http::HeaderValue;
+
+    let total = body.len();
+    // The hub sends no ETag or Last-Modified, so an If-Range never matches
+    // and the whole file is the right answer (RFC 9110 section 13.1.5).
+    let range = if headers.contains_key(IF_RANGE) {
+        None
+    } else {
+        headers.get(RANGE).and_then(|value| value.to_str().ok())
+            .and_then(|value| parse_byte_range(value, total))
+    };
+    let mut response = match range {
+        None => Bytes::from_static(body).into_response(),
+        Some(Ok((start, end))) => {
+            let mut part = Bytes::from_static(&body[start..=end]).into_response();
+            *part.status_mut() = StatusCode::PARTIAL_CONTENT;
+            if let Ok(value) = HeaderValue::from_str(&format!("bytes {start}-{end}/{total}")) {
+                part.headers_mut().insert(CONTENT_RANGE, value);
+            }
+            part
+        }
+        Some(Err(())) => {
+            let mut unsatisfiable = StatusCode::RANGE_NOT_SATISFIABLE.into_response();
+            if let Ok(value) = HeaderValue::from_str(&format!("bytes */{total}")) {
+                unsatisfiable.headers_mut().insert(CONTENT_RANGE, value);
+            }
+            return unsatisfiable;
+        }
+    };
+    let headers = response.headers_mut();
+    headers.insert(CONTENT_TYPE, HeaderValue::from_static(content_type));
+    headers.insert(ACCEPT_RANGES, HeaderValue::from_static("bytes"));
+    response
+}
+
+/// Reads a `Range: bytes=...` header for a body of `total` bytes. Gives the
+/// first and last byte to send, `Err` when the range starts past the end, and
+/// `None` for anything else (several ranges, another unit, a malformed or
+/// backwards range), which RFC 9110 lets a server answer with the whole body.
+fn parse_byte_range(value: &str, total: usize) -> Option<Result<(usize, usize), ()>> {
+    fn number(text: &str) -> Option<usize> {
+        if text.is_empty() || !text.bytes().all(|b| b.is_ascii_digit()) {
+            return None;
+        }
+        text.parse().ok()
+    }
+
+    let spec = value.trim().strip_prefix("bytes=")?;
+    let (first, last) = spec.split_once('-')?;
+    let (first, last) = (first.trim(), last.trim());
+    if first.is_empty() {
+        // "bytes=-N": the last N bytes.
+        let suffix = number(last)?;
+        if suffix == 0 || total == 0 {
+            return Some(Err(()));
+        }
+        return Some(Ok((total.saturating_sub(suffix), total - 1)));
+    }
+    let start = number(first)?;
+    let end = if last.is_empty() { None } else { Some(number(last)?) };
+    if end.is_some_and(|end| end < start) {
+        return None;
+    }
+    if start >= total {
+        return Some(Err(()));
+    }
+    Some(Ok((start, end.map_or(total - 1, |end| end.min(total - 1)))))
 }
 
 // Documentation is embedded from the repo so the live server always serves
@@ -421,5 +496,22 @@ mod tests {
 
         let resp = error_response(RelayError::new(503, "no_worker", "x"));
         assert!(resp.headers().get(axum::http::header::RETRY_AFTER).is_none());
+    }
+
+    #[test]
+    fn parse_byte_range_reads_single_ranges() {
+        assert_eq!(parse_byte_range("bytes=0-99", 1000), Some(Ok((0, 99))));
+        assert_eq!(parse_byte_range("bytes=990-", 1000), Some(Ok((990, 999))));
+        assert_eq!(parse_byte_range("bytes=-10", 1000), Some(Ok((990, 999))));
+        assert_eq!(parse_byte_range("bytes=-5000", 1000), Some(Ok((0, 999))));
+        assert_eq!(parse_byte_range("bytes=500-5000", 1000), Some(Ok((500, 999))));
+        assert_eq!(parse_byte_range("bytes=1000-", 1000), Some(Err(())));
+        assert_eq!(parse_byte_range("bytes=-0", 1000), Some(Err(())));
+        assert_eq!(parse_byte_range("bytes=0-", 0), Some(Err(())));
+        assert_eq!(parse_byte_range("bytes=0-1,5-9", 1000), None);
+        assert_eq!(parse_byte_range("bytes=9-2", 1000), None);
+        assert_eq!(parse_byte_range("bytes=+1-2", 1000), None);
+        assert_eq!(parse_byte_range("items=0-9", 1000), None);
+        assert_eq!(parse_byte_range("bytes=abc", 1000), None);
     }
 }

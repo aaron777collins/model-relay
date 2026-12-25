@@ -689,6 +689,60 @@ async fn docs_endpoints_serve_embedded_readme() {
 }
 
 
+const EXPLAINER_MP4: &[u8] = include_bytes!("../static/img/token-swap-explainer.mp4");
+
+/// Safari and iOS only play a <video> whose server answers byte ranges, and
+/// every browser needs them to seek before the whole file has arrived.
+#[tokio::test]
+async fn explainer_video_answers_byte_ranges() {
+    let server = start_server("video-range", &[]).await;
+    let client = reqwest::Client::new();
+    let url = format!("http://127.0.0.1:{}/static/img/token-swap-explainer.mp4?v=19h", server.port);
+    let total = EXPLAINER_MP4.len();
+
+    let whole = client.get(&url).send().await.unwrap();
+    assert_eq!(whole.status(), 200);
+    assert_eq!(whole.headers()["accept-ranges"], "bytes");
+    assert_eq!(whole.headers()["content-type"], "video/mp4");
+    assert_eq!(whole.bytes().await.unwrap().len(), total);
+
+    for (range, start, end) in [
+        ("bytes=0-99".to_string(), 0, 99),
+        ("bytes=0-1".to_string(), 0, 1),
+        (format!("bytes={}-", total - 10), total - 10, total - 1),
+        ("bytes=-5".to_string(), total - 5, total - 1),
+        // An end past the file is cut to the last byte.
+        (format!("bytes=100-{}", total + 1000), 100, total - 1),
+    ] {
+        let part = client.get(&url).header("Range", &range).send().await.unwrap();
+        assert_eq!(part.status(), 206, "{range}");
+        assert_eq!(part.headers()["accept-ranges"], "bytes", "{range}");
+        assert_eq!(part.headers()["content-range"],
+                   format!("bytes {start}-{end}/{total}").as_str(), "{range}");
+        assert_eq!(part.headers()["content-type"], "video/mp4", "{range}");
+        assert_eq!(&part.bytes().await.unwrap()[..], &EXPLAINER_MP4[start..=end], "{range}");
+    }
+
+    // A range that starts past the end cannot be served.
+    let past = client.get(&url).header("Range", format!("bytes={total}-")).send().await.unwrap();
+    assert_eq!(past.status(), 416);
+    assert_eq!(past.headers()["content-range"], format!("bytes */{total}").as_str());
+
+    // The hub sends no validators, so an If-Range can never match: whole file.
+    let stale = client.get(&url).header("Range", "bytes=0-99")
+        .header("If-Range", "\"some-etag\"").send().await.unwrap();
+    assert_eq!(stale.status(), 200);
+    assert_eq!(stale.bytes().await.unwrap().len(), total);
+
+    // Anything the hub does not parse gets the whole file, as RFC 9110 allows.
+    for range in ["bytes=0-1,5-9", "items=0-9", "bytes=9-2", "bytes=abc"] {
+        let full = client.get(&url).header("Range", range).send().await.unwrap();
+        assert_eq!(full.status(), 200, "{range}");
+        assert_eq!(full.bytes().await.unwrap().len(), total, "{range}");
+    }
+    let _ = std::fs::remove_file(&server.path);
+}
+
 #[tokio::test]
 async fn suspension_backoff_ladder_and_reset() {
     use relay::protocol::ServerFrame;
