@@ -31,12 +31,19 @@ fn main() -> Result<()> {
         Ok(None) => {}
         Err(err) => tracing::warn!("cannot read .env, using the environment only: {err}"),
     }
-    tokio::runtime::Builder::new_multi_thread()
+    let runtime = tokio::runtime::Builder::new_multi_thread()
         .enable_all()
         .build()
-        .context("cannot start the async runtime")?
-        .block_on(run())
+        .context("cannot start the async runtime")?;
+    let result = runtime.block_on(run());
+    // Every store is saved by now. Worker sockets and other tasks still
+    // running are dropped rather than waited for.
+    runtime.shutdown_timeout(Duration::from_secs(1));
+    result
 }
+
+/// How long a stopping hub waits for requests in flight to finish.
+const DRAIN_TIMEOUT: Duration = Duration::from_secs(10);
 
 async fn run() -> Result<()> {
 
@@ -107,24 +114,16 @@ async fn run() -> Result<()> {
     // seconds off the runtime, and once more when the process is told to
     // stop. Availability is the largest file and changes least, so it is
     // written less often.
-    let stores: [(&'static str, Arc<dyn Flush>, Duration); 6] = [
+    let mut stores: Vec<(&'static str, Arc<dyn Flush>, Duration)> = vec![
         ("usage", usage.clone(), Duration::from_secs(5)),
         ("worker state", worker_state.clone(), Duration::from_secs(5)),
         ("ledger", ledger.clone(), Duration::from_secs(5)),
         ("exchange ledger", exchange.clone(), Duration::from_secs(5)),
         ("abuse monitor", abuse.clone(), Duration::from_secs(5)),
         ("availability", availability.clone(), Duration::from_secs(15)),
+        // Lookups save last-used times at most once a minute themselves.
+        ("API keys", keys.clone(), Duration::from_secs(60)),
     ];
-    for (name, store, every) in &stores {
-        persist::spawn_saver(name, store.clone(), *every);
-    }
-    tokio::spawn(async move {
-        stop_signal().await;
-        for (name, store, _) in stores {
-            persist::flush_off_runtime(name, store).await;
-        }
-        std::process::exit(0);
-    });
     // Comms capture + failover (Dec 22 2026). RELAY_COMMS_LOG=0 disables the
     // capture log entirely (entries are still counted in memory by the core,
     // but nobody consumes them). Defaults mirror the ledger's path pattern.
@@ -164,13 +163,16 @@ async fn run() -> Result<()> {
                 }
             }
         });
-        store.clone().spawn_saver(std::time::Duration::from_secs(60));
+        stores.push(("comms log", store.clone(), Duration::from_secs(60)));
         store
     } else {
         // Disabled: the receiver is dropped, so the core's sends are no-ops.
         drop(comms_rx);
         Arc::new(relay::comms::CommsStore::new(0, 0, None))
     };
+    for (name, store, every) in &stores {
+        persist::spawn_saver(name, store.clone(), *every);
+    }
     let core = RelayCore::new(usage.clone(), ledger.clone(), exchange, availability, abuse,
                               worker_state, comms_tx, failover_attempts);
     let releases_dir = std::env::var("RELAY_RELEASES_DIR")
@@ -226,8 +228,34 @@ async fn run() -> Result<()> {
     let listener = tokio::net::TcpListener::bind(&bind).await
         .with_context(|| format!("cannot bind to {bind}"))?;
     tracing::info!("model-relay listening on {bind}");
-    axum::serve(listener, build_router(state)).await.context("server error")?;
-    Ok(())
+    // Watch for the signal from the start, so one that comes early is kept.
+    let (stop_tx, stop_rx) = tokio::sync::watch::channel(false);
+    tokio::spawn(async move {
+        stop_signal().await;
+        let _ = stop_tx.send(true);
+    });
+    let stopping = || {
+        let mut stop_rx = stop_rx.clone();
+        async move {
+            let _ = stop_rx.wait_for(|stop| *stop).await;
+        }
+    };
+    // On a stop signal the server takes no new connections and waits for
+    // requests in flight. A worker's websocket does not hold it open, but a
+    // long streamed reply could, so the wait is capped.
+    let server = axum::serve(listener, build_router(state)).with_graceful_shutdown(stopping());
+    let served = tokio::select! {
+        served = server => served.context("server error"),
+        _ = async { stopping().await; tokio::time::sleep(DRAIN_TIMEOUT).await } => {
+            tracing::warn!("requests still running after {}s are cut off", DRAIN_TIMEOUT.as_secs());
+            Ok(())
+        }
+    };
+    tracing::info!("stopping: saving every store");
+    for (name, store, _) in stores {
+        persist::flush_off_runtime(name, store).await;
+    }
+    served
 }
 
 /// Resolves on Ctrl-C, or on SIGTERM where there is one (service managers

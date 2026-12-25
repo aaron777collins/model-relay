@@ -4,8 +4,8 @@
 //!
 //! - [`CommsStore`]: a persisted, in-memory ring of per-attempt
 //!   [`CommsEntry`] records (one per backend job attempt), flushed to disk
-//!   atomically by an optional background saver task. Powers an admin-only
-//!   dashboard view.
+//!   atomically by relayd's saver ([`crate::persist::spawn_saver`]) and at
+//!   shutdown. Powers an admin-only dashboard view.
 //! - [`FailureTracker`]: a plain struct the caller guards with their own
 //!   mutex; it accumulates failed attempts per query signature and flags a
 //!   query as CRITICAL when it failed on two or more distinct backend
@@ -193,25 +193,6 @@ impl CommsStore {
     fn mark_saved(&self, version: u64) {
         let mut inner = self.lock();
         inner.saved = inner.saved.max(version);
-    }
-
-    /// Spawn a background task that flushes every `every`. The handle is
-    /// abort-safe: dropping/aborting it never leaves a partial write (the
-    /// flush itself is atomic). Flush errors are logged and the loop keeps
-    /// going.
-    pub fn spawn_saver(self: &std::sync::Arc<Self>, every: std::time::Duration) -> tokio::task::JoinHandle<()> {
-        let store = std::sync::Arc::clone(self);
-        tokio::spawn(async move {
-            let mut tick = tokio::time::interval(every);
-            tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
-            loop {
-                tick.tick().await;
-                // The write already logged it, naming the file, rate-limited.
-                if let Err(e) = store.flush() {
-                    tracing::debug!("comms log flush failed: {e}");
-                }
-            }
-        })
     }
 
     fn lock(&self) -> std::sync::MutexGuard<'_, CommsStoreInner> {
@@ -892,7 +873,7 @@ mod tests {
         let _ = std::fs::remove_file(&path);
         let store = std::sync::Arc::new(CommsStore::new(10, 4096, Some(path.clone())));
         store.record(entry("l1", "w1", "m", 1));
-        let saver = store.spawn_saver(std::time::Duration::from_millis(20));
+        let saver = crate::persist::spawn_saver("comms log", store.clone(), std::time::Duration::from_millis(20));
         // Give the loop a few ticks.
         tokio::time::sleep(std::time::Duration::from_millis(150)).await;
         saver.abort();

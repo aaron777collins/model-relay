@@ -5324,3 +5324,87 @@ async fn relayd_quick_start_runs_from_the_example_env_file() {
     relayd.kill().await.unwrap();
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+// A deploy restarts relayd with SIGTERM. relayd used to exit at once: a
+// streamed reply in flight was cut off, and the comms log and API key
+// last-used times written only every minute were lost. relayd now stops
+// taking connections, lets requests in flight finish, saves every store and
+// exits, even with a worker's websocket still open.
+#[cfg(unix)]
+#[tokio::test]
+async fn relayd_finishes_requests_and_saves_everything_on_sigterm() {
+    let dir = std::env::temp_dir().join(format!("model-relay-e2e-sigterm-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let file = |name: &str| dir.join(name);
+    {
+        let registry = Registry::open(file("owners.json")).unwrap();
+        let (_, token, _) = registry.signup("alice@example.com", "alice-password-123").unwrap();
+        registry.verify_email(&token).unwrap();
+    }
+    let port = std::net::TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap().port();
+    let mut relayd = tokio::process::Command::new(env!("CARGO_BIN_EXE_relayd"))
+        .env("RELAY_DASHBOARD_PASSWORD", "e2e-dashboard-pass")
+        .env("RELAY_BIND", format!("127.0.0.1:{port}"))
+        .env("RELAY_OWNERS_FILE", file("owners.json"))
+        .env("RELAY_KEYS_FILE", file("keys.json"))
+        .env("RELAY_USAGE_FILE", file("usage.json"))
+        .env("RELAY_LEDGER_FILE", file("ledger.json"))
+        .env("RELAY_EXCHANGE_FILE", file("exchange.json"))
+        .env("RELAY_AVAILABILITY_FILE", file("availability.json"))
+        .env("RELAY_ABUSE_FILE", file("abuse.json"))
+        .env("RELAY_WORKER_STATE_FILE", file("worker-state.json"))
+        .env("RELAY_COMMS_FILE", file("comms.json"))
+        .env("RELAY_RELEASES_DIR", file("releases"))
+        .env("RUST_LOG", "error")
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .kill_on_drop(true)
+        .spawn()
+        .unwrap();
+    let client = reqwest::Client::new();
+    for _ in 0..100 {
+        if client.get(format!("http://127.0.0.1:{port}/healthz")).send().await.is_ok() {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+    }
+
+    let key = owner_api_key(port, "alice", "alice-password-123").await;
+    let (ready_tx, mut ready_rx) = mpsc::channel(1);
+    // Every job takes a second, so one is still running when SIGTERM lands.
+    let worker = tokio::spawn(fake_worker(format!("ws://127.0.0.1:{port}/worker"), key.clone(),
+        "alice".into(), "w1".into(), vec!["m".into()], HashMap::new(), "slow:1000".into(), ready_tx));
+    ready_rx.recv().await.expect("the worker registers");
+    let chat = || client.post(format!("http://127.0.0.1:{port}/v1/chat/completions"))
+        .bearer_auth(&key)
+        .json(&serde_json::json!({"model": "m", "messages": [{"role": "user", "content": "hi"}]}))
+        .send();
+    // The first job also waits out the worker's benchmark.
+    assert_eq!(chat().await.unwrap().status(), 200);
+
+    let in_flight = tokio::spawn(chat());
+    tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+    let pid = relayd.id().unwrap().to_string();
+    assert!(std::process::Command::new("kill").args(["-TERM", &pid]).status().unwrap().success());
+
+    let reply = in_flight.await.unwrap().expect("the request in flight must not be cut off");
+    assert_eq!(reply.status(), 200);
+    let body: Value = reply.json().await.expect("the reply in flight must arrive whole");
+    assert!(body["choices"][0]["message"]["content"].is_string(), "{body}");
+    let exited = tokio::time::timeout(std::time::Duration::from_secs(15), relayd.wait()).await
+        .expect("relayd must exit with a worker socket still open");
+    assert!(exited.unwrap().success());
+
+    let comms: Value = serde_json::from_slice(&std::fs::read(file("comms.json"))
+        .expect("the comms log must be saved at shutdown")).unwrap();
+    let chats = comms["entries"].as_array().unwrap().iter()
+        .filter(|e| e["request"].as_str().unwrap_or("").contains("user: hi"))
+        .count();
+    assert_eq!(chats, 2, "both chats are in the saved comms log: {comms}");
+    let keys: Value = serde_json::from_slice(&std::fs::read(file("keys.json")).unwrap()).unwrap();
+    let last_used = keys.as_object().unwrap().values().next().unwrap()["last_used_at"].clone();
+    assert!(last_used.is_number(), "the key's last use must be saved at shutdown: {keys}");
+    worker.abort();
+    let _ = std::fs::remove_dir_all(&dir);
+}
