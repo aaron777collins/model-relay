@@ -5270,7 +5270,8 @@ async fn start_failing_backend(status: u16, body: &'static str)
 #[tokio::test]
 async fn real_worker_backend_failures_strike_it_and_fail_over() {
     for (tag, status, body) in [("crash", 500, r#"{"error":"llama runner process has terminated"}"#),
-                                ("oom", 400, OOM_BODY)] {
+                                ("oom", 400, OOM_BODY),
+                                ("loading", 503, r#"{"error":{"code":503,"message":"Loading model","type":"unavailable_error"}}"#)] {
         let server = start_server(&format!("real-fault-{tag}"), &[("alice", "alice-password-1")]).await;
         server.ledger.credit_owner_for_test("alice", 100_000.0);
         let key = owner_api_key(server.port, "alice", "alice-password-1").await;
@@ -5279,10 +5280,13 @@ async fn real_worker_backend_failures_strike_it_and_fail_over() {
         let _bad = spawn_real_worker(server.port, &key, &bad_name, bad_port, "fault-model");
         wait_for_free_workers(&server, 1).await;
 
-        // Alone, the broken worker cannot pass its failure off as an answer.
+        // Alone, the broken worker cannot pass its failure off as an
+        // answer, but the caller still gets the backend's own status and
+        // message, not a generic 502 (W1 regression).
         let (alone, reply) = chat_status_with_content(
             server.port, &key, "fault-model", "question alone").await;
-        assert_ne!(alone, 200, "{tag}: {reply}");
+        assert_eq!(alone, status, "{tag}: the backend's own status: {reply}");
+        assert_eq!(reply, serde_json::from_str::<Value>(body).unwrap(), "{tag}: its own message");
         assert_eq!(failed.load(std::sync::atomic::Ordering::SeqCst), 1, "{tag}: one attempt");
         let worker = worker_status(&server, &bad_name);
         assert_eq!(worker["failures"].as_u64(), Some(1), "{tag}: one strike: {worker}");
