@@ -173,14 +173,13 @@ function speed(value) {
   return value && value > 0 ? Number(value).toFixed(1) : '—';
 }
 
-// Humanized tok/s rate: one decimal below 1000, k at/above 1000.
+// Humanized tok/s rate: one decimal below 1000, k at/above 1000. The
+// threshold is tested on the rounded text, so 999.96 reads "1k", not "1000.0".
 function fmtRate(value) {
   if (!Number.isFinite(value) || value <= 0) return null;
-  if (value >= 1000) {
-    const k = value / 1000;
-    return `${k % 1 === 0 ? k.toFixed(0) : k.toFixed(1)}k`;
-  }
-  return value.toFixed(1);
+  const text = value.toFixed(1);
+  if (Number(text) < 1000) return text;
+  return `${Number((value / 1000).toFixed(1))}k`;
 }
 
 // Speed cell with a hover tooltip; `emphasis` marks the Effective column
@@ -283,17 +282,19 @@ const fmtAmount = value => {
   const n = Number(value);
   return Number.isFinite(n) ? roundedCount(n) : '—';
 };
+// Rounds once to the smallest unit shown, then splits, so a value just under
+// a boundary carries over: 3599.6 s is "1h 0m", never "60m" or "1h 60m".
 const fmtDuration = secs => {
   const n = Number(secs);
   if (!Number.isFinite(n) || n <= 0) return '—';
-  if (n >= 86400) {
-    const d = Math.floor(n / 86400);
-    const h = Math.round((n % 86400) / 3600);
-    return h >= 24 ? `${d + 1}d` : (h ? `${d}d ${h}h` : `${d}d`);
-  }
-  if (n >= 3600) return `${Math.floor(n / 3600)}h ${Math.round((n % 3600) / 60)}m`;
-  if (n >= 60) return `${Math.round(n / 60)}m`;
-  return `${Math.round(n)}s`;
+  const s = Math.round(n);
+  if (s < 60) return `${s}s`;
+  const m = Math.round(n / 60);
+  if (m < 60) return `${m}m`;
+  if (m < 24 * 60) return `${Math.floor(m / 60)}h ${m % 60}m`;
+  const h = Math.round(n / 3600);
+  const d = Math.floor(h / 24);
+  return h % 24 ? `${d}d ${h % 24}h` : `${d}d`;
 };
 
 function renderCapacity(capacity) {
@@ -766,14 +767,13 @@ function activitySpeedCell(item) {
 }
 
 // Humanized selection timing (ms): under 1000 ms stays as-is with one decimal;
-// at/above 1000 rolls to seconds — mirrors the fmtRate threshold pattern.
+// at/above 1000 rolls to seconds. Like fmtRate, the threshold is tested on the
+// rounded text, so 999.96 reads "1 s", not "1000.0 ms".
 function fmtMs(value) {
   if (!Number.isFinite(value) || value < 0) return null;
-  if (value >= 1000) {
-    const s = value / 1000;
-    return `${s % 1 === 0 ? s.toFixed(0) : s.toFixed(1)} s`;
-  }
-  return `${value.toFixed(1)} ms`;
+  const text = value.toFixed(1);
+  if (Number(text) < 1000) return `${text} ms`;
+  return `${Number((value / 1000).toFixed(1))} s`;
 }
 
 // Worker cell: the name of the worker that served (or failed) the request.
@@ -875,7 +875,9 @@ function activityCacheCell(item) {
 // pinned to that backend. Numbers update on every dashboard refresh (2s).
 function fmtTokens(value) {
   const n = Number(value || 0);
-  return n >= 1000 ? `${(n / 1000).toFixed(1)}k` : n.toLocaleString();
+  if (n < 1000) return n.toLocaleString();
+  const k = (n / 1000).toFixed(1);
+  return Number(k) < 1000 ? `${k}k` : `${(n / 1e6).toFixed(1)}M`;
 }
 
 function renderCacheTable(workers) {
