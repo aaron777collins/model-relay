@@ -1433,9 +1433,15 @@ async function loadStatus() {
   } catch (error) {
     if (epoch !== sessionEpoch) return;
     if (error.status === 401) {
-      // The session ended under the console. Already signed out (landing
+      // The session ended under the console (a password reset, or signed
+      // out elsewhere): say so on the sign-in card instead of dropping them
+      // on the landing page with no reason. Already signed out (landing
       // page or sign-in card): leave the page alone, they may be typing.
-      if (!byId('console').hidden) loggedOut();
+      if (!byId('console').hidden) {
+        loggedOut();
+        showSignin();
+        setText('login-error', 'You were signed out. Sign in again to continue.');
+      }
     } else if (!byId('signin').hidden) {
       setText('login-error', 'Relay temporarily unavailable.');
     } else if (byId('console').hidden) {
