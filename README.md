@@ -78,8 +78,11 @@ cargo build --release --bin relay-worker     # Rust 1.85+, edition 2024
 ```bash
 cargo build --release
 cp .env.example .env        # set RELAY_DASHBOARD_PASSWORD at minimum
-./target/release/relayd
+./target/release/relayd     # reads ./.env; data goes to ./data
 ```
+
+relayd reads `.env` from the directory it runs in. A variable already set in
+the environment wins over the file.
 
 Opens an embedded dashboard on `http://127.0.0.1:8395/`. Full walkthrough —
 env vars, hardened systemd unit, TLS reverse proxy, owners and keys:

@@ -19,8 +19,10 @@ Rust 1.85+ (edition 2024). Tests: `cargo test` (unit + routing).
 
 ## 2. Configure
 
-Copy `.env.example` to `.env` and fill in real secrets. Required/important
-variables:
+Copy `.env.example` to `.env` and fill in real secrets. relayd reads `.env`
+from the directory it runs in at startup, and a variable already set in the
+environment wins over the file. `.env.example` lists every setting; the
+required and most important ones:
 
 | Variable | Purpose |
 |---|---|

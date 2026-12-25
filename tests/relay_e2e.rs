@@ -5137,3 +5137,57 @@ async fn relayd_reports_a_store_it_cannot_save() {
     relayd.kill().await.unwrap();
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+// The README quick start is `cp .env.example .env`, then run relayd. relayd
+// used to ignore .env, so the first run stopped with "RELAY_DASHBOARD_PASSWORD
+// must be set", and the example's /opt paths only fit the systemd layout.
+// relayd now reads .env from its working directory (the environment wins),
+// and the example's paths are relative, so they land in ./data.
+#[tokio::test]
+async fn relayd_quick_start_runs_from_the_example_env_file() {
+    let dir = std::env::temp_dir().join(format!("model-relay-e2e-quick-start-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let port = std::net::TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap().port();
+    let example = std::fs::read_to_string(concat!(env!("CARGO_MANIFEST_DIR"), "/.env.example")).unwrap();
+    // Only the port changes, so the test does not clash with a running hub.
+    let env_file: String = example.lines()
+        .map(|line| if line.starts_with("RELAY_BIND=") { format!("RELAY_BIND=127.0.0.1:{port}") } else { line.to_string() })
+        .map(|line| line + "\n")
+        .collect();
+    assert!(env_file.contains(&format!("RELAY_BIND=127.0.0.1:{port}")), ".env.example must set RELAY_BIND");
+    std::fs::write(dir.join(".env"), env_file).unwrap();
+
+    let mut command = tokio::process::Command::new(env!("CARGO_BIN_EXE_relayd"));
+    for (name, _) in std::env::vars_os() {
+        if name.to_string_lossy().starts_with("RELAY_") {
+            command.env_remove(name);
+        }
+    }
+    let mut relayd = command
+        .current_dir(&dir)
+        .env("RUST_LOG", "error")
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::piped())
+        .kill_on_drop(true)
+        .spawn()
+        .unwrap();
+
+    let client = reqwest::Client::new();
+    let mut healthy = false;
+    for _ in 0..100 {
+        if relayd.try_wait().unwrap().is_some() {
+            let output = relayd.wait_with_output().await.unwrap();
+            panic!("relayd exited at startup: {}", String::from_utf8_lossy(&output.stderr));
+        }
+        if let Ok(response) = client.get(format!("http://127.0.0.1:{port}/healthz")).send().await {
+            healthy = response.status().is_success();
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+    }
+    assert!(healthy, "relayd must serve with only the example .env");
+    assert!(dir.join("data").is_dir(), "the example's data paths must land under the working directory");
+    relayd.kill().await.unwrap();
+    let _ = std::fs::remove_dir_all(&dir);
+}

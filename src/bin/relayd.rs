@@ -10,14 +10,35 @@ use relay::persist::{self, Flush};
 use relay::scheduling::RelayCore;
 use relay::usage::UsageStore;
 
-#[tokio::main]
-async fn main() -> Result<()> {
+fn main() -> Result<()> {
+    // Read ./.env before the runtime starts any threads, so the quick start
+    // (`cp .env.example .env`, then run relayd) works without a service
+    // manager. A variable already in the environment wins.
+    let env_file = relay::envfile::load(std::path::Path::new(".env"));
     tracing_subscriber::fmt()
         .with_env_filter(
             tracing_subscriber::EnvFilter::try_from_default_env()
                 .unwrap_or_else(|_| tracing_subscriber::EnvFilter::new("info,relay=debug")),
         )
         .init();
+    match env_file {
+        Ok(Some(loaded)) => {
+            tracing::info!("read {} setting(s) from .env", loaded.set);
+            if !loaded.skipped_lines.is_empty() {
+                tracing::warn!("ignored .env lines that are not NAME=value: {:?}", loaded.skipped_lines);
+            }
+        }
+        Ok(None) => {}
+        Err(err) => tracing::warn!("cannot read .env, using the environment only: {err}"),
+    }
+    tokio::runtime::Builder::new_multi_thread()
+        .enable_all()
+        .build()
+        .context("cannot start the async runtime")?
+        .block_on(run())
+}
+
+async fn run() -> Result<()> {
 
     let dashboard_password = std::env::var("RELAY_DASHBOARD_PASSWORD")
         .context("RELAY_DASHBOARD_PASSWORD must be set to run the relay")?;
